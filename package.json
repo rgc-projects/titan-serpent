@@ -1,0 +1,29 @@
+{
+  "name": "titan-serpent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "《泰坦巨蟒：星核狂潮》— 三星域动作肉鸽蛇形机甲拆城，三色升星与混色炼金、7大骨骼Boss与全动态星际军团",
+  "type": "module",
+  "scripts": {
+    "dev": "rgc dev --target web",
+    "build": "tsc --noEmit && rgc build --target web",
+    "build:taptap": "tsc --noEmit && rgc build --target taptap",
+    "build:wechat": "tsc --noEmit && rgc build --target wechat",
+    "pack:taptap": "tsc --noEmit && rgc pack --target taptap",
+    "pack:wechat": "tsc --noEmit && rgc pack --target wechat",
+    "pack:android": "tsc --noEmit && rgc pack --target android",
+    "doctor": "rgc doctor",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@rgc/game-kit": "github:rgc-projects/rgc-game-kit#v0.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3",
+    "vitest": "^2.1.8"
+  }
+}

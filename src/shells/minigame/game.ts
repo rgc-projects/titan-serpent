@@ -1,0 +1,276 @@
+import { sdk } from 'virtual:rgc-sdk';
+import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
+import { getThemeProfile } from '../../core/data/themes';
+import { GameEngine } from '../../core/GameEngine';
+import { createDefaultSave, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { battlefieldViewport } from '../viewport';
+import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
+import { CanvasRenderer } from '../../render/CanvasRenderer';
+import { CanvasUiRenderer, type UiActionId, type UiModal } from '../../render/CanvasUiRenderer';
+import { SoundEngine } from '../../render/SoundEngine';
+import { spriteRegistry } from '../../render/SpriteRegistry';
+
+interface MiniTouch { clientX: number; clientY: number; }
+interface MiniTouchEvent { touches: MiniTouch[]; changedTouches: MiniTouch[]; }
+interface MiniGameGlobal {
+  wx?: {
+    createCanvas: () => HTMLCanvasElement;
+    getSystemInfoSync?: () => { windowWidth: number; windowHeight: number; pixelRatio: number; statusBarHeight?: number };
+    getMenuButtonBoundingClientRect?: () => { top: number; bottom: number; left: number; right: number; width: number; height: number };
+    onTouchStart?: (cb: (ev: MiniTouchEvent) => void) => void;
+    onTouchMove?: (cb: (ev: MiniTouchEvent) => void) => void;
+    onTouchCancel?: (cb: () => void) => void;
+    onTouchEnd?: (cb: (ev: MiniTouchEvent) => void) => void;
+    onHide?: (cb: () => void) => void;
+    onShow?: (cb: () => void) => void;
+    setClipboardData?: (opts: { data: string; success?: () => void }) => void;
+  };
+}
+
+async function bootstrapMiniGame(): Promise<void> {
+  await sdk.init({ autoLogin: true });
+  spriteRegistry.preloadAll();
+
+  const localStore = sdk.storage.createLocalStore({ saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave });
+  let save: GameSaveV2 = localStore.load();
+  const engine = new GameEngine();
+  engine.hydrateFromSave(save);
+
+  const wxApi = (globalThis as unknown as MiniGameGlobal).wx;
+  const canvas = wxApi?.createCanvas?.();
+  if (!canvas) { sdk.platform.signalGameReady(); return; }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) { sdk.platform.signalGameReady(); return; }
+
+  const sys = wxApi?.getSystemInfoSync?.() ?? { windowWidth: 375, windowHeight: 667, pixelRatio: 2 };
+  const renderer = new CanvasRenderer(ctx, () => wxApi!.createCanvas());
+  const ratio = sys.windowWidth / Math.max(1, sys.windowHeight);
+  const { width: logicalWidth, height: logicalHeight } = battlefieldViewport(ratio);
+  engine.setViewport(logicalWidth, logicalHeight);
+  renderer.resize(logicalWidth, logicalHeight, sys.pixelRatio, sys.windowWidth, sys.windowHeight);
+
+  const ui = new CanvasUiRenderer(ctx);
+  const sound = new SoundEngine(engine);
+
+  const applyAudioSettings = (): void => {
+    sound.setBgmVolume(save.settings.bgmVolume);
+    sound.setSfxVolume(save.settings.sfxVolume);
+  };
+  applyAudioSettings();
+
+  // Compute safe-area insets + WeChat top-right capsule avoidance in logical canvas pixels!
+  const insets = sdk.platform.getSafeInsets();
+  const sx = logicalWidth / Math.max(1, sys.windowWidth);
+  const sy = logicalHeight / Math.max(1, sys.windowHeight);
+  let capsuleClearTop = insets.top;
+  try {
+    const cap = wxApi?.getMenuButtonBoundingClientRect?.();
+    if (cap && cap.bottom > 0) {
+      capsuleClearTop = Math.max(capsuleClearTop, cap.bottom + 4);
+    } else if (sys.statusBarHeight) {
+      capsuleClearTop = Math.max(capsuleClearTop, sys.statusBarHeight + 36);
+    }
+  } catch {
+    if (sys.statusBarHeight) capsuleClearTop = Math.max(capsuleClearTop, sys.statusBarHeight + 36);
+  }
+  ui.setSafeArea({
+    top: capsuleClearTop * sy,
+    bottom: insets.bottom * sy,
+    left: insets.left * sx,
+    right: insets.right * sx,
+  });
+
+  const cloudSync = sdk.storage.createCloudSync({
+    schemaVersion: 2,
+    readLocal: () => save,
+    writeLocal: (next) => {
+      save = next;
+      localStore.save(next);
+      engine.hydrateFromSave(save);
+      applyAudioSettings();
+    },
+    isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0,
+    scoreProgress: (value) => value.bestScore + value.bestDistrict * 500 + value.coins + getTotalInvestedMetaValue(value.upgrades, value.tech),
+  });
+  void cloudSync.pullAndMerge();
+
+  let modal: UiModal = 'none';
+  let resumeAfterModal = false;
+  let dragging = false;
+  let steering = false;
+  let toast = '';
+  let toastTimer = 0;
+  let bootComplete = false;
+  const bootStartMs = Date.now();
+  const showToast = (text: string): void => { toast = text; toastTimer = 2.2; };
+
+  const persist = (bank = false, reason: 'gameover' | 'exit' = 'gameover'): void => {
+    engine.applyToSave(save, bank, reason);
+    localStore.save(save);
+    void cloudSync.push();
+  };
+  const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
+    if (save.settings.vibration) sdk.platform.vibrate(level);
+  };
+  engine.events.on('run:gameover', () => {
+    persist(true, 'gameover');
+  });
+  engine.events.on('core:merged', () => triggerVibrate('medium'));
+  engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
+
+  const handleHide = (): void => {
+    sound.suspend();
+    engine.cancelDrag();
+    engine.setSteeringInput({ steerTarget: null, steerDir: null });
+    dragging = steering = false;
+    if (engine.phase === 'playing') {
+      engine.phase = 'paused';
+      persist(false);
+    }
+  };
+  const handleShow = (): void => {
+    sound.resume();
+  };
+  wxApi?.onHide?.(handleHide);
+  wxApi?.onShow?.(handleShow);
+  sdk.platform.onPause(handleHide);
+  sdk.platform.onResume(handleShow);
+
+  const mapTouch = (t: MiniTouch): { x: number; y: number } => ({
+    x: (t.clientX / Math.max(1, sys.windowWidth)) * engine.viewWidth,
+    y: (t.clientY / Math.max(1, sys.windowHeight)) * engine.viewHeight,
+  });
+
+  const handleAction = async (action: UiActionId): Promise<void> => {
+    sound.playClick();
+    if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); }
+    else if (action === 'open_themes') modal = 'themes';
+    else if (action === 'open_upgrades') modal = 'upgrades';
+    else if (action === 'open_settings') modal = 'settings';
+    else if (action === 'open_privacy') modal = 'privacy';
+    else if (action === 'upgrade_tab:core') ui.setUpgradeTab('core');
+    else if (action === 'upgrade_tab:tech') ui.setUpgradeTab('tech');
+    else if (action === 'open_recipes') {
+      resumeAfterModal = engine.phase === 'playing';
+      if (resumeAfterModal) { engine.cancelDrag(); engine.phase = 'paused'; }
+      modal = 'recipes';
+    }
+    else if (action === 'close_modal') {
+      const wasRecipes = modal === 'recipes';
+      modal = 'none';
+      if (wasRecipes && resumeAfterModal && engine.phase === 'paused') {
+        resumeAfterModal = false;
+        engine.phase = 'playing';
+      }
+    }
+    else if (action === 'boost') engine.activateBoost();
+    else if (action === 'skip_tutorial') { engine.completeTutorial(); persist(false); showToast('引导已完成'); }
+    else if (action === 'replay_tutorial') { engine.resetTutorial(); save.tutorialCompleted = false; persist(false); modal = 'none'; showToast('下次开局将重播引导'); }
+    else if (action === 'bgm_down') { save.settings.bgmVolume = Math.max(0, Math.round((save.settings.bgmVolume - 0.2) * 10) / 10); applyAudioSettings(); persist(false); }
+    else if (action === 'bgm_up') { save.settings.bgmVolume = Math.min(1, Math.round((save.settings.bgmVolume + 0.2) * 10) / 10); applyAudioSettings(); persist(false); }
+    else if (action === 'sfx_down') { save.settings.sfxVolume = Math.max(0, Math.round((save.settings.sfxVolume - 0.2) * 10) / 10); applyAudioSettings(); persist(false); }
+    else if (action === 'sfx_up') { save.settings.sfxVolume = Math.min(1, Math.round((save.settings.sfxVolume + 0.2) * 10) / 10); applyAudioSettings(); persist(false); }
+    else if (action === 'toggle_vibration') { save.settings.vibration = !save.settings.vibration; persist(false); if (save.settings.vibration) triggerVibrate('light'); }
+    else if (action === 'export_save_code') {
+      const code = localStore.exportCode(save);
+      wxApi?.setClipboardData?.({ data: code, success: () => showToast('离线存档码已复制！') });
+    }
+    else if (action === 'import_save_code') {
+      showToast('微信端已自动启用官方云存档同步');
+    }
+    else if (action === 'toggle_control') { engine.toggleControlMode(); persist(false); }
+    else if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); }
+    else if (action === 'pause') engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
+    else if (action === 'resume') engine.phase = 'playing';
+    else if (action === 'home') { persist(true, engine.phase === 'gameover' ? 'gameover' : 'exit'); engine.showTitle(); modal = 'none'; }
+    else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded) engine.reviveWithAd(); }
+    else if (action === 'double_coins_ad') {
+      const res = await sdk.ads.showRewarded('double_coins');
+      if (res.rewarded) {
+        const bonus = engine.claimDoubleCoinsWithAd(save);
+        if (bonus > 0) { persist(false); sound.playUpgrade(); showToast(`双倍赏金 +${bonus} 金币！`); }
+      }
+    }
+    else if (action.startsWith('select_theme:')) { engine.setActiveTheme(action.slice(13) as ThemeId); persist(false); }
+    else if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; const res = await sdk.ads.showRewarded(`trial_${id}`); if (res.rewarded && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } }
+    else if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; const res = await sdk.ads.showRewarded(`unlock_${id}`); if (res.rewarded) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(false); } }
+    else if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const p = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= p.unlockCoins; engine.setActiveTheme(id); persist(false); } }
+    else if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const rem = engine.purchaseMetaUpgrade(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
+    else if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const rem = engine.purchaseTacticalTech(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
+  };
+
+  wxApi?.onTouchStart?.((ev) => {
+    const touch = ev.touches[0];
+    if (!touch || dragging || steering || !bootComplete) return;
+    sound.unlock();
+    const p = mapTouch(touch);
+    const action = ui.hitTest(p.x, p.y);
+    if (action) { void handleAction(action); return; }
+    if (engine.phase !== 'playing' || modal !== 'none') return;
+    const world = engine.screenToWorld(p.x, p.y);
+    const drop = engine.findAirdropAt(world.x, world.y);
+    if (drop && engine.beginDragFromAirdrop(drop.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
+    const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34);
+    if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
+    if (engine.handleWorldTap(world.x, world.y)) return;
+    if (engine.controlMode === 'manual') { steering = true; engine.setSteeringInput({ steerTarget: world, steerDir: null }); }
+  });
+
+  wxApi?.onTouchMove?.((ev) => {
+    if (!ev.touches[0] || !bootComplete) return;
+    const p = mapTouch(ev.touches[0]);
+    if (dragging) engine.updateDrag(p.x, p.y);
+    else if (steering) engine.setSteeringInput({ steerTarget: engine.screenToWorld(p.x, p.y), steerDir: null });
+  });
+
+  wxApi?.onTouchCancel?.(() => {
+    engine.cancelDrag();
+    engine.setSteeringInput({ steerTarget: null, steerDir: null });
+    dragging = steering = false;
+  });
+  wxApi?.onTouchEnd?.((ev) => {
+    if (dragging) {
+      if (ev.changedTouches[0]) {
+        const p = mapTouch(ev.changedTouches[0]);
+        engine.updateDrag(p.x, p.y);
+      }
+      engine.endDrag();
+      dragging = false;
+    }
+    if (steering) { steering = false; engine.setSteeringInput({ steerTarget: null, steerDir: null }); }
+  });
+
+  let last = Date.now();
+  const tick = (): void => {
+    const now = Date.now();
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+
+    if (!bootComplete) {
+      const prog = spriteRegistry.getProgress();
+      if ((prog.ready && now - bootStartMs > 280) || now - bootStartMs > 3500) {
+        bootComplete = true;
+      } else {
+        ui.renderLoading(engine.viewWidth, engine.viewHeight, prog.ratio);
+        requestAnimationFrame(tick);
+        return;
+      }
+    }
+
+    if (toastTimer > 0) { toastTimer = Math.max(0, toastTimer - dt); if (toastTimer === 0) toast = ''; }
+    if (engine.phase === 'title') {
+      engine.updateTitle(dt);
+    } else {
+      engine.update(dt);
+    }
+    sound.updateBgm(engine);
+    renderer.render(engine, now / 1000);
+    ui.render(engine, save, modal, toast, sound.isMuted);
+    requestAnimationFrame(tick);
+  };
+
+  sdk.platform.signalGameReady();
+  requestAnimationFrame(tick);
+}
+
+void bootstrapMiniGame();

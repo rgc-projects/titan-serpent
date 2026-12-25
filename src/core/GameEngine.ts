@@ -1,0 +1,1253 @@
+import { FixedStepAccumulator, SeededRng, TypedEventBus } from '@rgc/game-kit/core';
+import { BIO_SHIELD_AMOUNT, BIO_SHIELD_DURATION } from './data/biomes';
+import { getBossTierSpec } from './data/bossTiers';
+import {
+  capIncomingDamage,
+  computeShieldDamage,
+  getBossPartWorldPosition,
+  getDifficultyConfig,
+  pickPriorityBossPart,
+} from './data/difficulty';
+import { BOSS_ENTRANCE_PROFILES } from './data/enemies';
+import { bossRig } from './data/factions';
+import { getMetaStats, TACTICAL_TECH_MAP, type TacticalTechSpec } from './data/metaTech';
+import { getThemeProfile } from './data/themes';
+import { getUpgradeCost, UPGRADE_CONFIGS } from './data/waves';
+import { getWeaponSpec } from './data/weapons';
+import type { GameSaveV2 } from './save';
+import { CombatSystem } from './systems/CombatSystem';
+import { DifficultyDirector } from './systems/DifficultyDirector';
+import { RunEconomy } from './systems/RunEconomy';
+import { SerpentSystem } from './systems/SerpentSystem';
+import type {
+  AirdropCore,
+  BossEntranceState,
+  ControlMode,
+  CoreColor,
+  CoreEventMap,
+  DamageWindow,
+  DragState,
+  GamePhase,
+  MetaLevels,
+  PrimaryColor,
+  SandboxRules,
+  SteeringInput,
+  TacticalTech,
+  TechKey,
+  ThemeId,
+  TraySlot,
+  UpgradeKey,
+} from './types';
+import { WORLD_HEIGHT, WORLD_WIDTH } from './types';
+
+const SHOWCASE: CoreColor[] = ['red', 'orange', 'yellow', 'blue', 'green', 'purple', 'red', 'orange', 'blue', 'yellow'];
+const MAX_DROPS = 3;
+const MIN_DROP_COOLDOWN = 2.2;
+const DROP_LIFETIME = 18;
+const DRAG_SCALE = 0.18;
+
+export class GameEngine {
+  readonly events = new TypedEventBus<CoreEventMap>();
+  readonly stepper = new FixedStepAccumulator(1 / 60);
+  readonly serpent: SerpentSystem;
+  readonly combat: CombatSystem;
+  readonly director = new DifficultyDirector();
+  readonly economy = new RunEconomy();
+  rng = new SeededRng(1337);
+  runSeed = 1337;
+  declare devRules?: Readonly<SandboxRules>;
+
+  phase: GamePhase = 'title';
+  themeId: ThemeId = 'industrial';
+  trialThemeId: ThemeId | null = null;
+  unlockedThemes: ThemeId[] = ['industrial'];
+  themeAdProgress: Record<ThemeId, number> = { industrial: 0, cyber: 0, alien: 0 };
+  controlMode: ControlMode = 'auto_cruise';
+  district = 1;
+  destruction = 0;
+  destructionTarget = 100;
+  score = 0;
+  runCoins = 0;
+  lastRunCoins = 0;
+  timeScale = 1;
+  comboCount = 0;
+  comboTimer = 0;
+  colorMixUnlocked = true;
+  hitstopTimer = 0;
+  screenShake = 0;
+  cameraTrauma = 0;
+  kickX = 0;
+  kickY = 0;
+  bossEntrance: BossEntranceState | null = null;
+  cameraX = WORLD_WIDTH * 0.5;
+  cameraY = WORLD_HEIGHT * 0.54;
+  viewWidth = 1280;
+  viewHeight = 920;
+  steeringInput: SteeringInput = { steerTarget: null, steerDir: null, boost: false, autoTarget: null };
+  elapsedSec = 0;
+  totalBuildingsDestroyed = 0;
+  runBossesDefeated = 0;
+  runMerges = 0;
+  runMaxChain = 0;
+  reviveUsed = false;
+  doubleCoinsClaimed = false;
+  tutorialCompleted = false;
+  /** Interactive first-run tutorial stage: 0=drag airdrop, 1=merge/mix, 2=focus/boost, 3=done */
+  tutorialStep: 0 | 1 | 2 | 3 = 3;
+  tutorialStepTimer = 0;
+  bannerText = '';
+  bannerTimer = 0;
+  tray: TraySlot[] = [];
+  airdrops: AirdropCore[] = [];
+  drag: DragState | null = null;
+  upgrades: MetaLevels = { armor: 0, overclock: 0, supply: 0, bounty: 0 };
+  tech: TacticalTech = { starter: false, forge: false, repair: false, hunter: false };
+
+  private nextAirdropId = 1;
+  private mergedCount = 0;
+  private dropTimer = 0;
+  private sinceLastDrop = 0;
+  private recentDropColors: PrimaryColor[] = [];
+  private dragStartWorldX = 0;
+  private dragStartWorldY = 0;
+  private headDamageHistory: DamageWindow[] = [];
+  private emergencyRepairUsed = false;
+  serpentCollapseTimer = 0;
+  private collapseNextPopAt = 0;
+
+  constructor() {
+    this.serpent = new SerpentSystem(this.events);
+    this.combat = new CombatSystem(this.events);
+    this.showTitle();
+
+    this.events.on('core:inserted', (p) => {
+      if (this.tutorialStep === 0) {
+        this.tutorialStep = 1;
+        this.tutorialStepTimer = 0;
+      }
+      if (p.mergedImmediately) return;
+      const fx = p.fromX ?? p.x;
+      const fy = p.fromY ?? p.y;
+      const seg = this.serpent.segments.find((s) => s.id === p.segmentId);
+      const dist = p.segmentId ? (this.serpent.getSegmentSpineDistance(p.segmentId) ?? 60) : 60;
+      this.combat.pushRitual(
+        'insert',
+        p.segmentId ?? 0,
+        p.x,
+        p.y,
+        p.color,
+        p.tier,
+        [{ x: fx, y: fy, color: p.color, tier: p.tier, radius: 22, angle: seg?.angle ?? this.serpent.headAngle }],
+        1,
+        undefined,
+        seg?.angle ?? this.serpent.headAngle,
+        dist,
+      );
+    });
+    this.events.on('core:merged', (p) => {
+      this.mergedCount += 1;
+      this.runMerges += 1;
+      this.runMaxChain = Math.max(this.runMaxChain, p.chainDepth ?? 1);
+      if (this.tutorialStep <= 1) {
+        this.tutorialStep = 2;
+        this.tutorialStepTimer = 0;
+      }
+      this.comboCount += 1;
+      this.comboTimer = 3.2;
+      const seg = this.serpent.segments.find((s) => s.id === p.segmentId);
+      const centerDist = (p.segmentId ? this.serpent.getSegmentSpineDistance(p.segmentId) : undefined)
+        ?? p.participants?.[Math.floor((p.participants?.length ?? 1) / 2)]?.spineDistance
+        ?? 70;
+      const spineAngle = seg?.angle ?? p.participants?.[0]?.angle ?? this.serpent.headAngle;
+      const parts = p.participants && p.participants.length > 0
+        ? p.participants
+        : [
+            { x: p.x - 36, y: p.y, color: p.color, tier: 1 as const, radius: 21, spineDistance: Math.max(20, centerDist - 39), angle: spineAngle },
+            { x: p.x, y: p.y, color: p.color, tier: 1 as const, radius: 21, spineDistance: centerDist, angle: spineAngle },
+            { x: p.x + 36, y: p.y, color: p.color, tier: 1 as const, radius: 21, spineDistance: centerDist + 39, angle: spineAngle },
+          ];
+      this.combat.pushRitual('upgrade', p.segmentId ?? 0, p.x, p.y, p.color, p.tier, parts, p.chainDepth, undefined, spineAngle, centerDist);
+    });
+    this.events.on('core:mixed', (p) => {
+      this.runMerges += 1;
+      this.runMaxChain = Math.max(this.runMaxChain, p.chainDepth ?? 1);
+      if (this.tutorialStep <= 1) {
+        this.tutorialStep = 2;
+        this.tutorialStepTimer = 0;
+      }
+      const spec = getWeaponSpec(p.color, p.tier);
+      const seg = this.serpent.segments.find((s) => s.id === p.segmentId);
+      const centerDist = (p.segmentId ? this.serpent.getSegmentSpineDistance(p.segmentId) : undefined)
+        ?? p.participants?.[0]?.spineDistance
+        ?? 70;
+      const spineAngle = seg?.angle ?? p.participants?.[0]?.angle ?? this.serpent.headAngle;
+      const label = `${spec.recipeText} → ${spec.shortLabel}`;
+      const parts = p.participants && p.participants.length > 0
+        ? p.participants
+        : [
+            { x: p.x - 24, y: p.y, color: p.sources?.[0] ?? 'red', tier: p.tier, radius: 21, spineDistance: Math.max(20, centerDist - 20), angle: spineAngle },
+            { x: p.x + 24, y: p.y, color: p.sources?.[1] ?? 'yellow', tier: p.tier, radius: 21, spineDistance: centerDist + 20, angle: spineAngle },
+          ];
+      this.combat.pushRitual('mix', p.segmentId ?? 0, p.x, p.y, p.color, p.tier, parts, p.chainDepth ?? 1, label, spineAngle, centerDist);
+    });
+    this.events.on('building:destroyed', (p) => {
+      this.totalBuildingsDestroyed += 1;
+      this.showEnergy(p.bounty, p.x, p.y);
+      this.hitstopTimer = Math.max(this.hitstopTimer, 0.048);
+      this.addTrauma(0.32, p.x - this.serpent.headX, p.y - this.serpent.headY);
+      if (p.kind === 'reactor' && this.combat.layout.id === 'alien') {
+        for (const segment of this.serpent.segments) {
+          if (segment.hp <= 0) continue;
+          const current = segment.shieldTimer > 0 ? segment.shieldHp : 0;
+          segment.shieldHp = current + BIO_SHIELD_AMOUNT;
+          segment.shieldTimer = Math.max(segment.shieldTimer, BIO_SHIELD_DURATION);
+        }
+        this.combat.pushVfx('shockwave', p.x, p.y, 190, '#46ffb4', 0.6);
+        this.combat.pushVfx('shield', this.serpent.headX, this.serpent.headY, 100, '#69ffd0', 0.5);
+        this.events.emit('biome:pulse', { theme: 'alien', kind: 'bio_shield', x: p.x, y: p.y });
+        if (!this.bossEntrance && this.bannerTimer <= 0) {
+          this.bannerText = '母巢脉冲 · 全节段护盾 +14';
+          this.bannerTimer = 1.6;
+        }
+      }
+    });
+    this.events.on('raid:air_wing', (p) => {
+      if (p.source === 'district' && !this.bossEntrance && this.bannerTimer <= 0) {
+        const theme = this.combat.layout.id;
+        this.bannerText = theme === 'alien'
+          ? `翼虫蜂群编队 ×${p.count} 掠袭！`
+          : theme === 'cyber'
+            ? `闪频战机编队 ×${p.count} 压境！`
+            : `空中战机编队 ×${p.count} 掠袭！`;
+        this.bannerTimer = 2.0;
+      }
+    });
+    this.events.on('enemy:killed', (p) => {
+      this.showEnergy(p.bounty, p.x, p.y);
+      if (p.kind === 'boss') {
+        this.hitstopTimer = Math.max(this.hitstopTimer, 0.22);
+        this.addTrauma(0.85, p.x - this.serpent.headX, p.y - this.serpent.headY);
+      } else if (p.kind === 'heavy_mech' || p.kind === 'prism_tank') {
+        this.hitstopTimer = Math.max(this.hitstopTimer, 0.085);
+        this.addTrauma(0.45, p.x - this.serpent.headX, p.y - this.serpent.headY);
+      }
+    });
+    this.events.on('elite:spawned', ({ name }) => {
+      this.bannerText = `⚠ 精英增援 · ${name}`;
+      this.bannerTimer = 2.6;
+    });
+    this.events.on('boss:spawned', ({ name, archetype, tier }) => {
+      const arch = archetype ?? 'dreadnought';
+      const rig = bossRig(arch);
+      const prof = BOSS_ENTRANCE_PROFILES[rig];
+      const tierSpec = getBossTierSpec(tier ?? 1, true);
+      const displayName = tierSpec.tier > 1 ? `${name} · ${tierSpec.label}` : name;
+      this.bannerText = '';
+      this.bannerTimer = 0;
+      this.bossEntrance = {
+        archetype: arch,
+        name: displayName,
+        callsign: `${prof.callsign} // ${tierSpec.label}`,
+        manifest: prof.manifest,
+        quote: prof.quote,
+        elapsed: 0,
+        duration: prof.duration,
+      };
+      this.addTrauma(rig === 'dreadnought' ? 0.52 : 0.78);
+    });
+    this.events.on('boss:enraged', () => {
+      this.bannerText = '⚠ BOSS 过载 · 注意攻击预警';
+      this.bannerTimer = 2.8;
+    });
+    this.events.on('district:cleared', ({ district }) => {
+      this.bannerText = `第 ${district} 战区已突破`;
+      this.bannerTimer = 2.8;
+    });
+    this.events.on('boss:dying', (p) => {
+      this.hitstopTimer = Math.max(this.hitstopTimer, 0.14);
+      this.addTrauma(0.92, p.x - this.serpent.headX, p.y - this.serpent.headY);
+      this.bannerText = '旗舰解体 · 正在收集战利品';
+      this.bannerTimer = 2.1;
+    });
+    this.events.on('loot:collected', (p) => {
+      if (p.kind === 'coin') {
+        this.economy.addBonusLootCoins(p.value);
+        this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+      } else {
+        this.serpent.healLowest(p.value, 2);
+      }
+    });
+    this.events.on('segment:destroyed', (p) => {
+      this.director.recordCombatSegmentLoss();
+      this.combat.spawnSegmentDismantle(p.x, p.y, p.color ?? 'red', p.tier ?? 1, this.serpent.headAngle);
+      this.addTrauma(0.28, p.x - this.serpent.headX, p.y - this.serpent.headY);
+    });
+    this.events.on('core:mix_unlocked', () => {
+      this.bannerText = '混色炼金解锁：红+黄=橙 · 黄+蓝=绿 · 蓝+红=紫';
+      this.bannerTimer = 3.2;
+    });
+  }
+
+  private showEnergy(amount: number, x: number, y: number): void {
+    if (amount <= 0) return;
+    this.combat.pushVfx('floating_text', x, y - 28, 25, '#fff5ad', 1.1, '+' + amount.toLocaleString('en-US'));
+  }
+
+  showTitle(): void {
+    this.phase = 'title';
+    this.elapsedSec = 0;
+    this.drag = null;
+    this.airdrops = [];
+    this.screenShake = this.cameraTrauma = this.kickX = this.kickY = 0;
+    this.timeScale = 1;
+    this.serpent.reset(SHOWCASE.map(color => ({ color, tier: 2 })));
+    this.combat.reset(1, {}, 1337, this.trialThemeId ?? this.themeId);
+    this.updateTitle(0);
+  }
+
+  updateTitle(dt: number): void {
+    this.elapsedSec += dt;
+    this.combat.updateCarriers(dt);
+    this.serpent.update(dt * 0.55, {
+      steerTarget: null,
+      steerDir: {
+        x: Math.cos(this.elapsedSec * 0.32),
+        y: Math.sin(this.elapsedSec * 0.32) + 0.48 * Math.sin(this.elapsedSec * 1.44),
+      },
+    });
+    let minX = this.serpent.headX, maxX = minX, minY = this.serpent.headY, maxY = minY;
+    for (const s of this.serpent.segments) {
+      minX = Math.min(minX, s.x); maxX = Math.max(maxX, s.x);
+      minY = Math.min(minY, s.y); maxY = Math.max(maxY, s.y);
+    }
+    this.cameraX = (minX + maxX) / 2;
+    this.cameraY = (minY + maxY) / 2 + this.viewHeight * 0.055;
+    this.clampCamera();
+  }
+
+  startRun(seed = Date.now()): void {
+    this.runSeed = (Math.floor(seed) >>> 0) || 1337;
+    this.rng = new SeededRng((this.runSeed ^ 0x517cc1b7) >>> 0);
+    this.director.reset();
+    this.economy.reset(1);
+    this.headDamageHistory = [];
+    this.emergencyRepairUsed = false;
+    this.serpentCollapseTimer = 0;
+    this.collapseNextPopAt = 0;
+    this.phase = 'playing';
+    this.themeId = this.trialThemeId ?? this.themeId;
+    this.trialThemeId = null;
+    this.district = 1;
+    this.destruction = 0;
+    this.destructionTarget = 100;
+    this.score = 0;
+    this.runCoins = 0;
+    this.lastRunCoins = 0;
+    this.timeScale = 1;
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.colorMixUnlocked = true;
+    this.mergedCount = 0;
+    this.totalBuildingsDestroyed = 0;
+    this.runBossesDefeated = 0;
+    this.runMerges = 0;
+    this.runMaxChain = 0;
+    this.sinceLastDrop = MIN_DROP_COOLDOWN;
+    this.recentDropColors = [];
+    this.reviveUsed = false;
+    this.doubleCoinsClaimed = false;
+    this.tutorialStep = this.tutorialCompleted || (import.meta.env.DEV && this.devRules) ? 3 : 0;
+    this.tutorialStepTimer = 0;
+    this.bannerText = '';
+    this.bannerTimer = 0;
+    this.bossEntrance = null;
+    this.hitstopTimer = 0;
+    this.screenShake = 0;
+    this.cameraTrauma = 0;
+    this.kickX = 0;
+    this.kickY = 0;
+    this.elapsedSec = 0;
+    this.nextAirdropId = 1;
+    this.dropTimer = this.dropInterval();
+    this.steeringInput = { steerTarget: null, steerDir: null };
+    this.stepper.reset();
+
+    const meta = getMetaStats(this.upgrades);
+    this.serpent.setArmorMultiplier(meta.armorMult);
+    this.serpent.setForgeTechEnabled(this.tech.forge);
+    this.serpent.reset();
+    this.serpent.headCoreMaxHp = Math.round(180 * meta.armorMult);
+    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
+    this.serpent.colorMixUnlocked = true;
+    this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
+    this.combat.setHunterTechEnabled(this.tech.hunter);
+    this.cameraX = this.serpent.headX;
+    this.cameraY = this.serpent.headY;
+
+    this.combat.reset(1, this.buildCombatCallbacks(), this.runSeed, this.themeId);
+
+    this.tray = [
+      { index: 0, color: 'red', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+      { index: 1, color: 'yellow', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+      { index: 2, color: 'blue', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+    ];
+    this.airdrops = [];
+    this.drag = null;
+
+    this.spawnBattlefieldAirdrop(this.serpent.headX + 168, this.serpent.headY - 120, 'red');
+    this.spawnBattlefieldAirdrop(this.serpent.headX - 160, this.serpent.headY - 135, 'yellow');
+    if (this.tech.starter) {
+      this.spawnBattlefieldAirdrop(this.serpent.headX + 12, this.serpent.headY - 196, 'blue');
+    }
+    this.sinceLastDrop = 0;
+    this.events.emit('run:started', { seed });
+  }
+
+  private buildCombatCallbacks() {
+    return {
+      awardScore: (amount: number) => this.awardPoints(amount),
+      onBossDefeated: () => this.handleBossDefeated(),
+      onHeadDamage: (amount: number, sb?: number, sp?: number) => this.damageHead(amount, sb, sp),
+      onRitualBurst: (ritual: import('./types').CoreRitualFx) => this.handleRitualBurst(ritual),
+      onBuildingDestroyed: () => {
+        this.economy.recordBuildingDestroyed();
+        this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+      },
+      onEnemyKilled: (enemy: import('./types').Enemy) => {
+        this.economy.recordEnemyKilled(enemy.kind === 'boss', Boolean(enemy.elite), enemy.escortBossId !== undefined);
+        this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+      },
+      onFirstEscortWaveCleared: () => {
+        this.economy.recordFirstEscortWaveCleared();
+        this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+      },
+      onEliteGoldenDrop: (x: number, y: number) => {
+        const drop = this.spawnBattlefieldAirdrop(x, y, undefined, true);
+        if (!this.bossEntrance) {
+          this.bannerText = `精英击破 · 掉落金色 ★${drop.tier} 核心`;
+          this.bannerTimer = 2.0;
+        }
+      },
+      isAutoSpawnDisabled: () => Boolean(import.meta.env.DEV && this.devRules?.autoSpawn === false),
+    };
+  }
+
+  toggleControlMode(): ControlMode {
+    this.controlMode = this.controlMode === 'auto_cruise' ? 'manual' : 'auto_cruise';
+    this.events.emit('control:changed', { mode: this.controlMode });
+    return this.controlMode;
+  }
+
+  setControlMode(mode: ControlMode): void {
+    if (this.controlMode === mode) return;
+    this.controlMode = mode;
+    this.events.emit('control:changed', { mode });
+  }
+
+  handleWorldTap(worldX: number, worldY: number): boolean {
+    if (this.phase !== 'playing') return false;
+    // 1. Check clickable Boss weapon parts first so players can dismantle specific threats!
+    for (const e of this.combat.enemies) {
+      if (e.kind === 'boss' && e.bossParts) {
+        for (const p of e.bossParts) {
+          if (p.destroyed) continue;
+          const wp = getBossPartWorldPosition(e, p);
+          if (Math.hypot(wp.x - worldX, wp.y - worldY) <= p.radius + 22) {
+            this.combat.focusTargetId = e.id;
+            this.combat.focusPartKey = p.key;
+            this.combat.focusTimer = 3.5;
+            if (this.tutorialStep === 2) this.completeTutorial();
+            this.combat.pushVfx('shockwave', wp.x, wp.y, p.radius + 14, '#ffd84c', 0.36);
+            this.combat.pushVfx('floating_text', wp.x, wp.y - 24, 15, '#fde047', 0.85, `集火 ${p.label}!`);
+            return true;
+          }
+        }
+      }
+    }
+    // 2. Fallback: tap enemy or Boss center (auto-selects highest-priority Boss weapon part!)
+    for (const e of this.combat.enemies) {
+      if (Math.hypot(e.x - worldX, e.y - worldY) <= e.radius + 26) {
+        this.combat.focusTargetId = e.id;
+        this.combat.focusPartKey = e.kind === 'boss' ? (pickPriorityBossPart(e)?.key ?? null) : null;
+        this.combat.focusTimer = 3.5;
+        if (this.tutorialStep === 2) this.completeTutorial();
+        this.combat.pushVfx('shockwave', e.x, e.y, e.radius + 16, '#ffd84c', 0.36);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  update(frameDtSec: number): number {
+    return this.stepper.advance(frameDtSec, (dt) => this.tick(dt));
+  }
+
+  addTrauma(amount: number, dirX = 0, dirY = 0): void {
+    this.cameraTrauma = Math.min(1, Math.max(0, this.cameraTrauma + amount));
+    this.screenShake = Math.round(this.cameraTrauma * this.cameraTrauma * 20);
+    const len = Math.hypot(dirX, dirY);
+    if (len > 0) {
+      this.kickX = (-dirX / len) * this.screenShake;
+      this.kickY = (-dirY / len) * this.screenShake;
+    }
+  }
+
+  awardPoints(amount: number): void {
+    const delta = Math.max(0, Math.floor(amount));
+    if (delta <= 0) return;
+    this.score += delta;
+    this.events.emit('score:changed', { score: this.score, delta });
+  }
+
+  beginDragFromTray(index: number, screenX = 0, screenY = 0): boolean {
+    const slot = this.tray[index];
+    if (this.drag || !slot || !slot.color || slot.cooldown > 0 || this.phase !== 'playing') return false;
+    const w = this.screenToWorld(screenX, screenY);
+    this.dragStartWorldX = w.x; this.dragStartWorldY = w.y;
+    this.timeScale = DRAG_SCALE;
+    this.drag = { active: true, source: 'tray', sourceIndexOrId: index, color: slot.color, tier: 1, screenX, screenY, worldX: w.x, worldY: w.y, snapIndex: null, preview: null };
+    return true;
+  }
+
+  beginDragFromAirdrop(id: number, screenX = 0, screenY = 0): boolean {
+    const drop = this.airdrops.find((c) => c.id === id);
+    if (this.drag || !drop || this.phase !== 'playing') return false;
+    this.dragStartWorldX = drop.x; this.dragStartWorldY = drop.y;
+    this.timeScale = DRAG_SCALE;
+    this.drag = { active: true, source: 'airdrop', sourceIndexOrId: id, color: drop.color, tier: drop.tier, screenX, screenY, worldX: drop.x, worldY: drop.y, snapIndex: null, preview: null };
+    this.events.emit('core:picked_up', { color: drop.color, tier: drop.tier, source: 'airdrop' });
+    return true;
+  }
+
+  beginDragFromSegment(segmentId: number, screenX: number, screenY: number): boolean {
+    if (this.drag || this.phase !== 'playing') return false;
+    const originalIndex = this.serpent.segments.findIndex((s) => s.id === segmentId);
+    const seg = this.serpent.detachSegment(originalIndex);
+    if (!seg) return false;
+    const w = this.screenToWorld(screenX, screenY);
+    this.dragStartWorldX = seg.x; this.dragStartWorldY = seg.y;
+    this.timeScale = DRAG_SCALE;
+    this.drag = {
+      active: true, source: 'segment', sourceIndexOrId: segmentId, color: seg.color, tier: seg.tier,
+      originalSegmentId: segmentId, originalIndex, originalHp: seg.hp, originalMaxHp: seg.maxHp,
+      screenX, screenY, worldX: w.x, worldY: w.y, snapIndex: null, preview: null,
+    };
+    this.events.emit('core:picked_up', { color: seg.color, tier: seg.tier, source: 'segment' });
+    return true;
+  }
+
+  /** Computes responsive magnetic lock & far-range guide radii tuned for both portrait phones & landscape desktops. */
+  getDragRadii(source: DragState['source']): { snapRadius: number; guideRadius: number } {
+    const shortSide = Math.min(this.viewWidth, this.viewHeight);
+    const portrait = this.viewHeight > this.viewWidth;
+    if (source === 'segment') {
+      // Crisp reorder snap along spine while preserving clean grenade fling zone (>= ~110px)
+      const snapRadius = Math.round(Math.max(96, Math.min(108, shortSide * 0.115)));
+      return { snapRadius, guideRadius: snapRadius };
+    }
+    // Generous ergonomic supply snap so fingers/thumbs never have to cover the snake body!
+    const forgeBoost = this.tech.forge ? 1.08 : 1;
+    const snapRadius = Math.round(Math.max(210, Math.min(280, shortSide * (portrait ? 0.35 : 0.24))) * forgeBoost);
+    const guideRadius = Math.round(Math.max(460, shortSide * (portrait ? 0.78 : 0.68)));
+    return { snapRadius, guideRadius };
+  }
+
+  updateDrag(screenX: number, screenY: number, worldX?: number, worldY?: number): DragState | null {
+    if (!this.drag) return null;
+    const w = worldX === undefined || worldY === undefined ? this.screenToWorld(screenX, screenY) : { x: worldX, y: worldY };
+    this.drag.screenX = screenX; this.drag.screenY = screenY;
+    this.drag.worldX = w.x; this.drag.worldY = w.y;
+    const excl = this.drag.source === 'segment' ? this.drag.originalSegmentId : undefined;
+    const { snapRadius, guideRadius } = this.getDragRadii(this.drag.source);
+    const prevGap = this.drag.snapIndex;
+    this.drag.preview = this.serpent.previewInsertion(w.x, w.y, this.drag.color, this.drag.tier, excl, snapRadius, prevGap);
+    this.drag.snapIndex = this.drag.preview?.insertIndex ?? null;
+    if (this.drag.snapIndex !== null && this.drag.snapIndex !== prevGap && this.drag.preview) {
+      this.events.emit('core:slot_hovered', { index: this.drag.snapIndex, kind: this.drag.preview.kind });
+    }
+    this.serpent.setPartingTarget(this.drag.snapIndex, this.drag.tier);
+    this.drag.guide = !this.drag.preview && this.drag.source !== 'segment'
+      ? this.serpent.findRecommendedGuide(w.x, w.y, this.drag.color, this.drag.tier, guideRadius)
+      : null;
+    this.timeScale = DRAG_SCALE;
+    return this.drag;
+  }
+
+  cancelDrag(): void {
+    if (this.drag?.source === 'segment') this.serpent.restoreDetachedSegment();
+    this.drag = null;
+    this.serpent.setPartingTarget(null);
+    this.timeScale = 1;
+  }
+
+  endDrag(): boolean {
+    if (!this.drag || !this.drag.active) return false;
+    const pending = this.drag;
+    this.drag = null;
+    this.serpent.setPartingTarget(null);
+    this.timeScale = 1;
+    const dragDist = Math.hypot(pending.worldX - this.dragStartWorldX, pending.worldY - this.dragStartWorldY);
+
+    if (pending.source === 'segment') {
+      if (this.phase !== 'playing') { this.serpent.restoreDetachedSegment(); return false; }
+      if (pending.snapIndex !== null) return this.serpent.moveSegment(pending.originalIndex, pending.snapIndex, pending.worldX, pending.worldY).index >= 0;
+      const rad = [0, 112, 144, 180][pending.tier];
+      const hasTarget = this.combat.enemies.some((e) => Math.hypot(e.x - pending.worldX, e.y - pending.worldY) <= rad + e.radius)
+        || this.combat.buildings.some((b) => !b.destroyed && Math.hypot(b.x - pending.worldX, b.y - pending.worldY) <= rad + Math.max(b.w, b.h) * 0.45);
+      const isDamaged = pending.originalHp / Math.max(1, pending.originalMaxHp) < 0.5;
+      if (dragDist >= 85 && (hasTarget || isDamaged) && this.serpent.segments.length >= 1) {
+        this.combat.launchCoreGrenade(pending.color, pending.tier, this.dragStartWorldX, this.dragStartWorldY, pending.worldX, pending.worldY);
+        this.serpent.clearDetachedSegment();
+        this.events.emit('segment:ejected', { id: pending.originalSegmentId, color: pending.color, tier: pending.tier, x: pending.worldX, y: pending.worldY });
+        return true;
+      }
+      this.serpent.restoreDetachedSegment();
+      return false;
+    }
+
+    if (pending.source === 'airdrop' && pending.snapIndex === null && dragDist < 28) {
+      return this.collectAirdrop(pending.sourceIndexOrId);
+    }
+    if (pending.snapIndex === null) return false;
+    const res = this.serpent.insertCore(pending.snapIndex, pending.color, pending.tier, pending.worldX, pending.worldY);
+    if (res.index < 0 && res.merged === 0 && res.mixed === 0) return false;
+    if (pending.source === 'tray') {
+      const slot = this.tray[pending.sourceIndexOrId];
+      if (slot) { slot.color = null; slot.cooldown = slot.maxCooldown; slot.maxCooldown = this.getTrayCooldown(); }
+    } else {
+      const idx = this.airdrops.findIndex((d) => d.id === pending.sourceIndexOrId);
+      if (idx >= 0) {
+        const drop = this.airdrops[idx];
+        this.airdrops.splice(idx, 1);
+        this.events.emit('airdrop:caught', { id: drop.id, color: drop.color, tier: drop.tier });
+      }
+    }
+    if (res.merged > 0) this.checkMixUnlock();
+    return true;
+  }
+
+  setViewport(width: number, height: number): void {
+    this.viewWidth = Math.max(1, width);
+    this.viewHeight = Math.max(1, height);
+    this.updateCamera(0);
+  }
+
+  setSteeringInput(input: SteeringInput): void {
+    this.steeringInput = {
+      steerTarget: input.steerTarget ? { ...input.steerTarget } : null,
+      steerDir: input.steerDir ? { ...input.steerDir } : null,
+      boost: input.boost === true,
+      autoTarget: null,
+    };
+    if (input.boost) this.serpent.activateBoost();
+  }
+
+  activateBoost(): boolean {
+    const ok = this.serpent.activateBoost();
+    if (ok && this.tutorialStep === 2) this.completeTutorial();
+    return ok;
+  }
+
+  screenToWorld(sx: number, sy: number): { x: number; y: number } {
+    return { x: this.cameraX + (sx - this.viewWidth / 2), y: this.cameraY + (sy - this.viewHeight / 2) };
+  }
+
+  worldToScreen(wx: number, wy: number): { x: number; y: number } {
+    return { x: wx - this.cameraX + this.viewWidth / 2, y: wy - this.cameraY + this.viewHeight / 2 };
+  }
+
+  setActiveTheme(theme: ThemeId): boolean {
+    if (!this.unlockedThemes.includes(theme)) return false;
+    this.themeId = theme;
+    this.trialThemeId = null;
+    if (this.phase === 'title') {
+      this.combat.reset(1, {}, 1337, theme);
+    }
+    this.events.emit('theme:changed', { theme, trial: false });
+    return true;
+  }
+
+  recordThemeAd(theme: ThemeId): number {
+    const p = getThemeProfile(theme);
+    if (p.free) return 0;
+    this.themeAdProgress[theme] = Math.min(p.unlockAdsRequired, this.themeAdProgress[theme] + 1);
+    if (this.themeAdProgress[theme] >= p.unlockAdsRequired && !this.unlockedThemes.includes(theme)) this.unlockedThemes.push(theme);
+    return this.themeAdProgress[theme];
+  }
+
+  startThemeTrial(theme: ThemeId): boolean {
+    const p = getThemeProfile(theme);
+    if (p.free) return this.setActiveTheme(theme);
+    this.trialThemeId = theme;
+    if (this.phase === 'title') {
+      this.combat.reset(1, {}, 1337, theme);
+    }
+    this.events.emit('theme:changed', { theme, trial: true });
+    return true;
+  }
+
+  reviveWithAd(): boolean {
+    if (this.phase !== 'gameover' || this.reviveUsed) return false;
+    this.reviveUsed = true;
+    this.phase = 'playing';
+    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
+    this.serpent.healAll(48);
+    this.hitstopTimer = 0;
+    return true;
+  }
+
+  claimDoubleCoinsWithAd(save: GameSaveV2): number {
+    if (this.phase !== 'gameover' || this.doubleCoinsClaimed) return 0;
+    const bonus = Math.max(0, this.lastRunCoins);
+    if (bonus <= 0) return 0;
+    this.doubleCoinsClaimed = true;
+    save.coins += bonus;
+    this.lastRunCoins += bonus;
+    return bonus;
+  }
+
+  completeTutorial(): void {
+    this.tutorialStep = 3;
+    this.tutorialCompleted = true;
+  }
+
+  resetTutorial(): void {
+    this.tutorialCompleted = false;
+    if (this.phase === 'playing') {
+      this.tutorialStep = 0;
+      this.tutorialStepTimer = 0;
+    }
+  }
+
+  hydrateFromSave(save: GameSaveV2): void {
+    this.upgrades = { ...save.upgrades };
+    this.tech = { ...save.tech };
+    this.themeId = save.activeTheme;
+    this.trialThemeId = null;
+    this.unlockedThemes = [...save.unlockedThemes];
+    this.themeAdProgress = { ...save.themeAdProgress };
+    this.controlMode = save.controlMode === 'manual' ? 'manual' : 'auto_cruise';
+    this.tutorialCompleted = save.tutorialCompleted === true;
+    if (this.phase === 'title') {
+      this.combat.reset(1, {}, 1337, this.themeId);
+    }
+  }
+
+  applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' = 'gameover'): GameSaveV2 {
+    save.activeTheme = this.themeId;
+    save.unlockedThemes = [...this.unlockedThemes];
+    save.themeAdProgress = { ...this.themeAdProgress };
+    save.upgrades = { ...this.upgrades };
+    save.tech = { ...this.tech };
+    save.controlMode = this.controlMode;
+    save.tutorialCompleted = this.tutorialCompleted || save.tutorialCompleted;
+    save.bestScore = Math.max(save.bestScore, this.score);
+    save.bestDistrict = Math.max(save.bestDistrict, this.district);
+    if (bankRunCoins) {
+      const settled = this.economy.settleIntoWallet({
+        walletBefore: save.coins,
+        completedRunsBefore: save.totalRuns,
+        upgrades: this.upgrades,
+        reason,
+      });
+      if (settled.deltaCoins > 0) {
+        save.coins += settled.deltaCoins;
+        this.lastRunCoins += settled.deltaCoins;
+      }
+      if (settled.incrementRunCount) {
+        save.totalRuns += 1;
+      }
+      this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+    }
+    return save;
+  }
+
+  unlockThemeWithCoins(theme: ThemeId, walletCoins: number): boolean {
+    const p = getThemeProfile(theme);
+    if (p.free || this.unlockedThemes.includes(theme) || walletCoins < p.unlockCoins) return false;
+    this.unlockedThemes.push(theme);
+    this.themeAdProgress[theme] = p.unlockAdsRequired;
+    return true;
+  }
+
+  purchaseMetaUpgrade(key: UpgradeKey, walletCoins: number): number {
+    const cfg = UPGRADE_CONFIGS[key];
+    if (!cfg) return walletCoins;
+    const lv = this.upgrades[key] ?? 0;
+    if (lv >= cfg.maxLevel) return walletCoins;
+    const cost = getUpgradeCost(key, lv + 1);
+    if (walletCoins < cost) return walletCoins;
+    this.upgrades[key] = lv + 1;
+    return walletCoins - cost;
+  }
+
+  canPurchaseTacticalTech(key: TechKey, walletCoins: number): boolean {
+    const cfg: TacticalTechSpec | undefined = TACTICAL_TECH_MAP[key];
+    if (!cfg || this.tech[key]) return false;
+    return cfg.isUnlockedByPrereq(this.upgrades, this.tech) && walletCoins >= cfg.cost;
+  }
+
+  purchaseTacticalTech(key: TechKey, walletCoins: number): number {
+    const cfg = TACTICAL_TECH_MAP[key];
+    if (!cfg || !this.canPurchaseTacticalTech(key, walletCoins)) return walletCoins;
+    this.tech[key] = true;
+    return walletCoins - cfg.cost;
+  }
+
+  spawnBattlefieldAirdrop(nearX?: number, nearY?: number, forcedColor?: PrimaryColor, forcedGolden = false): AirdropCore {
+    if (this.airdrops.length >= MAX_DROPS) {
+      const held = this.drag?.source === 'airdrop' ? this.drag.sourceIndexOrId : null;
+      this.airdrops.splice(this.airdrops.findIndex(d => d.id !== held), 1);
+    }
+    const id = this.nextAirdropId++;
+    const isGolden = forcedGolden;
+    const tier: 1 | 2 = isGolden ? 2 : 1;
+    const color = forcedColor ?? this.pickSmartAirdropColor(tier);
+    this.recentDropColors.push(color);
+    if (this.recentDropColors.length > 2) this.recentDropColors.shift();
+    const angle = (id * 2.399) % (Math.PI * 2);
+    const maxRing = Math.min(240, Math.max(155, Math.min(this.viewWidth, this.viewHeight) * 0.34));
+    const dist = Math.min(maxRing, 165 + (id * 53) % 90);
+    let rawX = nearX ?? (this.serpent.headX + Math.cos(angle) * dist);
+    let rawY = nearY ?? (this.serpent.headY + Math.sin(angle) * dist);
+    // When spawning dynamically (no explicit coordinate), nudge clear of long serpent segments & Boss
+    if (nearX === undefined && nearY === undefined) {
+      for (let pass = 0; pass < 2; pass += 1) {
+        for (const seg of this.serpent.segments) {
+          const dx = rawX - seg.x;
+          const dy = rawY - seg.y;
+          const d = Math.hypot(dx, dy);
+          if (d < 105) {
+            const nx = d > 1 ? dx / d : Math.cos(angle);
+            const ny = d > 1 ? dy / d : Math.sin(angle);
+            rawX += nx * (105 - d);
+            rawY += ny * (105 - d);
+          }
+        }
+        const boss = this.combat.enemies.find((e) => e.kind === 'boss');
+        if (boss) {
+          const dx = rawX - boss.x;
+          const dy = rawY - boss.y;
+          const d = Math.hypot(dx, dy);
+          const minBossD = boss.radius + 88;
+          if (d < minBossD) {
+            const nx = d > 1 ? dx / d : Math.cos(angle);
+            const ny = d > 1 ? dy / d : Math.sin(angle);
+            rawX += nx * (minBossD - d);
+            rawY += ny * (minBossD - d);
+          }
+        }
+      }
+    }
+    // Keep new supplies comfortably clear of top HUD bar and bottom controls on both desktop & portrait!
+    const topSafe = this.viewHeight > this.viewWidth ? 168 : 106;
+    const bottomSafe = 114;
+    const marginX = Math.max(0, this.viewWidth / 2 - 74);
+    const minY = Math.max(120, this.cameraY - this.viewHeight / 2 + topSafe);
+    const maxY = Math.min(WORLD_HEIGHT - 120, this.cameraY + this.viewHeight / 2 - bottomSafe);
+    const x = Math.max(this.cameraX - marginX, Math.min(this.cameraX + marginX, rawX));
+    const y = maxY > minY ? Math.max(minY, Math.min(maxY, rawY)) : Math.max(120, Math.min(WORLD_HEIGHT - 120, rawY));
+    const drop: AirdropCore = {
+      id,
+      color,
+      tier,
+      x: Math.max(120, Math.min(WORLD_WIDTH - 120, x)),
+      y: Math.max(120, Math.min(WORLD_HEIGHT - 120, y)),
+      dropHeight: 56,
+      vx: Math.cos(angle) * 20,
+      vy: Math.sin(angle) * 14,
+      ttl: DROP_LIFETIME,
+      maxTtl: DROP_LIFETIME,
+      golden: isGolden,
+      phase: 'descending',
+    };
+    this.sinceLastDrop = 0;
+    this.airdrops.push(drop);
+    this.events.emit('airdrop:spawned', { id: drop.id, color, tier: drop.tier, x: drop.x, y: drop.y });
+    return drop;
+  }
+
+  private pickSmartAirdropColor(tier: 1 | 2): PrimaryColor {
+    const primaries: PrimaryColor[] = ['red', 'yellow', 'blue'];
+    // Never spawn the exact same primary 3 times in a row.
+    const banned = this.recentDropColors.length >= 2 && this.recentDropColors[0] === this.recentDropColors[1]
+      ? this.recentDropColors[1]
+      : null;
+    const { damagedTriples, triples, mixes } = this.serpent.findLegalTripleColors(tier);
+    const allowed = (arr: PrimaryColor[]) => arr.filter((c) => c !== banned);
+    const preferred = allowed(damagedTriples)[0] ?? allowed(triples)[0] ?? allowed(mixes)[0] ?? null;
+    const roll = this.rng.next();
+    if (preferred && roll < this.director.getAirdropHelpChance()) return preferred;
+    const pool = primaries.filter((c) => c !== banned);
+    return pool[Math.floor(this.rng.next() * pool.length) % pool.length];
+  }
+
+  private getTrayCooldown(): number { return Math.max(0.45, 1.35 - this.upgrades.supply * 0.11); }
+
+  private tick(dt: number): void {
+    if (this.phase !== 'playing') return;
+    this.elapsedSec += dt;
+    if (this.tutorialStep < 3) {
+      this.tutorialStepTimer += dt;
+      if (this.tutorialStep === 1 && this.tutorialStepTimer >= 13) {
+        this.tutorialStep = 2;
+        this.tutorialStepTimer = 0;
+      } else if (this.tutorialStep === 2 && this.tutorialStepTimer >= 11) {
+        this.completeTutorial();
+      }
+    }
+    this.comboTimer = Math.max(0, this.comboTimer - dt);
+    this.bannerTimer = Math.max(0, this.bannerTimer - dt);
+    if (this.bannerTimer === 0) this.bannerText = '';
+    if (this.comboTimer <= 0) this.comboCount = 0;
+
+    if (this.bossEntrance) {
+      this.bossEntrance.elapsed += dt;
+      if (this.bossEntrance.elapsed >= this.bossEntrance.duration) this.bossEntrance = null;
+    }
+
+    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.45);
+    this.screenShake = Math.round(this.cameraTrauma * this.cameraTrauma * 20);
+    const damp = this.cameraTrauma > 0 ? Math.exp(-12 * dt) : 0;
+    this.kickX *= damp; this.kickY *= damp;
+
+    if (this.serpentCollapseTimer > 0) {
+      // Dramatic 1.15s Titan collapse sequence (chain blasts along head & body before Game Over modal!)
+      this.serpentCollapseTimer = Math.max(0, this.serpentCollapseTimer - dt);
+      this.collapseNextPopAt -= dt;
+      if (this.collapseNextPopAt <= 0 && this.serpent.segments.length > 0) {
+        this.collapseNextPopAt = 0.16;
+        const popped = this.serpent.segments.shift();
+        if (popped) {
+          this.combat.spawnSegmentDismantle(popped.x, popped.y, popped.color, popped.tier);
+          this.addTrauma(0.32);
+        }
+      }
+      this.combat.updateFx(dt, this.serpent);
+      if (this.serpentCollapseTimer <= 0) {
+        this.setGameOver();
+      }
+      return;
+    }
+
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      this.combat.updateFx(dt, this.serpent);
+      if (!(import.meta.env.DEV && this.devRules?.autoBoss === false)) {
+        this.combat.checkBossSpawn(this.serpent.headX, this.serpent.headY);
+      }
+      return;
+    }
+
+    if (import.meta.env.DEV) {
+      this.serpent.devInvincible = this.devRules?.playerInvincible === true;
+    }
+    this.serpent.colorMixUnlocked = this.colorMixUnlocked;
+    const autoTarget = this.combat.getAutoTarget(this.serpent.headX, this.serpent.headY);
+    const hasManual = this.steeringInput.steerTarget !== null || this.steeringInput.steerDir !== null;
+    const input: SteeringInput = this.drag?.active
+      ? { steerTarget: null, steerDir: null, boost: false, autoTarget }
+      : hasManual
+        ? { ...this.steeringInput, autoTarget: null }
+        : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget };
+
+    const effDt = dt * this.timeScale;
+    this.serpent.update(effDt, input, this.combat.layout.id);
+    // Physical spine parting always runs at unscaled real dt (~120ms snappy even during 18% drag slow-mo!)
+    this.serpent.updateParting(dt);
+    this.updateCamera(effDt);
+    this.director.update(
+      effDt,
+      this.district,
+      this.destruction / Math.max(1, this.destructionTarget),
+      this.serpent.segments,
+      this.serpent.headCoreHp,
+      this.serpent.headCoreMaxHp,
+    );
+    this.combat.update(
+      effDt,
+      this.serpent,
+      this.district,
+      UPGRADE_CONFIGS.bounty.value(this.upgrades.bounty),
+      UPGRADE_CONFIGS.armor.value(this.upgrades.armor),
+      import.meta.env.DEV ? this.devRules : undefined,
+      this.director,
+    );
+    this.destruction = this.combat.destruction;
+    this.destructionTarget = this.combat.destructionTarget;
+    this.updateTray(effDt);
+    this.updateAirdrops(effDt);
+    if (this.drag) this.updateDrag(this.drag.screenX, this.drag.screenY);
+    this.checkMixUnlock();
+    if (this.serpent.headCoreHp <= 0 && !(import.meta.env.DEV && this.devRules?.playerInvincible)) {
+      this.beginSerpentCollapse();
+    }
+  }
+
+  private updateCamera(dt: number): void {
+    if (this.phase === 'title') { this.updateTitle(0); return; }
+    const middle = this.serpent.segments[Math.floor(this.serpent.segments.length / 2)];
+    const weight = middle ? Math.min(0.78, this.serpent.segments.length * 0.06) : 0;
+    const lookAhead = 42 * (1 - weight);
+    const tx = this.serpent.headX + Math.cos(this.serpent.headAngle) * lookAhead + (middle ? (middle.x - this.serpent.headX) * weight : 0);
+    const ty = this.serpent.headY + Math.sin(this.serpent.headAngle) * lookAhead + (middle ? (middle.y - this.serpent.headY) * weight : 0);
+    const s = dt <= 0 ? 1 : Math.min(1, dt * 5.5);
+    this.cameraX += (tx - this.cameraX) * s + this.kickX * 0.12;
+    this.cameraY += (ty - this.cameraY) * s + this.kickY * 0.12;
+    this.clampCamera();
+  }
+
+  private clampCamera(): void {
+    const hw = this.viewWidth / 2;
+    const hh = this.viewHeight / 2;
+    this.cameraX = this.viewWidth >= WORLD_WIDTH ? WORLD_WIDTH / 2 : Math.max(hw, Math.min(WORLD_WIDTH - hw, this.cameraX));
+    this.cameraY = this.viewHeight >= WORLD_HEIGHT ? WORLD_HEIGHT / 2 : Math.max(hh, Math.min(WORLD_HEIGHT - hh, this.cameraY));
+  }
+
+  private updateTray(dt: number): void {
+    this.tray.forEach((slot) => {
+      slot.maxCooldown = this.getTrayCooldown();
+      if (slot.cooldown > 0) {
+        slot.cooldown = Math.max(0, slot.cooldown - dt);
+        if (slot.cooldown === 0 && slot.color === null) {
+          slot.color = (['red', 'yellow', 'blue'] as PrimaryColor[])[(slot.index + Math.floor(this.elapsedSec)) % 3];
+        }
+      }
+    });
+  }
+
+  findAirdropAt(x: number, y: number): AirdropCore | undefined {
+    let closest: AirdropCore | undefined;
+    let distance = 42;
+    for (const drop of this.airdrops) {
+      const d = Math.hypot(drop.x - x, drop.y - y);
+      if (d <= distance) { closest = drop; distance = d; }
+    }
+    return closest;
+  }
+
+  dropInterval(): number {
+    const cfg = getDifficultyConfig(this.district);
+    const mult = getMetaStats(this.upgrades).supplyRateMult;
+    return Number(Math.max(4.5, cfg.baseDropInterval / mult).toFixed(2));
+  }
+
+  private updateAirdrops(dt: number): void {
+    this.sinceLastDrop += dt;
+    this.dropTimer -= dt;
+    const allowSupply = !(import.meta.env.DEV && this.devRules?.autoSupply === false);
+    if (allowSupply && this.dropTimer <= 0 && this.sinceLastDrop >= MIN_DROP_COOLDOWN && this.airdrops.length < MAX_DROPS) {
+      this.dropTimer = this.dropInterval();
+      this.spawnBattlefieldAirdrop();
+    }
+    const portrait = this.viewHeight > this.viewWidth;
+    const topSafe = portrait ? 158 : 98;
+    const bottomSafe = 96;
+    const sidePad = 62;
+    const safeMinX = Math.max(100, this.cameraX - this.viewWidth / 2 + sidePad);
+    const safeMaxX = Math.min(WORLD_WIDTH - 100, this.cameraX + this.viewWidth / 2 - sidePad);
+    const safeMinY = Math.max(100, this.cameraY - this.viewHeight / 2 + topSafe);
+    const safeMaxY = Math.min(WORLD_HEIGHT - 100, this.cameraY + this.viewHeight / 2 - bottomSafe);
+    const escortR = Math.min(225, Math.max(150, Math.min(this.viewWidth, this.viewHeight) * 0.34));
+    const boss = this.combat.enemies.find((e) => e.kind === 'boss');
+    const velBlend = 1 - Math.exp(-5.4 * dt);
+
+    for (let i = this.airdrops.length - 1; i >= 0; i--) {
+      const d = this.airdrops[i];
+      if (this.drag?.source === 'airdrop' && this.drag.sourceIndexOrId === d.id) continue;
+      // x/y are the actual hit point. Altitude only affects the cast shadow.
+      d.dropHeight = Math.max(0, d.dropHeight - 96 * dt);
+      d.ttl -= dt;
+      if (d.ttl <= 0) {
+        this.airdrops.splice(i, 1);
+        continue;
+      }
+      d.phase = d.dropHeight > 0 ? 'descending' : d.ttl <= 3.0 ? 'expiring' : 'landed';
+
+      // 1. Colossatron-style Twin-Thruster Flanking Escort: hover comfortably beside the serpent!
+      const age = d.maxTtl - d.ttl;
+      const flankAng = (d.id * 2.399) + Math.sin(age * 0.45 + d.id) * 0.35;
+      const slotX = Math.max(safeMinX, Math.min(safeMaxX, this.serpent.headX + Math.cos(flankAng) * escortR));
+      const slotY = Math.max(safeMinY, Math.min(safeMaxY, this.serpent.headY + Math.sin(flankAng) * escortR));
+      const toSlotX = slotX - d.x;
+      const toSlotY = slotY - d.y;
+      const slotDist = Math.hypot(toSlotX, toSlotY);
+
+      const offScreen =
+        d.x < safeMinX - 18 || d.x > safeMaxX + 18 || d.y < safeMinY - 18 || d.y > safeMaxY + 18;
+      const catchingUp = offScreen || slotDist > 240;
+      let wantVx = 0;
+      let wantVy = 0;
+      if (slotDist > 26) {
+        const pullSpd = catchingUp
+          ? Math.min(390, 185 + slotDist * 0.78)
+          : Math.min(155, slotDist * 0.82);
+        wantVx += (toSlotX / slotDist) * pullSpd;
+        wantVy += (toSlotY / slotDist) * pullSpd;
+      }
+
+      // 2. Anti-Occlusion Repulsion: glide smoothly out from under long serpent bodies, shields, Bosses & sibling drops!
+      const pushFrom = (ox: number, oy: number, minDist: number, strength: number): void => {
+        const rx = d.x - ox;
+        const ry = d.y - oy;
+        const dist = Math.hypot(rx, ry);
+        if (dist >= minDist) return;
+        const nx = dist > 0.5 ? rx / dist : Math.cos(flankAng);
+        const ny = dist > 0.5 ? ry / dist : Math.sin(flankAng);
+        const mag = (minDist - dist) * strength;
+        wantVx += nx * mag;
+        wantVy += ny * mag;
+      };
+
+      pushFrom(this.serpent.headX, this.serpent.headY, 118, 2.8);
+      for (const seg of this.serpent.segments) {
+        pushFrom(seg.x, seg.y, 96, 3.2);
+      }
+      if (boss) {
+        pushFrom(boss.x, boss.y, boss.radius + 82, 3.4);
+      }
+      for (let j = 0; j < this.airdrops.length; j += 1) {
+        if (j === i) continue;
+        const other = this.airdrops[j];
+        pushFrom(other.x, other.y, 88, 2.4);
+      }
+
+      // 3. Soft camera-safe viewport guidance (keeps pods clear of top HUD & bottom controls)
+      if (d.x < safeMinX) wantVx += Math.min(260, (safeMinX - d.x) * 3.5);
+      else if (d.x > safeMaxX) wantVx -= Math.min(260, (d.x - safeMaxX) * 3.5);
+      if (d.y < safeMinY) wantVy += Math.min(260, (safeMinY - d.y) * 3.5);
+      else if (d.y > safeMaxY) wantVy -= Math.min(260, (d.y - safeMaxY) * 3.5);
+
+      // 4. Organic twin-thruster idle bob so peripheral vision tracks it effortlessly
+      const bobPhase = d.id * 2.4 + age * 1.8;
+      wantVx += Math.sin(bobPhase * 0.7) * 14;
+      wantVy += Math.cos(bobPhase * 1.4) * 16;
+
+      const maxSpd = catchingUp ? 400 : 215;
+      const wantLen = Math.hypot(wantVx, wantVy);
+      if (wantLen > maxSpd) {
+        wantVx = (wantVx / wantLen) * maxSpd;
+        wantVy = (wantVy / wantLen) * maxSpd;
+      }
+
+      d.vx += (wantVx - d.vx) * velBlend;
+      d.vy += (wantVy - d.vy) * velBlend;
+      d.x = Math.max(96, Math.min(WORLD_WIDTH - 96, d.x + d.vx * dt));
+      d.y = Math.max(96, Math.min(WORLD_HEIGHT - 96, d.y + d.vy * dt));
+    }
+  }
+
+  private collectAirdrop(id: number): boolean {
+    const idx = this.airdrops.findIndex(d => d.id === id);
+    if (idx < 0) return false;
+    const drop = this.airdrops[idx];
+    // Quick-tap smartly snaps into an available triple-upgrade / chain slot (e.g., 3x Blue Shield -> ★2!) before falling back to tail!
+    const guide = this.serpent.findRecommendedGuide(drop.x, drop.y, drop.color, drop.tier, 2400);
+    const targetIndex = guide && (guide.kind === 'chain' || guide.kind === 'upgrade')
+      ? guide.insertIndex
+      : this.serpent.segments.length;
+    if (this.serpent.insertCore(targetIndex, drop.color, drop.tier, drop.x, drop.y).index < 0) return false;
+    this.airdrops.splice(idx, 1);
+    this.events.emit('airdrop:caught', { id: drop.id, color: drop.color, tier: drop.tier });
+    return true;
+  }
+
+  private checkMixUnlock(): void {
+    this.colorMixUnlocked = true;
+    this.serpent.colorMixUnlocked = true;
+  }
+
+  private damageHead(amount: number, shieldBreak = 1, shieldPierce = 0): void {
+    if (import.meta.env.DEV && this.devRules?.playerInvincible) return;
+    const scaled = amount * (this.serpent.isBoosting ? 0.5 : 1) * (this.serpent.segments.length > 0 ? 0.4 : 1);
+    const capped = capIncomingDamage(scaled, this.serpent.headCoreMaxHp, this.elapsedSec, this.headDamageHistory);
+    if (capped <= 0) return;
+    const activeShield = this.serpent.headShieldTimer > 0 ? this.serpent.headShieldHp : 0;
+    const { shieldLoss, hpDamage } = computeShieldDamage(capped, activeShield, shieldBreak, shieldPierce);
+    if (shieldLoss > 0) {
+      this.serpent.headShieldHp = Math.max(0, this.serpent.headShieldHp - shieldLoss);
+      if (this.serpent.headShieldHp <= 0.01) {
+        this.serpent.headShieldHp = 0;
+        this.serpent.headShieldTimer = 0;
+      }
+    }
+    if (hpDamage > 0) {
+      this.serpent.headCoreHp = Math.max(0, this.serpent.headCoreHp - hpDamage);
+      // Tactical Tech — Emergency Repair: once per run when head drops to <=25% HP (still alive), heal +18% Max HP!
+      if (
+        this.tech.repair
+        && !this.emergencyRepairUsed
+        && this.serpent.headCoreHp > 0
+        && this.serpent.headCoreHp <= this.serpent.headCoreMaxHp * 0.25
+      ) {
+        this.emergencyRepairUsed = true;
+        const healAmt = Math.round(this.serpent.headCoreMaxHp * 0.18);
+        this.serpent.headCoreHp = Math.min(this.serpent.headCoreMaxHp, this.serpent.headCoreHp + healAmt);
+        this.combat.pushVfx('heal', this.serpent.headX, this.serpent.headY, 56, '#35cb7e', 0.55);
+        this.combat.pushVfx('floating_text', this.serpent.headX, this.serpent.headY - 36, 18, '#6ee7b7', 1.15, `应急修复 +${healAmt}!`);
+      }
+    }
+  }
+
+  private handleRitualBurst(ritual: import('./types').CoreRitualFx): void {
+    if (ritual.kind === 'insert') {
+      this.addTrauma(0.12, ritual.x - this.serpent.headX, ritual.y - this.serpent.headY);
+      return;
+    }
+    const isUpgrade = ritual.kind === 'upgrade';
+    this.hitstopTimer = Math.max(this.hitstopTimer, isUpgrade ? (ritual.resultTier === 3 ? 0.075 : 0.05) : 0.035);
+    this.addTrauma(isUpgrade ? 0.38 + ritual.resultTier * 0.1 : 0.3, ritual.x - this.serpent.headX, ritual.y - this.serpent.headY);
+    if (ritual.label) {
+      this.combat.pushVfx('floating_text', ritual.x, ritual.y - 36, 18, '#ffca7a', 1.15, ritual.label);
+    }
+  }
+
+  private handleBossDefeated(): void {
+    if (this.phase !== 'playing') return;
+    this.runBossesDefeated += 1;
+    const clearedCfg = getDifficultyConfig(this.district);
+    this.events.emit('district:cleared', { district: this.district, score: this.score });
+    if (import.meta.env.DEV && this.devRules?.autoAdvance === false) {
+      this.combat.bossSpawned = false;
+      return;
+    }
+    // Surviving segments & head receive modest inter-district repair (+8 HP normal, +22 HP sector finale; destroyed cores stay gone!)
+    this.serpent.healAll(clearedCfg.clearRepairHp);
+    this.district += 1;
+    this.economy.advanceDistrict(this.district);
+    this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+    const nextSeed = (this.runSeed ^ Math.imul(this.district, 2654435761)) >>> 0;
+    this.combat.reset(this.district, this.buildCombatCallbacks(), nextSeed, this.themeId);
+    this.destruction = 0;
+    this.colorMixUnlocked = true;
+    this.serpent.colorMixUnlocked = true;
+    // Guaranteed Boss Spoils: deliver 1 celebratory Golden ★2 Tactical Core right beside the serpent in the new district!
+    this.spawnBattlefieldAirdrop(
+      this.serpent.headX + Math.cos(this.serpent.headAngle + 0.65) * 165,
+      this.serpent.headY + Math.sin(this.serpent.headAngle + 0.65) * 165,
+      undefined,
+      true,
+    );
+    if (clearedCfg.stageInSector === 2) {
+      this.bannerText = `战区 ${clearedCfg.sector} 制霸 · 全蛇微修 +${clearedCfg.clearRepairHp} HP`;
+      this.bannerTimer = 3.2;
+    }
+  }
+
+  private beginSerpentCollapse(): void {
+    if (this.phase !== 'playing' || this.serpentCollapseTimer > 0) return;
+    this.cancelDrag();
+    this.serpentCollapseTimer = 1.05;
+    this.collapseNextPopAt = 0.14;
+    this.combat.spawnHeadCollapse(this.serpent.headX, this.serpent.headY, this.trialThemeId ?? this.themeId, this.serpent.headAngle);
+    this.addTrauma(0.9);
+    this.events.emit('serpent:collapsing', { x: this.serpent.headX, y: this.serpent.headY });
+  }
+
+  private setGameOver(): void {
+    if (this.phase === 'gameover') return;
+    this.phase = 'gameover';
+    this.cancelDrag();
+    this.events.emit('run:gameover', { score: this.score, district: this.district });
+  }
+}

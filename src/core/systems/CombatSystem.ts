@@ -1,0 +1,1442 @@
+import { SeededRng, type TypedEventBus } from '@rgc/game-kit/core';
+import {
+  BIO_ENERGY_BONUS,
+  getBiomeLayout,
+  roadPoint,
+  THERMAL_DAMAGE,
+  THERMAL_RADIUS,
+} from '../data/biomes';
+import { getBossTierSpec } from '../data/bossTiers';
+import {
+  getBossPartWorldPosition,
+  getContinuousSpawnRate,
+  getDifficultyConfig,
+  isEliteDue,
+  pickPriorityBossPart,
+  shouldSpawnBoss,
+} from '../data/difficulty';
+import { BOSS_BLUEPRINTS, ENEMY_SPECS, getEnemyEnergy } from '../data/enemies';
+import { BIOME_FACTIONS, BOSS_NAMES, bossRig } from '../data/factions';
+import { getDistrictConfig } from '../data/waves';
+import { getWeaponSpec } from '../data/weapons';
+import type {
+  AmbientCarrier,
+  BeamFx,
+  BossArchetype,
+  BossComponent,
+  BossPartKey,
+  Building,
+  BuildingKind,
+  CoreColor,
+  CoreEventMap,
+  CoreGrenade,
+  CoreRitualFx,
+  CoreTier,
+  DangerZone,
+  DyingBossState,
+  Enemy,
+  EnemyKind,
+  GroundDecal,
+  LootPickup,
+  NonBossEnemyKind,
+  Projectile,
+  RitualParticipant,
+  SandboxRules,
+  SerpentSegment,
+  ThemeId,
+  VfxBurst,
+  WreckageChunk,
+} from '../types';
+import { WORLD_HEIGHT, WORLD_WIDTH } from '../types';
+import { BossEncounterController, spawnVFormationAirWing, type BossEncounterHost } from './BossEncounterController';
+import type { DifficultyDirector } from './DifficultyDirector';
+import {
+  spawnBossLootPinata,
+  spawnBossPartDetach,
+  spawnEnemyDismantleChunks,
+  spawnFriendlySegmentDismantle,
+  spawnSerpentHeadDismantle,
+  stepLootPickups,
+  stepWreckagePhysics,
+} from './DismantleSystem';
+import { spawnTacticalSquad, stepBossBehavior, stepUnitBehavior, type EnemyAiContext } from './EnemyAiHelper';
+import type { SerpentSystem } from './SerpentSystem';
+
+export interface CombatCallbacks {
+  awardScore?: (amount: number) => void;
+  onBossDefeated?: () => void;
+  onHeadDamage?: (amount: number, shieldBreak?: number, shieldPierce?: number) => void;
+  onRitualBurst?: (ritual: CoreRitualFx) => void;
+  onBuildingDestroyed?: () => void;
+  onEnemyKilled?: (enemy: Enemy) => void;
+  onFirstEscortWaveCleared?: () => void;
+  onEliteGoldenDrop?: (x: number, y: number) => void;
+  isAutoSpawnDisabled?: () => boolean;
+}
+
+const CITY_PROGRESS_POOL = 188;
+const MILITARY_PROGRESS_CAP = 40;
+const ELITE_MIN_GAP_SEC = 6.0;
+
+const BUILDING_SPECS: Record<BuildingKind, { w: number; h: number; hp: number; bounty: number; progress: number }> = {
+  tower: { w: 120, h: 116, hp: 78, bounty: 4800, progress: 3 },
+  factory: { w: 128, h: 112, hp: 96, bounty: 6200, progress: 4 },
+  command: { w: 124, h: 116, hp: 122, bounty: 8800, progress: 5 },
+  reactor: { w: 120, h: 116, hp: 136, bounty: 14500, progress: 6 },
+};
+
+export class CombatSystem {
+  layout = getBiomeLayout('industrial');
+  buildings: Building[] = [];
+  enemies: Enemy[] = [];
+  projectiles: Projectile[] = [];
+  beams: BeamFx[] = [];
+  vfx: VfxBurst[] = [];
+  dangerZones: DangerZone[] = [];
+  carriers: AmbientCarrier[] = [];
+  decals: GroundDecal[] = [];
+  grenades: CoreGrenade[] = [];
+  rituals: CoreRitualFx[] = [];
+  wreckage: WreckageChunk[] = [];
+  loot: LootPickup[] = [];
+  dyingBoss: DyingBossState | null = null;
+  readonly bossEncounter = new BossEncounterController();
+  destruction = 0;
+  destructionTarget = 100;
+  militaryProgress = 0;
+  districtElapsedSec = 0;
+  bossElapsedSec = 0;
+  districtWallSec = 0;
+  bossSpawned = false;
+  bossEnraged = false;
+  focusTargetId: number | null = null;
+  focusPartKey: BossPartKey | null = null;
+  focusTimer = 0;
+
+  private nextGameplayId = 1;
+  private nextFxId = 1;
+  private spawnRng = new SeededRng(1337);
+  private spawnCredit = 0.0;
+  private batchIndex = 0;
+  private nextAirRaidSec = 20.0;
+  private lastEliteSpawnSec = -99;
+  private districtGoldenDropped = false;
+  private buildingProgressScale = 1;
+  private weaponDamageMult = 1;
+  private hunterTechEnabled = false;
+  private postSectorQuietTimer = 0;
+  private district = 1;
+  private triggeredElites: boolean[] = [];
+  private callbacks: CombatCallbacks = {};
+
+  constructor(private readonly events: TypedEventBus<CoreEventMap>) {}
+
+  setWeaponDamageMultiplier(mult: number): void {
+    this.weaponDamageMult = Math.max(0.5, mult);
+  }
+
+  setHunterTechEnabled(enabled: boolean): void {
+    this.hunterTechEnabled = enabled;
+  }
+
+  reset(district: number, callbacks?: CombatCallbacks, seed = 1337, theme: ThemeId = this.layout.id): void {
+    this.layout = getBiomeLayout(theme);
+    const safeSeed = (Math.floor(seed) >>> 0) || 1337;
+    this.district = district;
+    this.nextGameplayId = 1;
+    this.nextFxId = 1;
+    this.spawnRng = new SeededRng((safeSeed ^ Math.imul(district, 1597334677)) >>> 0);
+    if (callbacks) this.callbacks = callbacks;
+    const diff = getDifficultyConfig(district);
+    this.destruction = 0;
+    this.destructionTarget = diff.targetDestruction;
+    this.militaryProgress = 0;
+    this.districtElapsedSec = 0;
+    this.bossElapsedSec = 0;
+    this.districtWallSec = 0;
+    this.bossSpawned = false;
+    this.bossEnraged = false;
+    this.focusTargetId = null;
+    this.focusPartKey = null;
+    this.focusTimer = 0;
+    this.enemies = [];
+    this.projectiles = [];
+    this.beams = [];
+    this.vfx = [];
+    this.dangerZones = [];
+    this.decals = [];
+    this.grenades = [];
+    this.rituals = [];
+    this.wreckage = [];
+    this.loot = [];
+    this.dyingBoss = null;
+    this.spawnCredit = 0.0;
+    this.batchIndex = 0;
+    this.nextAirRaidSec = 20.0;
+    this.lastEliteSpawnSec = -99;
+    this.districtGoldenDropped = false;
+    // Opening rampage breather: 3.5s on D1-D2 (2.5s on D3+) before first scout squad rolls in!
+    this.postSectorQuietTimer = Math.max(diff.postSectorQuietSec, district <= 2 ? 3.5 : 2.5);
+    this.triggeredElites = diff.eliteSchedule.map(() => false);
+    this.bossEncounter.reset();
+    this.generateCityBlocks(district, safeSeed);
+    this.spawnInitialCarriers(safeSeed);
+  }
+
+  getAutoTarget(headX: number, headY: number): { x: number; y: number } | null {
+    const boss = this.enemies.find((e) => e.kind === 'boss');
+    if (boss) {
+      // Orbit around giant Bosses at ~185px standoff so both the Boss rig and combat projectiles shine clearly!
+      const dx = headX - boss.x;
+      const dy = headY - boss.y;
+      const dist = Math.hypot(dx, dy);
+      const orbitR = boss.radius + 115;
+      if (dist < orbitR + 60) {
+        const ang = Math.atan2(dy, dx) + 0.72;
+        return { x: boss.x + Math.cos(ang) * orbitR, y: boss.y + Math.sin(ang) * orbitR };
+      }
+      return { x: boss.x, y: boss.y };
+    }
+    let bestD = Infinity;
+    let best: { x: number; y: number } | null = null;
+    for (const b of this.buildings) {
+      if (b.destroyed) continue;
+      const d = Math.hypot(b.x - headX, b.y - headY);
+      // Avoid tight nose-circling loops on a building right beside our turning radius when others exist
+      const score = d < 75 ? d + 90 : d;
+      if (score < bestD) { bestD = score; best = { x: b.x, y: b.y }; }
+    }
+    return best;
+  }
+
+  launchCoreGrenade(color: CoreColor, tier: 1 | 2 | 3, startX: number, startY: number, targetX: number, targetY: number): void {
+    this.grenades.push({
+      id: this.nextGameplayId++,
+      color, tier, startX, startY, targetX, targetY,
+      x: startX, y: startY, elapsed: 0, duration: 0.26,
+      damage: [0, 120, 220, 390][tier],
+      radius: [0, 112, 144, 180][tier],
+    });
+  }
+
+  update(
+    dt: number,
+    serpent: SerpentSystem,
+    district: number,
+    bountyMult: number,
+    armorMult: number,
+    devRules?: Readonly<SandboxRules>,
+    director?: DifficultyDirector,
+  ): void {
+    if (dt <= 0) return;
+    this.district = district;
+    this.districtWallSec += dt;
+    if (this.bossSpawned) this.bossElapsedSec += dt;
+    else this.districtElapsedSec += dt;
+    if (this.focusTimer > 0) {
+      this.focusTimer = Math.max(0, this.focusTimer - dt);
+      if (this.focusTimer === 0) {
+        this.focusTargetId = null;
+        this.focusPartKey = null;
+      }
+    }
+    this.updateBuildings(dt, serpent, bountyMult);
+    this.updateCarriers(dt);
+    if (!(import.meta.env.DEV && devRules?.autoSpawn === false)) {
+      this.updateWaveSpawner(dt, serpent, director);
+    }
+    const enemyWeapons = !(import.meta.env.DEV && devRules?.enemyWeapons === false);
+    const playerWeapons = !(import.meta.env.DEV && devRules?.playerWeapons === false);
+    this.updateEnemies(dt, serpent, bountyMult, armorMult, enemyWeapons, playerWeapons, director);
+    if (playerWeapons) {
+      this.updateSerpentWeapons(dt, serpent, bountyMult);
+      this.updateHeadBreath(dt, serpent, bountyMult);
+    }
+    this.updateProjectiles(dt, serpent, bountyMult);
+    this.updateGrenades(dt, bountyMult);
+    this.updateDangerZones(dt, serpent);
+    this.updateDyingBoss(dt, serpent);
+    this.updateFx(dt, serpent);
+    if (!(import.meta.env.DEV && devRules?.autoBoss === false)) {
+      this.checkBossSpawn(serpent.headX, serpent.headY);
+    }
+  }
+
+  updateFx(dt: number, serpent?: SerpentSystem): void {
+    stepWreckagePhysics(dt, this.wreckage);
+    if (serpent) {
+      stepLootPickups(dt, this.loot, serpent, (item) => {
+        if (item.kind === 'coin') {
+          this.pushVfx('floating_text', item.x, item.y - 18, 16, '#fde047', 0.72, `+${item.value} 金币`);
+        } else {
+          this.pushVfx('heal', serpent.headX, serpent.headY, 36, '#35cb7e', 0.35);
+          this.pushVfx('floating_text', item.x, item.y - 18, 16, '#6ee7b7', 0.72, `+${item.value} HP`);
+        }
+        this.events.emit('loot:collected', { kind: item.kind, value: item.value, x: item.x, y: item.y });
+      });
+    }
+    for (let i = this.beams.length - 1; i >= 0; i -= 1) {
+      this.beams[i].ttl -= dt;
+      if (this.beams[i].ttl <= 0) this.beams.splice(i, 1);
+    }
+    for (let i = this.vfx.length - 1; i >= 0; i -= 1) {
+      this.vfx[i].ttl -= dt;
+      if (this.vfx[i].ttl <= 0) this.vfx.splice(i, 1);
+    }
+    for (let i = this.rituals.length - 1; i >= 0; i -= 1) {
+      const r = this.rituals[i];
+      r.elapsed += dt;
+      // Track live moving segment slot so the ceremony converges precisely onto the slithering snake!
+      const liveSeg = serpent?.segments.find((s) => s.id === r.targetSegmentId);
+      if (liveSeg) {
+        r.x = liveSeg.x;
+        r.y = liveSeg.y;
+        r.spineAngle = liveSeg.angle;
+        const d = serpent?.getSegmentSpineDistance(liveSeg.id);
+        if (d !== undefined) r.centerDistance = d;
+      }
+      if (!r.burstFired && r.elapsed >= r.delay + r.convergeDuration) {
+        r.burstFired = true;
+        if (liveSeg) {
+          liveSeg.spawnAnim = 1;
+          liveSeg.mergeFlash = r.kind === 'insert' ? 0.28 : 0.55;
+        }
+        this.callbacks.onRitualBurst?.(r);
+      }
+      if (r.elapsed >= r.delay + r.totalDuration) {
+        this.rituals.splice(i, 1);
+      }
+    }
+  }
+
+  pushRitual(
+    kind: CoreRitualFx['kind'],
+    targetSegmentId: number,
+    x: number,
+    y: number,
+    resultColor: CoreColor,
+    resultTier: 1 | 2 | 3,
+    participants: RitualParticipant[],
+    chainDepth = 1,
+    label?: string,
+    spineAngle = -Math.PI / 2,
+    centerDistance = 60,
+  ): CoreRitualFx {
+    if (this.rituals.length > 16) this.rituals.shift();
+    const delay = kind === 'insert' ? 0 : Math.max(0, chainDepth - 1) * 0.24;
+    const convergeDuration = kind === 'insert' ? 0.13 : 0.26;
+    const totalDuration = kind === 'insert' ? 0.34 : 0.68;
+    const ritual: CoreRitualFx = {
+      id: this.nextFxId++,
+      kind,
+      targetSegmentId,
+      x,
+      y,
+      spineAngle,
+      centerDistance,
+      resultColor,
+      resultTier,
+      chainDepth,
+      elapsed: 0,
+      delay,
+      convergeDuration,
+      totalDuration,
+      burstFired: false,
+      participants,
+      label,
+    };
+    this.rituals.push(ritual);
+    return ritual;
+  }
+
+  checkBossSpawn(headX: number, headY: number): void {
+    if (this.bossSpawned) return;
+    const diff = getDifficultyConfig(this.district);
+    if (shouldSpawnBoss(this.districtElapsedSec, this.destruction, diff)) {
+      this.spawnBoss(this.district, headX, headY);
+    }
+  }
+
+  allocId(): number {
+    return this.nextGameplayId++;
+  }
+
+  private buildEncounterHost(): BossEncounterHost {
+    return {
+      enemies: this.enemies,
+      allocGameplayId: () => this.nextGameplayId++,
+      pushVfx: (k, x, y, r, c, d, t) => this.pushVfx(k, x, y, r, c, d, t),
+      onFirstEscortWaveCleared: () => this.callbacks.onFirstEscortWaveCleared?.(),
+      onAirWingLaunched: (count, source, x, y) => {
+        this.events.emit('raid:air_wing', { count, source, x, y });
+      },
+    };
+  }
+
+  spawnBoss(
+    district: number,
+    headX: number,
+    headY: number,
+    forcedArchetype?: BossArchetype,
+    deployEscorts?: boolean,
+  ): Enemy {
+    this.bossSpawned = true;
+    this.bossEnraged = false;
+    this.bossElapsedSec = 0;
+    const cfg = getDistrictConfig(district, this.layout.id);
+    const diff = getDifficultyConfig(district);
+    const tierSpec = getBossTierSpec(diff.bossTier, true);
+    const archetype = forcedArchetype ?? cfg.bossArchetype;
+    const rig = bossRig(archetype);
+    const bp = BOSS_BLUEPRINTS[rig];
+    const totalHp = cfg.bossHp;
+    const parts = bp.buildParts(totalHp);
+    const bossName = BOSS_NAMES[archetype];
+    const spawnY = headY > 760 ? headY - 360 : headY + 360;
+    const bossX = Math.max(260, Math.min(WORLD_WIDTH - 260, headX + (headX > 1200 ? -240 : 240)));
+    const bossY = Math.max(260, Math.min(WORLD_HEIGHT - 260, spawnY));
+    const faceAng = Math.atan2(headY - bossY, headX - bossX);
+    const introDur = rig === 'dreadnought' ? 1.5 : 2.1;
+    const boss: Enemy = {
+      id: this.nextGameplayId++,
+      kind: 'boss',
+      x: bossX,
+      y: bossY,
+      vx: 0, vy: 0, angle: faceAng, bodyAngle: faceAng, animPhase: 0,
+      specialCooldown: tierSpec.specialCooldown,
+      radius: bp.radius,
+      hp: totalHp, maxHp: totalHp,
+      fireCooldown: tierSpec.fireCooldown, recoil: 0, hitFlash: 0, slowTimer: 0, burnTimer: 0, burnDps: 0,
+      bounty: 260 + district * 90,
+      bossPhase: 1,
+      bossTier: diff.bossTier,
+      bossName,
+      bossArchetype: archetype,
+      bossParts: parts,
+      introTimer: introDur,
+      introDuration: introDur,
+      introLanded: rig === 'dreadnought',
+      attackSequence: 0,
+    };
+    this.enemies.push(boss);
+    const shouldDeploy = deployEscorts ?? !(this.callbacks.isAutoSpawnDisabled?.() ?? false);
+    this.bossEncounter.beginEncounter(this.buildEncounterHost(), boss, district, headX, headY, shouldDeploy);
+    this.events.emit('boss:spawned', { district, bossId: boss.id, name: bossName, archetype, tier: diff.bossTier });
+    return boss;
+  }
+
+  damageBuilding(buildingId: number, damage: number, bountyMult = 1): void {
+    const b = this.buildings.find((item) => item.id === buildingId);
+    if (!b || b.destroyed || damage <= 0) return;
+    b.hp = Math.max(0, b.hp - damage);
+    b.hitFlash = 0.14;
+    if (b.hp > 0) return;
+    b.destroyed = true;
+    b.collapseTimer = 0.35;
+    const reactor = b.kind === 'reactor';
+    const biome = this.layout.id;
+    const bioBonus = reactor && biome === 'alien' ? BIO_ENERGY_BONUS : 0;
+    const bounty = Math.round(b.bounty * bountyMult) + bioBonus;
+    this.callbacks.awardScore?.(bounty);
+    this.callbacks.onBuildingDestroyed?.();
+    if (!this.bossSpawned) {
+      const gain = BUILDING_SPECS[b.kind].progress * this.buildingProgressScale;
+      this.destruction = Math.min(this.destructionTarget, this.destruction + gain);
+    }
+    const rad = Math.max(b.w, b.h);
+    this.pushVfx('explosion', b.x, b.y, rad * 0.72, biome === 'alien' && reactor ? '#48efaa' : '#ff882b', 0.55);
+    this.pushDecal(b.x, b.y, rad * 0.52, 'crater');
+    if (reactor && biome === 'industrial') {
+      this.pushVfx('explosion', b.x, b.y, THERMAL_RADIUS, '#ff691e', 0.62);
+      this.pushVfx('shockwave', b.x, b.y, THERMAL_RADIUS, '#ffbf55', 0.5);
+      this.events.emit('biome:pulse', { theme: 'industrial', kind: 'thermal', x: b.x, y: b.y });
+      const radSq = THERMAL_RADIUS * THERMAL_RADIUS;
+      for (const enemy of [...this.enemies]) {
+        const dx = enemy.x - b.x;
+        const dy = enemy.y - b.y;
+        if (dx * dx + dy * dy > radSq) continue;
+        this.damageEnemy(enemy.id, THERMAL_DAMAGE, bountyMult, b.x, b.y);
+      }
+    }
+    this.events.emit('building:destroyed', { id: b.id, kind: b.kind, bounty, x: b.x, y: b.y });
+  }
+
+  damageEnemy(enemyId: number, damage: number, bountyMult = 1, hitX?: number, hitY?: number): boolean {
+    const idx = this.enemies.findIndex((e) => e.id === enemyId);
+    if (idx < 0 || damage <= 0) return false;
+    const enemy = this.enemies[idx];
+    enemy.hitFlash = 0.14;
+
+    const hunterMult = this.hunterTechEnabled && enemy.escortBossId !== undefined ? 1.10 : 1;
+    const appliedDamage = damage * hunterMult;
+
+    if (enemy.kind === 'boss' && enemy.bossParts) {
+      const liveParts = enemy.bossParts.filter((p) => !p.destroyed);
+      let chosen: BossComponent | undefined;
+      if (hitX !== undefined && hitY !== undefined) {
+        let bestD = Infinity;
+        for (const p of liveParts) {
+          const wp = getBossPartWorldPosition(enemy, p);
+          const d = Math.hypot(wp.x - hitX, wp.y - hitY);
+          if (d < bestD) { bestD = d; chosen = p; }
+        }
+      } else if (this.focusTargetId === enemy.id && this.focusPartKey) {
+        chosen = liveParts.find((p) => p.key === this.focusPartKey) ?? liveParts[0];
+      } else {
+        chosen = liveParts[0];
+      }
+      if (chosen && appliedDamage > 0) {
+        chosen.hp = Math.max(0, chosen.hp - appliedDamage);
+        chosen.hitFlash = 0.14;
+        if (chosen.hp <= 0 && !chosen.destroyed) {
+          chosen.destroyed = true;
+          const wp = getBossPartWorldPosition(enemy, chosen);
+          spawnBossPartDetach(enemy, chosen.key, wp.x, wp.y, () => this.nextFxId++, this.wreckage);
+          this.pushVfx('explosion', wp.x, wp.y, 68, '#ff882b', 0.52);
+          this.pushVfx('floating_text', wp.x, wp.y - 22, 18, '#ffd84c', 0.95, `${chosen.label}摧毁!`);
+          this.events.emit('boss:part_destroyed', { bossId: enemy.id, part: chosen.key, x: wp.x, y: wp.y });
+          if (this.focusTargetId === enemy.id && this.focusPartKey === chosen.key) {
+            this.focusPartKey = pickPriorityBossPart(enemy)?.key ?? null;
+          }
+        }
+      }
+      enemy.hp = enemy.bossParts.reduce((sum, p) => sum + p.hp, 0);
+      if (enemy.hp <= enemy.maxHp * 0.35 && !this.bossEnraged) {
+        this.bossEnraged = true;
+        enemy.bossPhase = 2;
+        this.events.emit('boss:enraged', { district: this.district, bossId: enemy.id });
+      }
+    } else {
+      const mitigated = enemy.shieldAura && enemy.shieldAura > 0 ? appliedDamage * 0.72 : appliedDamage;
+      enemy.hp = Math.max(0, enemy.hp - mitigated);
+    }
+
+    if (enemy.hp > 0) return false;
+    this.enemies.splice(idx, 1);
+    if (this.focusTargetId === enemy.id) {
+      this.focusTargetId = null;
+      this.focusPartKey = null;
+    }
+    this.bossEncounter.notifyEscortKilled(this.buildEncounterHost(), enemy);
+
+    const bounty = enemy.retreating ? 0 : Math.round(getEnemyEnergy(enemy.kind) * bountyMult);
+    if (!enemy.retreating) {
+      this.callbacks.awardScore?.(bounty);
+      this.callbacks.onEnemyKilled?.(enemy);
+      if (!this.bossSpawned && this.militaryProgress < MILITARY_PROGRESS_CAP) {
+        const rawGain = enemy.elite ? 2.0 : 0.35;
+        const nextMil = Math.min(MILITARY_PROGRESS_CAP, this.militaryProgress + rawGain);
+        const delta = nextMil - this.militaryProgress;
+        this.militaryProgress = nextMil;
+        if (delta > 0) {
+          this.destruction = Math.min(this.destructionTarget, this.destruction + delta);
+        }
+      }
+      // At most 1 guaranteed golden ★2 drop per district, strictly from natural district elites (never Boss escorts!)
+      if (!this.districtGoldenDropped && enemy.elite && enemy.escortBossId === undefined) {
+        this.districtGoldenDropped = true;
+        this.callbacks.onEliteGoldenDrop?.(enemy.x, enemy.y);
+      }
+    }
+    const isBoss = enemy.kind === 'boss';
+    if (isBoss) {
+      // Enter 2.15s multi-stage Flagship Meltdown & Dismantle + Boss Loot Piñata sequence!
+      this.projectiles = this.projectiles.filter((p) => p.fromPlayer);
+      this.dangerZones = [];
+      for (const rem of this.enemies) {
+        if (rem.escortBossId === enemy.id) rem.retreating = true;
+      }
+      this.dyingBoss = {
+        boss: { ...enemy, vx: 0, vy: 0 },
+        elapsed: 0,
+        duration: 2.15,
+        nextBlastAt: 0.04,
+        shattered: false,
+        lootSpawned: false,
+      };
+      this.pushVfx('explosion', enemy.x, enemy.y, 115, '#ff882b', 0.65);
+      this.pushVfx('shockwave', enemy.x, enemy.y, 160, '#fde047', 0.52);
+      this.events.emit('boss:dying', { district: this.district, bossId: enemy.id, archetype: enemy.bossArchetype, x: enemy.x, y: enemy.y });
+    } else {
+      const scale = spawnEnemyDismantleChunks(enemy, () => this.nextFxId++, this.wreckage, this.loot, this.district, this.layout.id);
+      const expRadius = scale === 'medium' ? (enemy.elite ? 92 : 66) : 44;
+      const expDur = scale === 'medium' ? 0.56 : 0.36;
+      this.pushVfx('explosion', enemy.x, enemy.y, expRadius, '#ff882b', expDur);
+      if (scale === 'medium') {
+        this.pushVfx('shockwave', enemy.x, enemy.y, expRadius * 1.15, enemy.elite ? '#fde047' : '#fb923c', 0.38);
+      }
+      this.pushDecal(enemy.x, enemy.y, scale === 'medium' ? 34 : 20, 'scorch');
+      this.events.emit('enemy:dismantled', { kind: enemy.kind, scale, x: enemy.x, y: enemy.y });
+    }
+    // Shooting down a Boom Truck triggers a scaling chain detonation (120 at D1; capped at 1.5% Boss HP)!
+    if (enemy.kind === 'boom_truck') {
+      const chainDmg = Math.round(120 * Math.pow(getDifficultyConfig(this.district).enemyHpMult, 0.85));
+      this.pushVfx('shockwave', enemy.x, enemy.y, 128, '#ffd84c', 0.42);
+      this.applySplash(enemy.x, enemy.y, 128, chainDmg, bountyMult, enemy.id, undefined, true);
+    }
+    this.events.emit('enemy:killed', { id: enemy.id, kind: enemy.kind, bounty, x: enemy.x, y: enemy.y });
+    return true;
+  }
+
+  spawnSegmentDismantle(x: number, y: number, color: CoreColor, tier: CoreTier, angle = 0): void {
+    spawnFriendlySegmentDismantle(x, y, color, tier, () => this.nextFxId++, this.wreckage, angle);
+    this.pushVfx('explosion', x, y, 42 + tier * 10, '#ff882b', 0.42);
+    this.pushVfx('shockwave', x, y, 52 + tier * 12, '#7dd3fc', 0.32);
+  }
+
+  spawnHeadCollapse(x: number, y: number, theme: import('../types').ThemeId = 'industrial', angle = 0): void {
+    spawnSerpentHeadDismantle(x, y, () => this.nextFxId++, this.wreckage, theme, angle);
+    this.pushVfx('explosion', x, y, 118, '#ff882b', 0.72);
+    this.pushVfx('shockwave', x, y, 160, '#ef4444', 0.55);
+    this.pushDecal(x, y, 52, 'crater');
+  }
+
+  private updateDyingBoss(dt: number, serpent: SerpentSystem): void {
+    const db = this.dyingBoss;
+    if (!db) return;
+    db.elapsed += dt;
+    const b = db.boss;
+
+    // Phase 1 (0.0 -> 1.05s): Staggered hull chain explosions!
+    if (!db.shattered && db.elapsed >= db.nextBlastAt) {
+      db.nextBlastAt += 0.16;
+      const ang = (db.elapsed * 19.7) % (Math.PI * 2);
+      const rad = b.radius * (0.25 + ((Math.floor(db.elapsed * 10) % 4) * 0.22));
+      const bx = b.x + Math.cos(ang) * rad;
+      const by = b.y + Math.sin(ang) * rad;
+      this.pushVfx('explosion', bx, by, 58 + (Math.floor(db.elapsed * 8) % 3) * 18, '#ff9f1c', 0.46);
+    }
+
+    // Phase 2 (1.05s): Catastrophic flagship breakup + 18 tumbling giant wreckage pieces + Boss Loot Piñata!
+    if (!db.shattered && db.elapsed >= 1.05) {
+      db.shattered = true;
+      db.lootSpawned = true;
+      spawnEnemyDismantleChunks(b, () => this.nextFxId++, this.wreckage, this.loot, this.district, this.layout.id);
+      spawnBossLootPinata(b.x, b.y, this.district, () => this.nextFxId++, this.loot);
+      this.pushVfx('explosion', b.x, b.y, 175, '#ff882b', 0.88);
+      this.pushVfx('shockwave', b.x, b.y, 240, '#fde047', 0.65);
+      this.pushVfx('floating_text', b.x, b.y - 44, 22, '#fde047', 1.25, '旗舰击沉 · 战利品爆发!');
+      this.pushDecal(b.x, b.y, 68, 'crater');
+      this.events.emit('enemy:dismantled', { kind: 'boss', scale: 'boss', x: b.x, y: b.y });
+    }
+
+    // Phase 3 (2.15s): Complete loot sweep & advance district cleanly!
+    if (db.elapsed >= db.duration) {
+      // Auto-collect any remaining Boss loot orbs before resetting the map so zero spoils are lost!
+      for (const item of this.loot) {
+        if (!item.collected) {
+          item.collected = true;
+          this.events.emit('loot:collected', { kind: item.kind, value: item.value, x: serpent.headX, y: serpent.headY });
+        }
+      }
+      this.loot = [];
+      this.dyingBoss = null;
+      this.callbacks.onBossDefeated?.();
+    }
+  }
+
+  pushVfx(kind: VfxBurst['kind'], x: number, y: number, radius: number, color: string, duration: number, text?: string): void {
+    if (this.vfx.length > 72) this.vfx.shift();
+    this.vfx.push({ id: this.nextFxId++, kind, x, y, radius, color, ttl: duration, maxTtl: duration, text });
+  }
+
+  private pushDecal(x: number, y: number, radius: number, kind: GroundDecal['kind']): void {
+    if (this.decals.length >= 44) this.decals.shift();
+    const id = this.nextFxId++;
+    this.decals.push({ id, x, y, radius, angle: (id * 1.1) % (Math.PI * 2), kind });
+  }
+
+  private generateCityBlocks(district: number, seed: number): void {
+    this.buildings = [];
+    const rng = new SeededRng((seed ^ (district * 9187)) >>> 0);
+    const hpMult = getDistrictConfig(district).hpMultiplier;
+    let rawProgressSum = 0;
+    for (const { x, y } of this.layout.lots) {
+      const roll = rng.next();
+      const kind: BuildingKind = roll < 0.5 ? 'tower' : roll < 0.7 ? 'factory' : roll < 0.84 ? 'command' : 'reactor';
+      const sp = BUILDING_SPECS[kind];
+      rawProgressSum += sp.progress;
+      const hp = Math.round(sp.hp * hpMult);
+      this.buildings.push({
+        id: this.nextGameplayId++, x, y, w: sp.w, h: sp.h, hp, maxHp: hp, kind,
+        destroyed: false, collapseTimer: 0, hitFlash: 0, ramCooldown: 0,
+        bounty: sp.bounty, seed: Math.floor(rng.next() * 99999),
+      });
+    }
+    this.buildingProgressScale = CITY_PROGRESS_POOL / Math.max(1, rawProgressSum);
+  }
+
+  private spawnInitialCarriers(seed: number): void {
+    this.carriers = [];
+    const rng = new SeededRng((seed + 77) >>> 0);
+    const routes = this.layout.traffic;
+    if (routes.length === 0) return;
+    for (let i = 0; i < 24; i++) {
+      const route = i % routes.length;
+      const path = routes[route];
+      const dir = path.loop || i % 12 < 6 ? 1 : -1;
+      const carrier: AmbientCarrier = {
+        id: this.nextGameplayId++,
+        kind: i % 2 === 0 ? 'heavy' : 'light',
+        route,
+        distance: rng.next() * path.length,
+        speed: dir * (95 + rng.next() * 55),
+        x: 0, y: 0, vx: 0, vy: 0, angle: 0,
+        phase: rng.next() * Math.PI * 2,
+      };
+      this.advanceCarrier(carrier, 0);
+      this.carriers.push(carrier);
+    }
+  }
+
+  private advanceCarrier(carrier: AmbientCarrier, dt: number): void {
+    const route = this.layout.traffic[carrier.route];
+    if (!route || route.length <= 0) return;
+    const dist = carrier.distance + carrier.speed * dt;
+    carrier.distance = ((dist % route.length) + route.length) % route.length;
+    const offset = route.loop ? (carrier.id % 3 - 1) * 23 : Math.sign(carrier.speed) * 20;
+    const pt = roadPoint(route, carrier.distance, offset);
+    carrier.x = pt.x;
+    carrier.y = pt.y;
+    carrier.angle = pt.angle + (carrier.speed < 0 ? Math.PI : 0);
+    carrier.vx = Math.cos(pt.angle) * carrier.speed;
+    carrier.vy = Math.sin(pt.angle) * carrier.speed;
+  }
+
+  updateCarriers(dt: number): void {
+    for (const c of this.carriers) {
+      c.phase += dt * 3;
+      this.advanceCarrier(c, dt);
+    }
+  }
+
+  private updateBuildings(dt: number, serpent: SerpentSystem, bountyMult: number): void {
+    const hx = serpent.headX;
+    const hy = serpent.headY;
+    const hr = serpent.headRadius + 6;
+    for (const b of this.buildings) {
+      if (b.hitFlash > 0) b.hitFlash = Math.max(0, b.hitFlash - dt);
+      if (b.ramCooldown > 0) b.ramCooldown = Math.max(0, b.ramCooldown - dt);
+      // Crucially decay collapseTimer to 0 so destroyed rubble stops shaking cleanly!
+      if (b.collapseTimer > 0) b.collapseTimer = Math.max(0, b.collapseTimer - dt);
+      if (b.destroyed || b.ramCooldown > 0) continue;
+
+      if (Math.abs(hx - b.x) < b.w * 0.5 + hr && Math.abs(hy - b.y) < b.h * 0.5 + hr) {
+        b.ramCooldown = 0.28;
+        serpent.headBiteTimer = 0.16;
+        const dmg = serpent.isBoosting ? 120 : 54;
+        this.events.emit('building:rammed', { id: b.id, damage: dmg, bounty: 6, x: b.x, y: b.y });
+        this.damageBuilding(b.id, dmg, bountyMult);
+      }
+    }
+  }
+
+  private buildAiContext(serpent: SerpentSystem, director?: DifficultyDirector): EnemyAiContext {
+    return {
+      layout: this.layout,
+      district: this.district,
+      bossEnraged: this.bossEnraged,
+      burstRespite: director?.isInBurstRespite() ?? false,
+      allowEscortReinforce: !(this.callbacks.isAutoSpawnDisabled?.() ?? false),
+      enemies: this.enemies,
+      projectiles: this.projectiles,
+      dangerZones: this.dangerZones,
+      allocGameplayId: () => this.nextGameplayId++,
+      spawnEnemy: (kind, x, y, s) => this.spawnEnemy(kind, x, y, s),
+      damageEnemy: (id, dmg, bm, hx, hy) => this.damageEnemy(id, dmg, bm, hx, hy),
+      pushVfx: (k, x, y, r, c, d, t) => this.pushVfx(k, x, y, r, c, d, t),
+      pushBeam: (x1, y1, x2, y2, color, width, ttl) => {
+        this.beams.push({ id: this.nextFxId++, x1, y1, x2, y2, color, width, ttl, maxTtl: ttl });
+      },
+      damageSerpentArea: (x, y, radius, damage, shieldBreak = 1, shieldPierce = 0) => {
+        for (const seg of [...serpent.segments]) {
+          if (Math.hypot(seg.x - x, seg.y - y) <= radius + seg.radius) {
+            serpent.damageSegment(seg.id, damage, shieldBreak, shieldPierce);
+          }
+        }
+        if (Math.hypot(serpent.headX - x, serpent.headY - y) <= radius + serpent.headRadius) {
+          this.callbacks.onHeadDamage?.(damage, shieldBreak, shieldPierce);
+        }
+      },
+      onBeamCharge: (enemyId, x, y) => this.events.emit('enemy:beam_charge', { enemyId, x, y }),
+      onBoomLock: (enemyId, x, y) => this.events.emit('enemy:boom_lock', { enemyId, x, y }),
+    };
+  }
+
+  private updateWaveSpawner(dt: number, serpent: SerpentSystem, director?: DifficultyDirector): void {
+    const diff = getDifficultyConfig(this.district);
+    const inRespite = director?.isInBurstRespite() ?? false;
+
+    // Boss phase: pause regular spawner & delegate strictly to unified BossEncounterController!
+    if (this.bossSpawned) {
+      this.bossEncounter.update(
+        this.buildEncounterHost(),
+        dt,
+        this.district,
+        serpent.headX,
+        serpent.headY,
+        !(this.callbacks.isAutoSpawnDisabled?.() ?? false),
+        inRespite,
+      );
+      return;
+    }
+
+    // Post-sector finale 2.5s quiet reorganization breather
+    if (this.postSectorQuietTimer > 0) {
+      this.postSectorQuietTimer = Math.max(0, this.postSectorQuietTimer - dt);
+      return;
+    }
+
+    // District elite milestones (time OR destruction trigger, >= 6s gap, only marked triggered after spawn succeeds!)
+    const ratio = this.destruction / Math.max(1, this.destructionTarget);
+    const timeRatio = this.districtElapsedSec / Math.max(1, diff.minPreBossSec);
+    if (this.triggeredElites.length !== diff.eliteSchedule.length) {
+      this.triggeredElites = diff.eliteSchedule.map(() => false);
+    }
+    for (let i = 0; i < diff.eliteSchedule.length; i += 1) {
+      const node = diff.eliteSchedule[i];
+      if (this.triggeredElites[i]) continue;
+      if (!isEliteDue(node.ratio, timeRatio, ratio)) continue;
+      if (this.districtElapsedSec - this.lastEliteSpawnSec < ELITE_MIN_GAP_SEC) break;
+
+      let spawnedCount = 0;
+      const baseAng = this.spawnRng.next() * Math.PI * 2;
+      for (let u = 0; u < node.units.length; u += 1) {
+        const nonBossCount = this.enemies.filter((e) => e.kind !== 'boss' && !e.retreating).length;
+        if (nonBossCount >= diff.maxNonBossEnemies) break;
+        const kind = node.units[u];
+        const a = baseAng + u * 0.65;
+        const ex = Math.max(160, Math.min(WORLD_WIDTH - 160, serpent.headX + Math.cos(a) * 390));
+        const ey = Math.max(160, Math.min(WORLD_HEIGHT - 160, serpent.headY + Math.sin(a) * 390));
+        this.spawnEnemy(kind, ex, ey, serpent);
+        this.events.emit('elite:spawned', { kind, name: BIOME_FACTIONS[this.layout.id].enemies[kind], x: ex, y: ey });
+        spawnedCount += 1;
+      }
+      if (spawnedCount > 0) {
+        this.triggeredElites[i] = true;
+        this.lastEliteSpawnSec = this.districtElapsedSec;
+        break;
+      }
+    }
+
+    if (inRespite) return;
+
+    // District D2+ Spectacle: Periodic V-Formation Air-Wing Flyover Raids (every ~22s!)
+    if (this.district >= 2 && this.districtElapsedSec >= this.nextAirRaidSec) {
+      this.nextAirRaidSec = this.districtElapsedSec + 22.0;
+      const activeSwarm = this.enemies.filter((e) => e.swarm && !e.retreating).length;
+      if (activeSwarm < 6) {
+        const sideAng = serpent.headAngle + (this.batchIndex % 2 === 0 ? 1 : -1) * 1.15;
+        const ox = Math.max(140, Math.min(WORLD_WIDTH - 140, serpent.headX + Math.cos(sideAng) * 520));
+        const oy = Math.max(140, Math.min(WORLD_HEIGHT - 140, serpent.headY + Math.sin(sideAng) * 520));
+        const heading = Math.atan2(serpent.headY - oy, serpent.headX - ox);
+        const wingCount = this.district >= 6 ? 8 : 6;
+        spawnVFormationAirWing(this.buildEncounterHost(), this.district, ox, oy, heading, wingCount, 'district');
+      }
+    }
+
+    const phaseRate = getContinuousSpawnRate(
+      this.districtElapsedSec,
+      ratio,
+      diff,
+      director?.getSpawnRateMultiplier(this.district) ?? 1,
+    );
+    const squadsPerSec = phaseRate / Math.max(0.5, diff.spawnInterval);
+    this.spawnCredit = Math.min(2.5, this.spawnCredit + squadsPerSec * dt);
+    const phase = Math.max(ratio, Math.min(1, timeRatio));
+    while (this.spawnCredit >= 1.0) {
+      const nonBoss = this.enemies.filter((e) => e.kind !== 'boss' && !e.retreating).length;
+      if (nonBoss >= diff.maxNonBossEnemies) {
+        this.spawnCredit = Math.min(this.spawnCredit, 1.0);
+        break;
+      }
+      spawnTacticalSquad(this.buildAiContext(serpent, director), this.spawnRng, serpent, 0, phase, this.batchIndex, this.districtElapsedSec);
+      this.batchIndex += 1;
+      this.spawnCredit -= 1.0;
+    }
+  }
+
+  spawnEnemy(kind: NonBossEnemyKind, x: number, y: number, serpent: SerpentSystem): Enemy {
+    const spec = ENEMY_SPECS[kind];
+    const mult = getDistrictConfig(this.district).enemyMultiplier;
+    const hp = Math.round(spec.baseHp * mult);
+    const angle = Math.atan2(serpent.headY - y, serpent.headX - x);
+    const enemy: Enemy = {
+      id: this.nextGameplayId++,
+      kind, x, y, vx: 0, vy: 0, angle, bodyAngle: angle, animPhase: 0,
+      elite: spec.elite,
+      radius: spec.radius,
+      hp, maxHp: hp,
+      fireCooldown: Math.min(1.4, spec.fireCooldown * 0.7),
+      recoil: 0, hitFlash: 0, slowTimer: 0, burnTimer: 0, burnDps: 0,
+      bounty: spec.bounty,
+    };
+    this.enemies.push(enemy);
+    return enemy;
+  }
+
+  private updateEnemies(
+    dt: number,
+    serpent: SerpentSystem,
+    bountyMult: number,
+    _armorMult: number,
+    allowEnemyWeapons = true,
+    allowPlayerRam = true,
+    director?: DifficultyDirector,
+  ): void {
+    const aiCtx = this.buildAiContext(serpent, director);
+    // Clear any Prism Tank focus marks whose source enemy is no longer alive
+    for (const seg of serpent.segments) {
+      if (seg.markedTimer && seg.markedTimer > 0 && seg.markedByEnemyId !== undefined) {
+        if (!this.enemies.some((e) => e.id === seg.markedByEnemyId)) {
+          seg.markedTimer = 0;
+          seg.markedByEnemyId = undefined;
+        }
+      }
+    }
+    for (let i = this.enemies.length - 1; i >= 0; i -= 1) {
+      const e = this.enemies[i];
+      if (!e) continue;
+      if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - dt);
+      if (e.recoil > 0) e.recoil = Math.max(0, e.recoil - dt * 5);
+      if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
+      if (e.chargeTimer && e.chargeTimer > 0) e.chargeTimer = Math.max(0, e.chargeTimer - dt);
+      if (e.burnTimer > 0) {
+        e.burnTimer = Math.max(0, e.burnTimer - dt);
+        if (this.damageEnemy(e.id, e.burnDps * dt, bountyMult)) continue;
+        if (e.burnTimer === 0) e.burnDps = 0;
+      }
+
+      if (e.kind === 'boss') {
+        const rig = bossRig(e.bossArchetype);
+        if (e.introTimer && e.introTimer > 0) {
+          e.introTimer = Math.max(0, e.introTimer - dt);
+          if ((rig === 'kaiju_mech' || rig === 'cyber_arbiter' || rig === 'alien_colossus') && !e.introLanded && e.introTimer <= 0.75) {
+            e.introLanded = true;
+            this.pushVfx('explosion', e.x, e.y, 130, rig === 'cyber_arbiter' ? '#f454d8' : rig === 'alien_colossus' ? '#4ade80' : '#ff882b', 0.6);
+            this.pushVfx('shockwave', e.x, e.y, 185, rig === 'cyber_arbiter' ? '#56e7ff' : rig === 'alien_colossus' ? '#86efac' : '#ffd84c', 0.55);
+            this.pushDecal(e.x, e.y, 82, 'crater');
+          } else if ((rig === 'helicarrier' || rig === 'cyber_matrix' || rig === 'alien_broodmother') && !e.introLanded && e.introTimer <= 0.8) {
+            e.introLanded = true;
+            const col = rig === 'alien_broodmother' ? '#4ade80' : rig === 'cyber_matrix' ? '#56e7ff' : '#7dd3fc';
+            this.pushVfx('shockwave', e.x, e.y, 210, col, 0.55);
+          }
+        }
+        if (e.bossRootTimer && e.bossRootTimer > 0) e.bossRootTimer = Math.max(0, e.bossRootTimer - dt);
+        if (e.bossDashTimer && e.bossDashTimer > 0) e.bossDashTimer = Math.max(0, e.bossDashTimer - dt);
+        if (e.bossStaggerTimer && e.bossStaggerTimer > 0) e.bossStaggerTimer = Math.max(0, e.bossStaggerTimer - dt);
+
+        const dx = serpent.headX - e.x;
+        const dy = serpent.headY - e.y;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        const targetAng = Math.atan2(dy, dx);
+        const phaseT = e.animPhase ?? 0;
+
+        // Colossal siege walkers (Broodmother & Cyber Spider-Matrix) march along autonomous territorial patrol routes
+        // instead of chasing the player like an oversized grunt!
+        let desiredHeading = targetAng;
+        let patrolDx = 0;
+        let patrolDy = 0;
+        let patrolDist = 0;
+        if (rig === 'alien_broodmother') {
+          // Territorial figure-8 hive crawl across the heart of the arena (ignores player kiting!)
+          const anchorX = WORLD_WIDTH * 0.5 + Math.cos(phaseT * 0.055 + e.id) * 420;
+          const anchorY = WORLD_HEIGHT * 0.5 + Math.sin(phaseT * 0.11 + e.id) * 280;
+          // Gently pull anchor if serpent drifts > 820px away so battle stays in theater without chasing
+          const pull = dist > 820 ? 0.35 : 0;
+          const goalX = anchorX * (1 - pull) + serpent.headX * pull;
+          const goalY = anchorY * (1 - pull) + serpent.headY * pull;
+          patrolDx = goalX - e.x;
+          patrolDy = goalY - e.y;
+          patrolDist = Math.max(1, Math.hypot(patrolDx, patrolDy));
+          desiredHeading = Math.atan2(patrolDy, patrolDx);
+        } else if (rig === 'cyber_matrix') {
+          // Implacable Halo-Scarab 4-corner geometric fortress patrol loop through the cyber grid!
+          const corners: ReadonlyArray<[number, number]> = [
+            [820, 820], [1580, 820], [1580, 1580], [820, 1580],
+          ];
+          const wpIdx = Math.floor((phaseT * 0.065 + e.id) % corners.length);
+          const [wx, wy] = corners[wpIdx];
+          const pull = dist > 860 ? 0.32 : 0;
+          const goalX = wx * (1 - pull) + serpent.headX * pull;
+          const goalY = wy * (1 - pull) + serpent.headY * pull;
+          patrolDx = goalX - e.x;
+          patrolDy = goalY - e.y;
+          patrolDist = Math.max(1, Math.hypot(patrolDx, patrolDy));
+          desiredHeading = Math.atan2(patrolDy, patrolDx);
+        }
+
+        // Distinct angular inertia per Boss anatomy (glacial yaw on 500-ton walkers; zero instant U-turns!)
+        const isRooted = Boolean(e.bossRootTimer && e.bossRootTimer > 0);
+        const turnSpeed = isRooted
+          ? (rig === 'cyber_matrix' ? 0.08 : 0.12)
+          : rig === 'alien_broodmother'
+            ? 0.22
+            : rig === 'cyber_matrix'
+              ? 0.26
+              : rig === 'helicarrier'
+                ? 0.42
+                : rig === 'dreadnought'
+                  ? 0.72
+                  : rig === 'cyber_arbiter'
+                    ? 2.8
+                    : rig === 'alien_colossus'
+                      ? 1.95
+                      : 1.85;
+        const angDiff = ((desiredHeading - e.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+        e.angle += Math.max(-turnSpeed * dt, Math.min(turnSpeed * dt, angDiff));
+
+        const bp = BOSS_BLUEPRINTS[rig];
+        let speed = bp.speed;
+        if (rig === 'helicarrier') {
+          const destroyedTurbines = (e.bossParts ?? []).filter((p) => (p.key === 'turbine_fl' || p.key === 'turbine_fr') && p.destroyed).length;
+          speed *= 1 - destroyedTurbines * 0.28;
+        } else if (rig === 'alien_broodmother' && e.bossPhase === 2) {
+          speed = 23; // Enraged Broodmother still lumbers monumentally on land!
+        } else if (rig === 'cyber_matrix' && e.bossPhase === 2) {
+          speed = 30; // Enraged Spider-Fortress marches slightly firmer, still massive & deliberate!
+        }
+
+        const introMoveScale = e.introTimer && e.introTimer > 0.75 ? 0.18 : 1;
+        let targetVx = 0;
+        let targetVy = 0;
+
+        if (isRooted) {
+          // Ground-rooted Broodmother deep nesting OR Siege-Anchored Cyber Prism Laser Grid!
+          targetVx = 0;
+          targetVy = 0;
+        } else if (e.bossDashTimer && e.bossDashTimer > 0 && e.bossDashAngle !== undefined) {
+          // Explosive pounce lunge (Alien Colossus) or Quantum Iaido Dash (Cyber Arbiter)!
+          const dashSpd = e.bossDashSpeed ?? 260;
+          targetVx = Math.cos(e.bossDashAngle) * dashSpd;
+          targetVy = Math.sin(e.bossDashAngle) * dashSpd;
+        } else {
+          const staggerScale = (e.bossStaggerTimer && e.bossStaggerTimer > 0)
+            ? (rig === 'alien_colossus' ? 0.18 : 0.30)
+            : 1;
+          const effSpeed = speed * introMoveScale * staggerScale;
+          if (rig === 'cyber_matrix') {
+            // Implacable heavy 4-legged hydraulic Scarab march along patrol heading (does NOT chase player!)
+            const stepCadence = 0.70 + 0.38 * Math.sin(phaseT * 2.4);
+            const moveFactor = patrolDist > 40 ? 1 : 0.25;
+            targetVx = Math.cos(e.angle) * effSpeed * stepCadence * moveFactor;
+            targetVy = Math.sin(e.angle) * effSpeed * stepCadence * moveFactor;
+          } else if (rig === 'alien_broodmother') {
+            // Glacial 6-legged living hive lumbering along territorial patrol curve (does NOT chase player!)
+            const crawlCadence = 0.62 + 0.45 * Math.sin(phaseT * 2.1);
+            const moveFactor = patrolDist > 40 ? 1 : 0.20;
+            targetVx = Math.cos(e.angle) * effSpeed * crawlCadence * moveFactor;
+            targetVy = Math.sin(e.angle) * effSpeed * crawlCadence * moveFactor;
+          } else if (dist > bp.desiredDist + 36) {
+            targetVx = (dx / dist) * effSpeed;
+            targetVy = (dy / dist) * effSpeed;
+          } else if (dist < bp.desiredDist - 56) {
+            targetVx = -(dx / dist) * effSpeed * 0.62;
+            targetVy = -(dy / dist) * effSpeed * 0.62;
+          } else {
+            const orbitMult = rig === 'cyber_arbiter' ? 0.86 : rig === 'alien_colossus' ? 0.70 : 0.56;
+            targetVx = (-dy / dist) * effSpeed * orbitMult;
+            targetVy = (dx / dist) * effSpeed * orbitMult;
+          }
+        }
+
+        const accelLambda = (e.bossDashTimer && e.bossDashTimer > 0) ? 14 : (rig === 'alien_broodmother' ? 2.4 : 3.6);
+        const accel = 1 - Math.exp(-accelLambda * dt);
+        e.vx += (targetVx - e.vx) * accel;
+        e.vy += (targetVy - e.vy) * accel;
+
+        let nextX = Math.max(140, Math.min(WORLD_WIDTH - 140, e.x + e.vx * dt));
+        let nextY = Math.max(140, Math.min(WORLD_HEIGHT - 140, e.y + e.vy * dt));
+        // Land-bound Bosses (Broodmother, Colossus, Arbiter, Dreadnought, Kaiju) respect deep river channels!
+        if (!bp.air && this.layout.isOnWater(nextX, nextY, 18) && !this.layout.isOnRoad(nextX, nextY, 14)) {
+          const moveAng = Math.atan2(e.vy, e.vx);
+          const spdNow = Math.hypot(e.vx, e.vy);
+          for (const delta of [1.05, -1.05, 1.57, -1.57]) {
+            const tx = Math.max(140, Math.min(WORLD_WIDTH - 140, e.x + Math.cos(moveAng + delta) * spdNow * dt));
+            const ty = Math.max(140, Math.min(WORLD_HEIGHT - 140, e.y + Math.sin(moveAng + delta) * spdNow * dt));
+            if (!this.layout.isOnWater(tx, ty, 16) || this.layout.isOnRoad(tx, ty, 14)) {
+              nextX = tx;
+              nextY = ty;
+              break;
+            }
+          }
+        }
+        e.x = nextX;
+        e.y = nextY;
+        if (Math.hypot(e.vx, e.vy) > 6) e.bodyAngle = Math.atan2(e.vy, e.vx);
+
+        stepBossBehavior(aiCtx, e, dt, serpent, allowEnemyWeapons);
+        if (allowPlayerRam && (!e.introTimer || e.introTimer <= 0.75) && dist < e.radius + serpent.headRadius) {
+          serpent.headBiteTimer = 0.16;
+          this.damageEnemy(e.id, (serpent.isBoosting ? 120 : 60) * dt * 4, bountyMult, serpent.headX, serpent.headY);
+        }
+        continue;
+      }
+
+      stepUnitBehavior(aiCtx, e, dt, serpent, bountyMult, allowEnemyWeapons, allowPlayerRam);
+    }
+  }
+
+  private updateSerpentWeapons(dt: number, serpent: SerpentSystem, bountyMult: number): void {
+    for (let idx = 0; idx < serpent.segments.length; idx += 1) {
+      const seg = serpent.segments[idx];
+      if (seg.fireCooldown > 0) continue;
+      const spec = getWeaponSpec(seg.color, seg.tier);
+
+      // Dedicated Support Modules (Blue Tesla Shield & Green Nano Repair — ZERO guns!)
+      if (spec.kind === 'shield') {
+        const targets = serpent.applyShieldAround(idx, spec.shieldHp, spec.shieldSeconds, spec.supportTargets);
+        for (const t of targets) {
+          this.beams.push({ id: this.nextFxId++, x1: seg.x, y1: seg.y, x2: t.x, y2: t.y, color: 'blue', width: 5, ttl: 0.28, maxTtl: 0.28 });
+        }
+        this.pushVfx('shield', seg.x, seg.y, 44 + seg.tier * 10, '#388cf5', 0.4);
+        seg.fireCooldown = spec.cooldown;
+        this.events.emit('weapon:fired', { segmentId: seg.id, color: 'blue', kind: 'plasma', x: seg.x, y: seg.y });
+        continue;
+      }
+
+      if (spec.kind === 'heal') {
+        const healed = serpent.healLowest(spec.healAmount, spec.supportTargets);
+        if (healed.length === 0) {
+          // Even at full HP, Green grants a lighter-than-Blue neighbor shield (cannot overwrite stronger Blue shield!)
+          if (spec.emergencyShield > 0 && seg.shieldHp < spec.emergencyShield * 0.5) {
+            serpent.applyShieldAround(idx, spec.emergencyShield, spec.shieldSeconds, Math.min(2, spec.supportTargets));
+            this.pushVfx('shield', seg.x, seg.y, 30 + seg.tier * 6, '#35cb7e', 0.34);
+            seg.fireCooldown = spec.cooldown * 1.15;
+          }
+          continue;
+        }
+        if (spec.emergencyShield > 0) {
+          serpent.applyShieldAround(idx, spec.emergencyShield, spec.shieldSeconds, Math.min(2, spec.supportTargets));
+        }
+        for (const t of healed) {
+          this.beams.push({ id: this.nextFxId++, x1: seg.x, y1: seg.y, x2: t.x, y2: t.y, color: 'green', width: 5, ttl: 0.3, maxTtl: 0.3 });
+          this.pushVfx('heal', t.x, t.y, 30, '#35cb7e', 0.38);
+        }
+        seg.fireCooldown = spec.cooldown;
+        this.events.emit('weapon:fired', { segmentId: seg.id, color: 'green', kind: 'plasma', x: seg.x, y: seg.y });
+        continue;
+      }
+
+      const tgt = this.findOffenseTarget(seg, spec.range);
+      if (!tgt) continue;
+      const a = Math.atan2(tgt.y - seg.y, tgt.x - seg.x);
+      seg.turretAngle = a;
+      seg.recoil = 1;
+      seg.fireCooldown = spec.cooldown;
+
+      const scaledDamage = Math.round(spec.damage * this.weaponDamageMult);
+
+      if (spec.kind === 'laser') {
+        const ex = seg.x + Math.cos(a) * spec.range;
+        const ey = seg.y + Math.sin(a) * spec.range;
+        this.beams.push({ id: this.nextFxId++, x1: seg.x, y1: seg.y, x2: ex, y2: ey, color: 'purple', width: 6 + seg.tier * 2.5, ttl: 0.24, maxTtl: 0.24 });
+        this.applyLineDamage(seg.x, seg.y, ex, ey, scaledDamage, spec.pierce, bountyMult, spec.bossArmorBonus);
+        // Purple (Blue + Red) retains a lighter self-only energy shield on discharge (weaker than pure Blue barrier).
+        if (spec.emergencyShield > 0) {
+          serpent.applyShieldAround(idx, spec.emergencyShield, 2.2, 1);
+          this.pushVfx('shield', seg.x, seg.y, 28 + seg.tier * 6, '#a855f7', 0.3);
+        }
+        this.events.emit('weapon:fired', { segmentId: seg.id, color: 'purple', kind: 'plasma', x: seg.x, y: seg.y });
+        continue;
+      }
+
+      const mx = seg.x + Math.cos(a) * (seg.radius + 8);
+      const my = seg.y + Math.sin(a) * (seg.radius + 8);
+      const count = seg.color === 'red' && seg.tier === 3 ? 2 : 1;
+      const perShotDamage = count === 2 ? Math.round(scaledDamage * 0.62) : scaledDamage;
+      for (let shot = 0; shot < count; shot += 1) {
+        const ang = a + (count === 2 ? (shot === 0 ? -0.09 : 0.09) : 0);
+        this.projectiles.push({
+          id: this.nextGameplayId++, fromPlayer: true, color: seg.color, kind: spec.kind,
+          x: mx, y: my, vx: Math.cos(ang) * spec.projectileSpeed, vy: Math.sin(ang) * spec.projectileSpeed,
+          radius: spec.kind === 'shell' ? 9 : spec.kind === 'flame' ? 12 : 5,
+          damage: perShotDamage, splashRadius: spec.splashRadius, pierceLeft: spec.pierce,
+          hitEnemyIds: [],
+          ttl: spec.range / Math.max(120, spec.projectileSpeed), maxTtl: spec.range / Math.max(120, spec.projectileSpeed),
+        });
+      }
+      this.events.emit('weapon:fired', { segmentId: seg.id, color: seg.color, kind: spec.kind, x: mx, y: my });
+    }
+    void dt;
+  }
+
+  private updateHeadBreath(dt: number, serpent: SerpentSystem, bountyMult: number): void {
+    serpent.headBreathCooldown = Math.max(0, serpent.headBreathCooldown - dt);
+    if (serpent.headBreathActive > 0) {
+      serpent.headBreathActive = Math.max(0, serpent.headBreathActive - dt);
+      const range = 290;
+      const halfCone = 0.52;
+      const dps = 105 * dt * this.weaponDamageMult;
+      for (const e of [...this.enemies]) {
+        const dx = e.x - serpent.headX; const dy = e.y - serpent.headY;
+        if (Math.hypot(dx, dy) <= range + e.radius && Math.abs(this.angleDiff(serpent.headAngle, Math.atan2(dy, dx))) <= halfCone) {
+          e.burnTimer = Math.max(e.burnTimer, 1.8); e.burnDps = Math.max(e.burnDps, 14);
+          this.damageEnemy(e.id, dps, bountyMult, e.x, e.y);
+        }
+      }
+      for (const b of this.buildings) {
+        if (b.destroyed) continue;
+        const dx = b.x - serpent.headX; const dy = b.y - serpent.headY;
+        if (Math.hypot(dx, dy) <= range + Math.max(b.w, b.h) * 0.5 && Math.abs(this.angleDiff(serpent.headAngle, Math.atan2(dy, dx))) <= halfCone) {
+          this.damageBuilding(b.id, dps * 1.2, bountyMult);
+        }
+      }
+      return;
+    }
+    if (serpent.headBreathCharge > 0) {
+      serpent.headBreathCharge = Math.max(0, serpent.headBreathCharge - dt);
+      if (serpent.headBreathCharge === 0) {
+        serpent.headBreathActive = 0.95;
+        serpent.headBreathCooldown = 1.9;
+        this.events.emit('head:breath', { x: serpent.headX, y: serpent.headY, angle: serpent.headAngle });
+      }
+      return;
+    }
+    if (serpent.headBreathCooldown <= 0) {
+      const hasFrontal = this.enemies.some((e) => Math.hypot(e.x - serpent.headX, e.y - serpent.headY) < 310 && Math.abs(this.angleDiff(serpent.headAngle, Math.atan2(e.y - serpent.headY, e.x - serpent.headX))) < 0.82)
+        || this.buildings.some((b) => !b.destroyed && Math.hypot(b.x - serpent.headX, b.y - serpent.headY) < 290 && Math.abs(this.angleDiff(serpent.headAngle, Math.atan2(b.y - serpent.headY, b.x - serpent.headX))) < 0.82);
+      if (hasFrontal) serpent.headBreathCharge = 0.24;
+    }
+  }
+
+  private updateProjectiles(dt: number, serpent: SerpentSystem, bountyMult: number): void {
+    for (let i = this.projectiles.length - 1; i >= 0; i -= 1) {
+      const p = this.projectiles[i];
+      if (!p) break; // Boss defeat resets the district synchronously.
+      p.ttl -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.ttl <= 0) { this.projectiles.splice(i, 1); continue; }
+
+      if (p.fromPlayer) {
+        let hit = false;
+        const alreadyHit = p.hitEnemyIds ?? (p.hitEnemyIds = []);
+        for (const e of [...this.enemies]) {
+          if (alreadyHit.includes(e.id)) continue;
+          if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
+            alreadyHit.push(e.id);
+            if (p.kind === 'flame') {
+              const burn = Math.max(24, Math.round(p.damage * 0.88));
+              e.burnTimer = Math.max(e.burnTimer, 2.2);
+              e.burnDps = Math.max(e.burnDps, burn);
+            }
+            this.damageEnemy(e.id, p.damage, bountyMult, p.x, p.y);
+            if (p.splashRadius > 0) this.applySplash(p.x, p.y, p.splashRadius, p.damage * 0.5, bountyMult, e.id);
+            hit = true;
+            if (p.pierceLeft > 0) { p.pierceLeft -= 1; hit = false; } else break;
+          }
+        }
+        if (!hit) {
+          for (const b of this.buildings) {
+            if (!b.destroyed && Math.abs(p.x - b.x) <= b.w * 0.5 + p.radius && Math.abs(p.y - b.y) <= b.h * 0.5 + p.radius) {
+              this.damageBuilding(b.id, p.damage, bountyMult);
+              if (p.splashRadius > 0) this.applySplash(p.x, p.y, p.splashRadius, p.damage * 0.45, bountyMult, undefined, b.id);
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) {
+          if (p.splashRadius > 0) this.pushVfx('explosion', p.x, p.y, p.splashRadius * 0.65, '#ff882b', 0.34);
+          else this.pushVfx('explosion', p.x, p.y, 18, '#ffd84c', 0.18);
+          this.projectiles.splice(i, 1);
+        }
+      } else {
+        let hit = false;
+        for (const seg of [...serpent.segments]) {
+          if (Math.hypot(seg.x - p.x, seg.y - p.y) <= seg.radius + p.radius) {
+            serpent.damageSegment(seg.id, p.damage);
+            hit = true;
+            break;
+          }
+        }
+        if (!hit && Math.hypot(serpent.headX - p.x, serpent.headY - p.y) <= serpent.headRadius + p.radius) {
+          this.callbacks.onHeadDamage?.(p.damage);
+          hit = true;
+        }
+        if (hit) {
+          this.pushVfx('explosion', p.x, p.y, 24, '#ef4935', 0.24);
+          this.projectiles.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  private updateGrenades(dt: number, bountyMult: number): void {
+    for (let i = this.grenades.length - 1; i >= 0; i -= 1) {
+      const g = this.grenades[i];
+      if (!g) break;
+      g.elapsed += dt;
+      const t = Math.min(1, g.elapsed / Math.max(0.05, g.duration));
+      g.x = g.startX + (g.targetX - g.startX) * t;
+      g.y = g.startY + (g.targetY - g.startY) * t - Math.sin(t * Math.PI) * 64;
+      if (t >= 1) {
+        this.applySplash(g.targetX, g.targetY, g.radius, g.damage, bountyMult);
+        this.pushVfx('explosion', g.targetX, g.targetY, g.radius * 0.85, '#ff882b', 0.55);
+        this.pushVfx('shockwave', g.targetX, g.targetY, g.radius, '#ffd84c', 0.45);
+        this.pushVfx('floating_text', g.targetX, g.targetY - 24, 20, '#ff8a80', 0.95, '核心爆破!');
+        this.grenades.splice(i, 1);
+      }
+    }
+  }
+
+  private updateDangerZones(dt: number, serpent: SerpentSystem): void {
+    for (let i = this.dangerZones.length - 1; i >= 0; i -= 1) {
+      const z = this.dangerZones[i];
+      if (z.sourceEnemyId !== undefined) {
+        const src = this.enemies.find((e) => e.id === z.sourceEnemyId);
+        if (!src) { this.dangerZones.splice(i, 1); continue; }
+        // Anchor mega laser directly to the Boss's real painted weapon emitter (smooth turn — NEVER instant snap!)
+        if (z.kind === 'laser_sweep') {
+          const srcRig = bossRig(src.bossArchetype);
+          if (srcRig === 'helicarrier') {
+            const diff = ((z.angle - src.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+            src.angle += Math.max(-0.85 * dt, Math.min(0.85 * dt, diff));
+            z.x = src.x + Math.cos(src.angle) * 132;
+            z.y = src.y + Math.sin(src.angle) * 132;
+          } else if (srcRig === 'kaiju_mech') {
+            z.x = src.x + Math.cos(src.angle) * 14;
+            z.y = src.y + Math.sin(src.angle) * 14;
+          } else {
+            z.x = src.x;
+            z.y = src.y;
+          }
+        } else {
+          z.x = src.x;
+          z.y = src.y;
+        }
+      }
+      if (!z.fired) {
+        z.charge += dt;
+        if (z.charge >= z.maxCharge) {
+          z.fired = true;
+          if (z.kind === 'airstrike' || z.kind === 'mech_slam') {
+            this.pushVfx('explosion', z.x, z.y, z.radius * 0.92, z.kind === 'mech_slam' ? '#ff9f1c' : '#ef4935', 0.52);
+            if (z.kind === 'mech_slam') this.pushVfx('shockwave', z.x, z.y, z.radius * 1.15, '#ffd84c', 0.42);
+            // Boss heavy telegraphed attacks deal 2.0x shield break & 20% shield pierce!
+            for (const seg of [...serpent.segments]) {
+              if (Math.hypot(seg.x - z.x, seg.y - z.y) <= z.radius + seg.radius) {
+                serpent.damageSegment(seg.id, z.damage, 2.0, 0.20);
+              }
+            }
+            if (Math.hypot(serpent.headX - z.x, serpent.headY - z.y) <= z.radius + serpent.headRadius) {
+              this.callbacks.onHeadDamage?.(z.damage, 2.0, 0.20);
+            }
+          }
+        }
+      } else {
+        if (z.kind === 'laser_sweep') {
+          z.angle += (z.sweepSpeed ?? 0.72) * dt;
+          const x2 = z.x + Math.cos(z.angle) * z.length;
+          const y2 = z.y + Math.sin(z.angle) * z.length;
+          const dx = x2 - z.x;
+          const dy = y2 - z.y;
+          const lenSq = Math.max(1, dx * dx + dy * dy);
+          const tickDmg = z.damage * dt * 2.2;
+          for (const seg of [...serpent.segments]) {
+            const t = Math.max(0, Math.min(1, ((seg.x - z.x) * dx + (seg.y - z.y) * dy) / lenSq));
+            if (Math.hypot(seg.x - (z.x + dx * t), seg.y - (z.y + dy * t)) <= z.radius + seg.radius) {
+              serpent.damageSegment(seg.id, tickDmg, 1.0, 0);
+            }
+          }
+          const ht = Math.max(0, Math.min(1, ((serpent.headX - z.x) * dx + (serpent.headY - z.y) * dy) / lenSq));
+          if (Math.hypot(serpent.headX - (z.x + dx * ht), serpent.headY - (z.y + dy * ht)) <= z.radius + serpent.headRadius) {
+            this.callbacks.onHeadDamage?.(tickDmg, 1.0, 0);
+          }
+        }
+        z.activeTimer -= dt;
+        if (z.activeTimer <= 0) this.dangerZones.splice(i, 1);
+      }
+    }
+  }
+
+  private applySplash(
+    x: number,
+    y: number,
+    radius: number,
+    damage: number,
+    bountyMult: number,
+    skipEnemyId?: number,
+    skipBuildingId?: number,
+    capBossChain = false,
+  ): void {
+    for (const e of [...this.enemies]) {
+      if (e.id === skipEnemyId) continue;
+      if (Math.hypot(e.x - x, e.y - y) <= radius + e.radius) {
+        const finalDmg = capBossChain && e.kind === 'boss' ? Math.min(damage, Math.round(e.maxHp * 0.015)) : damage;
+        this.damageEnemy(e.id, finalDmg, bountyMult, x, y);
+      }
+    }
+    for (const b of this.buildings) {
+      if (b.id === skipBuildingId) continue;
+      if (!b.destroyed && Math.hypot(b.x - x, b.y - y) <= radius + Math.max(b.w, b.h) * 0.45) {
+        this.damageBuilding(b.id, damage, bountyMult);
+      }
+    }
+  }
+
+  private applyLineDamage(x1: number, y1: number, x2: number, y2: number, damage: number, maxPierce: number, bountyMult: number, armorBonus = 1): void {
+    let hits = 0;
+    const dx = x2 - x1; const dy = y2 - y1; const lenSq = Math.max(1, dx * dx + dy * dy);
+    for (const e of [...this.enemies]) {
+      if (hits >= maxPierce) break;
+      const t = Math.max(0, Math.min(1, ((e.x - x1) * dx + (e.y - y1) * dy) / lenSq));
+      if (Math.hypot(e.x - (x1 + dx * t), e.y - (y1 + dy * t)) <= e.radius + 14) {
+        const mult = e.kind === 'boss' ? armorBonus : 1;
+        this.damageEnemy(e.id, Math.round(damage * mult), bountyMult, x1 + dx * t, y1 + dy * t);
+        hits += 1;
+      }
+    }
+    for (const b of this.buildings) {
+      if (hits >= maxPierce || b.destroyed) continue;
+      const t = Math.max(0, Math.min(1, ((b.x - x1) * dx + (b.y - y1) * dy) / lenSq));
+      if (Math.hypot(b.x - (x1 + dx * t), b.y - (y1 + dy * t)) <= Math.max(b.w, b.h) * 0.5) {
+        this.damageBuilding(b.id, Math.round(damage * armorBonus), bountyMult);
+        hits += 1;
+      }
+    }
+  }
+
+  private findOffenseTarget(seg: SerpentSegment, range: number): { x: number; y: number } | null {
+    if (this.focusTargetId !== null) {
+      const focused = this.enemies.find((e) => e.id === this.focusTargetId);
+      if (focused && Math.hypot(focused.x - seg.x, focused.y - seg.y) <= range * 1.15) {
+        if (focused.kind === 'boss' && focused.bossParts && this.focusPartKey) {
+          const part = focused.bossParts.find((p) => p.key === this.focusPartKey && !p.destroyed);
+          if (part) return getBossPartWorldPosition(focused, part);
+        }
+        return { x: focused.x, y: focused.y };
+      }
+    }
+    let bestD = range;
+    let best: { x: number; y: number } | null = null;
+    for (const e of this.enemies) {
+      const d = Math.hypot(e.x - seg.x, e.y - seg.y);
+      if (d <= bestD) { bestD = d; best = { x: e.x, y: e.y }; }
+    }
+    if (best) return best;
+    for (const b of this.buildings) {
+      if (b.destroyed) continue;
+      const d = Math.hypot(b.x - seg.x, b.y - seg.y);
+      if (d <= bestD) { bestD = d; best = { x: b.x, y: b.y }; }
+    }
+    return best;
+  }
+
+  private pickSerpentTarget(serpent: SerpentSystem, ex: number, ey: number): { x: number; y: number } {
+    let bx = serpent.headX; let by = serpent.headY; let bd = Math.hypot(bx - ex, by - ey);
+    for (const s of serpent.segments) {
+      const d = Math.hypot(s.x - ex, s.y - ey);
+      if (d < bd) { bd = d; bx = s.x; by = s.y; }
+    }
+    return { x: bx, y: by };
+  }
+
+  private angleDiff(a: number, b: number): number {
+    let d = (b - a) % (Math.PI * 2);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+}
