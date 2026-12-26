@@ -695,8 +695,9 @@ export class CanvasUiRenderer {
     const ageX = Math.round(12 * s) + leftSafe;
     const ageW = pillH;
 
-    // Clean 8+ compliance square badge
+    // Clean 8+ compliance square badge (clickable -> opens age-rating & privacy compliance notice directly!)
     this.drawMattePill(ageX, barY, ageW, pillH, Math.round(10 * s), 'rgba(16, 46, 32, 0.92)', 'rgba(74, 222, 128, 0.50)');
+    this.hitRects.push({ id: 'open_privacy', x: ageX - 6 * s, y: barY - 6 * s, w: ageW + 12 * s, h: pillH + 12 * s });
     ctx.save();
     ctx.fillStyle = '#4ade80';
     ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
@@ -1351,8 +1352,8 @@ export class CanvasUiRenderer {
     ctx.fillStyle = '#fff';
     ctx.fillText(pctLabel, barX + barW - 6, barY + barH - 4);
 
-    // Row 2 on Portrait (clean, zero-collision!) vs Row 1 right on Desktop (with generous 28px clearance before buttons)
-    const ctrlY = (compact ? 82 : 15) + topOff;
+    // Row 2 on Portrait (clean +10px breathing room below district/segment row!) vs Row 1 right on Desktop
+    const ctrlY = (compact ? 92 : 15) + topOff;
     if (compact) {
       ctx.textAlign = 'left';
       ctx.font = 'italic 900 38px Arial, system-ui';
@@ -2290,8 +2291,11 @@ export class CanvasUiRenderer {
 
         const pctCur = Math.round((curVal - 1) * 100);
         const pctNext = Math.round((nextVal - 1) * 100);
+        const fmtSupplyPct = (v: number): string => `+${Number(((v - 1) * 100).toFixed(2))}%`;
         const statText = cfg.key === 'supply'
-          ? (isMax ? `补给加速 ×${curVal.toFixed(2)}` : `当前 ×${curVal.toFixed(2)}  →  下级 ×${nextVal.toFixed(2)}`)
+          ? (isMax
+              ? `补给提速 ${fmtSupplyPct(curVal)}（已满级）`
+              : `当前 ${fmtSupplyPct(curVal)} → 下级 ${fmtSupplyPct(nextVal)}${lv < 2 ? ' · Lv.2解锁战备核心' : ''}`)
           : (isMax ? `满级加成 +${pctCur}%` : `当前 +${pctCur}%  →  下级 +${pctNext}%`);
         ctx.fillStyle = '#4ade80';
         ctx.font = `800 ${compact ? 16 : 13.5}px system-ui, sans-serif`;
@@ -2422,13 +2426,20 @@ export class CanvasUiRenderer {
       ctx.fillStyle = '#fde047';
       ctx.font = `900 ${compact ? 16 : 12.5}px system-ui, sans-serif`;
       ctx.fillText('⚡ 合成公式速查（同色×3 升星质变）', boxX + 14, boxY + (compact ? 28 : 22), boxW - 28);
+      const skin = engine.activeSerpent;
+      const rLbl = getSerpentShortLabel(skin, 'red');
+      const yLbl = getSerpentShortLabel(skin, 'yellow');
+      const bLbl = getSerpentShortLabel(skin, 'blue');
+      const oName = getSerpentWeaponName(skin, 'orange');
+      const gName = getSerpentWeaponName(skin, 'green');
+      const pName = getSerpentWeaponName(skin, 'purple');
       ctx.font = `800 ${compact ? 15.5 : 12}px system-ui, sans-serif`;
       ctx.fillStyle = '#fdba74';
-      ctx.fillText('• 红(导弹) + 黄(机炮) → 橙·烈焰（灼烧清场）', boxX + 14, boxY + (compact ? 56 : 44), boxW - 28);
+      ctx.fillText(`• 红(${rLbl}) + 黄(${yLbl}) → 橙·${oName}（灼烧清场）`, boxX + 14, boxY + (compact ? 56 : 44), boxW - 28);
       ctx.fillStyle = '#86efac';
-      ctx.fillText('• 黄(机炮) + 蓝(护盾) → 绿·修复（回血+邻域轻盾）', boxX + 14, boxY + (compact ? 84 : 65), boxW - 28);
+      ctx.fillText(`• 黄(${yLbl}) + 蓝(${bLbl}) → 绿·${gName}（回血+邻域轻盾）`, boxX + 14, boxY + (compact ? 84 : 65), boxW - 28);
       ctx.fillStyle = '#d8b4fe';
-      ctx.fillText('• 蓝(护盾) + 红(导弹) → 紫·激光（破甲+自保轻盾）', boxX + 14, boxY + (compact ? 112 : 86), boxW - 28);
+      ctx.fillText(`• 蓝(${bLbl}) + 红(${rLbl}) → 紫·${pName}（破甲+自保轻盾）`, boxX + 14, boxY + (compact ? 112 : 86), boxW - 28);
       ctx.fillStyle = '#94a3b8';
       ctx.font = `700 ${compact ? 13.5 : 11}px system-ui, sans-serif`;
       ctx.fillText('提示：含蓝混色保留轻型护盾（弱于纯蓝团队大盾）', boxX + 14, boxY + (compact ? 134 : 101), boxW - 28);
@@ -2455,7 +2466,7 @@ export class CanvasUiRenderer {
         ['抵达战区', `第 ${engine.district} 战区`, '#7dd3fc'],
         ['击破 Boss', `${engine.runBossesDefeated} 座`, '#fb923c'],
         ['拆毁建筑', `${engine.totalBuildingsDestroyed} 栋`, '#e2e8f0'],
-        ['核心合成 / 连合', `${engine.runMerges} 次 · 最高${Math.max(1, engine.runMaxChain)}连`, '#c084fc'],
+        ['核心合成 / 连合', engine.runMerges > 0 ? `${engine.runMerges} 次 · 最高${Math.max(1, engine.runMaxChain)}连` : '0 次', '#c084fc'],
         ['本局赏金', `+${engine.lastRunCoins} 金币 (累计 ${save.coins})`, '#4ade80'],
       ];
       stats.forEach(([label, val, col], idx) => {
@@ -2501,7 +2512,7 @@ export class CanvasUiRenderer {
     this.drawBackdrop(w, h);
     const compact = h > w;
     const mw = compact ? w - 28 : Math.min(520, w - 32);
-    const mh = compact ? 640 : 536;
+    const mh = compact ? 592 : 498;
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;

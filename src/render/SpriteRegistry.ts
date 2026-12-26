@@ -230,7 +230,7 @@ export class SpriteRegistry {
       this.loadOne(key, `./sprites/hd/${file}.webp`);
     }
     for (const key of KENNEY_KEYS) {
-      this.loadOne(key, `./sprites/kenney/${key}.png`);
+      this.loadOne(key, `./sprites/kenney/${key}.webp`);
     }
   }
 

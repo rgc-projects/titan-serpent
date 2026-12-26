@@ -752,16 +752,22 @@ export class CanvasRenderer {
       ctx.arc(0, 0, r + 10.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * lifeRatio);
       ctx.stroke();
 
-      // 5. High-contrast opaque dark disc + permanent saturated primary-color ring (0.1s recognition on any biome!)
+      // 5. High-contrast dark disc + saturated inner color backlight + crisp outer color ring (instant 0.1s recognition on Cyber/Mobile!)
       ctx.fillStyle = 'rgba(8, 13, 25, 0.94)';
       ctx.beginPath();
-      ctx.arc(0, 0, r + 5.5, 0, Math.PI * 2);
+      ctx.arc(0, 0, r + 6, 0, Math.PI * 2);
+      ctx.fill();
+      const innerTint = ctx.createRadialGradient(0, 0, r * 0.25, 0, 0, r + 5.5);
+      innerTint.addColorStop(0, pal.main + '66');
+      innerTint.addColorStop(0.68, pal.main + '38');
+      innerTint.addColorStop(1, pal.main + '18');
+      ctx.fillStyle = innerTint;
       ctx.fill();
       ctx.strokeStyle = INK;
-      ctx.lineWidth = 5.4;
+      ctx.lineWidth = 5.8;
       ctx.stroke();
       ctx.strokeStyle = pal.main;
-      ctx.lineWidth = 3.2;
+      ctx.lineWidth = 3.8;
       ctx.stroke();
 
       ctx.save();

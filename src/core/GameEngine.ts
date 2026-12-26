@@ -1160,7 +1160,7 @@ export class GameEngine {
 
   findAirdropAt(x: number, y: number): AirdropCore | undefined {
     let closest: AirdropCore | undefined;
-    let distance = 42 / this.cameraZoom;
+    let distance = 54 / this.cameraZoom;
     for (const drop of this.airdrops) {
       const d = Math.hypot(drop.x - x, drop.y - y);
       if (d <= distance) { closest = drop; distance = d; }
