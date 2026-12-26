@@ -6,6 +6,7 @@ import {
   getSquadWeights,
 } from '../src/core/data/difficulty';
 import { getWeaponSpec } from '../src/core/data/weapons';
+import { getSwarmHp, spawnVFormationAirWing } from '../src/core/systems/BossEncounterController';
 import { GameEngine } from '../src/core/GameEngine';
 
 describe('Commercial Difficulty System V1.0 invariants', () => {
@@ -20,10 +21,10 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     const d99 = getDifficultyConfig(99);
 
     expect(d1.bossHp).toBe(6200);
-    expect(d3.bossHp).toBe(19300);
-    expect(d6.bossHp).toBe(38500);
-    expect(d9.bossHp).toBe(62600);
-    expect(d12.bossHp).toBe(77200);
+    expect(d3.bossHp).toBe(24500);
+    expect(d6.bossHp).toBe(56000);
+    expect(d9.bossHp).toBe(98000);
+    expect(d12.bossHp).toBe(138000);
 
     // Sawtooth relief dip on sector opening district (D4 < D3 enemy damage & Boss HP, D7 < D6, D10 < D9)
     expect(d4.enemyDmgMult).toBeLessThan(d3.enemyDmgMult);
@@ -65,7 +66,7 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     expect(engine.combat.enemies.some((e) => e.kind === 'chopper' || e.kind === 'fighter_jet' || e.kind === 'boom_truck')).toBe(false);
   });
 
-  it('prevents weak shields from extending strong shield timers & enforces 0.9s per-target repair lock', () => {
+  it('prevents weak shields from extending strong shield timers & enforces 0.75s per-target repair lock', () => {
     const engine = new GameEngine();
     engine.startRun(7);
     engine.serpent.reset([{ color: 'red', tier: 2 }, { color: 'green', tier: 1 }, { color: 'green', tier: 1 }]);
@@ -89,6 +90,7 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     const h2 = engine.serpent.healLowest(12, 3);
     expect(h1.length).toBeGreaterThan(0);
     expect(hpAfterFirst).toBe(62);
+    expect(red.repairLock).toBe(0.75);
     expect(red.hp).toBe(62);
     expect(h2.length).toBe(0);
   });
@@ -168,5 +170,53 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     sandbox.combat.spawnBoss(3, sandbox.serpent.headX, sandbox.serpent.headY, 'kaiju_mech');
     for (let i = 0; i < 60 * 10; i += 1) sandbox.update(1 / 60);
     expect(sandbox.combat.enemies.filter((e) => e.kind !== 'boss').length).toBe(0);
+  });
+
+  it('applies sector-scaled air-wing HP, 0.5s 65% entry DR, wider spacing, 3.2s pass exit, and 2-shot cap', () => {
+    expect(getSwarmHp('fighter_jet', 2)).toBe(102);
+    expect(getSwarmHp('fighter_jet', 4)).toBe(231);
+    expect(getSwarmHp('fighter_jet', 7)).toBe(430);
+    expect(getSwarmHp('fighter_jet', 10)).toBe(649);
+
+    const engine = new GameEngine();
+    engine.devRules = { autoSpawn: false, autoSupply: false, autoBoss: false, enemyWeapons: true, playerWeapons: false };
+    engine.startRun(42);
+    engine.district = 2;
+    engine.combat.enemies = [];
+
+    const spawned = spawnVFormationAirWing(
+      {
+        enemies: engine.combat.enemies,
+        allocGameplayId: () => engine.combat.allocId(),
+        pushVfx: () => {},
+      },
+      2,
+      engine.serpent.headX + 320,
+      engine.serpent.headY,
+      Math.PI,
+      6,
+      'district',
+    );
+    expect(spawned).toBe(6);
+
+    // Wider V-formation spacing (~104.7px center-to-center between leader and wingman)
+    const [lead, wing1] = engine.combat.enemies;
+    expect(Math.hypot(lead.x - wing1.x, lead.y - wing1.y)).toBeCloseTo(Math.hypot(72, 76), 1);
+
+    // First 0.50s high-speed entry applies 65% DR (35% damage taken)
+    const hpBefore = lead.hp;
+    engine.combat.damageEnemy(lead.id, 100);
+    expect(hpBefore - lead.hp).toBeCloseTo(35, 1);
+
+    // After 0.50s flight age, full damage applies cleanly
+    lead.airAge = 0.55;
+    const hpAfterEntry = lead.hp;
+    engine.combat.damageEnemy(lead.id, 40);
+    expect(hpAfterEntry - lead.hp).toBeCloseTo(40, 1);
+
+    // Swarm jet auto-retreats cleanly after 3.2s active strafe pass so budget never stalls
+    lead.airAge = 3.19;
+    engine.combat.update(0.05, engine.serpent, 1, 1, 1, { autoSpawn: false, autoBoss: false, enemyWeapons: true });
+    expect(lead.retreating).toBe(true);
   });
 });

@@ -120,17 +120,14 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
     expect(escort.hp).toBeGreaterThan(0);
   });
 
-  it('enforces anti-oneshot cap (42% single-hit, 70% per 0.40s sliding window)', () => {
+  it('enforces anti-oneshot cap (28% single-hit, 45% per 0.60s sliding window)', () => {
     const hist: DamageWindow[] = [];
     const maxHp = 100;
-    // Single huge 500 hit clamped to 42
-    expect(capIncomingDamage(500, maxHp, 1.0, hist)).toBeCloseTo(42, 4);
-    // Second huge hit 0.1s later clamped to remaining 28 (70 total in 0.40s window)
-    expect(capIncomingDamage(500, maxHp, 1.1, hist)).toBeCloseTo(28, 4);
-    // Third hit inside same 0.40s window deals 0
+    expect(capIncomingDamage(500, maxHp, 1.0, hist)).toBeCloseTo(28, 4);
+    expect(capIncomingDamage(500, maxHp, 1.1, hist)).toBeCloseTo(17, 4);
     expect(capIncomingDamage(500, maxHp, 1.2, hist)).toBe(0);
-    // After 0.40s expires, first entry drops off and 42 becomes available again
-    expect(capIncomingDamage(500, maxHp, 1.41, hist)).toBeCloseTo(42, 4);
+    expect(capIncomingDamage(500, maxHp, 1.59, hist)).toBe(0);
+    expect(capIncomingDamage(500, maxHp, 1.60, hist)).toBeCloseTo(28, 4);
   });
 
   it('settles RunEconomy coins idempotently across ad revives and honors first-5-runs anti-stuck guarantee', () => {
@@ -273,5 +270,80 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
     expect(engine.district).toBe(2);
     expect(engine.economy.getTotalBaseCoins()).toBeGreaterThan(coinsBefore + 30);
     expect(engine.airdrops.some((d) => d.golden && d.tier === 2)).toBe(true);
+  });
+
+  it('registers accurate Title Lobby hitRects on both Mobile Portrait (390x844) and Desktop (1280x800)', async () => {
+    const { CanvasUiRenderer } = await import('../src/render/CanvasUiRenderer');
+    const { createDefaultSave } = await import('../src/core/save');
+    const { battlefieldViewport } = await import('../src/shells/viewport');
+
+    const gradStub = { addColorStop: () => {} };
+    const ctxStub = {
+      canvas: { width: 390, height: 844 },
+      save: () => {}, restore: () => {}, setTransform: () => {}, translate: () => {}, scale: () => {},
+      beginPath: () => {}, closePath: () => {}, moveTo: () => {}, lineTo: () => {}, quadraticCurveTo: () => {},
+      arc: () => {}, ellipse: () => {}, rect: () => {}, fillRect: () => {}, strokeRect: () => {},
+      fill: () => {}, stroke: () => {}, clip: () => {}, drawImage: () => {},
+      fillText: () => {}, strokeText: () => {},
+      measureText: (t: string) => ({ width: t.length * 10 }),
+      createLinearGradient: () => gradStub,
+      createRadialGradient: () => gradStub,
+    } as unknown as CanvasRenderingContext2D;
+
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    save.unlockedThemes = ['industrial', 'cyber', 'alien'];
+    save.bestDistrict = 10;
+    engine.hydrateFromSave(save);
+
+    // 1. Mobile Portrait 390x844
+    const pv = battlefieldViewport(390 / 844);
+    engine.setViewport(pv.width, pv.height, 390, 844);
+    const ui = new CanvasUiRenderer(ctxStub);
+    ui.render(engine, save, 'none');
+
+    const toLogicalP = (cx: number, cy: number): [number, number] => [(cx / 390) * pv.width, (cy / 844) * pv.height];
+    expect(ui.hitTest(...toLogicalP(140, 720))).toBe('start');
+    expect(ui.hitTest(...toLogicalP(320, 720))).toBe('armory:toggle_vanguard');
+    // Lower command deck: Direct Map Switcher + Compact Difficulty Pill sit above Hero Monster Selector Card!
+    const pSerpRects = ui.hitRects.filter((r) => r.id.startsWith('armory:serpent_step:'));
+    const pMapRects = ui.hitRects.filter((r) => r.id.startsWith('theme_step:'));
+    const pDiffRect = ui.hitRects.find((r) => r.id === 'open_difficulty');
+    expect(pSerpRects.length).toBeGreaterThanOrEqual(2);
+    expect(pMapRects.length).toBe(2);
+    expect(pDiffRect).toBeDefined();
+    const pSerpW = Math.max(...pSerpRects.map((r) => r.x + r.w)) - Math.min(...pSerpRects.map((r) => r.x));
+    expect(pSerpW).toBeGreaterThan(pDiffRect!.w * 2);
+    expect(pSerpRects[0].h).toBeGreaterThan(pDiffRect!.h);
+    expect(pSerpRects[0].y).toBeGreaterThan(pv.height * 0.65);
+
+    // High-difficulty safety ribbon appears with one-tap reset_easy_only when selectedStartDistrict >= 7
+    engine.armory.selectSector(7);
+    ui.render(engine, save, 'none');
+    expect(ui.hitRects.some((r) => r.id === 'reset_easy_only')).toBe(true);
+    ui.render(engine, save, 'difficulty');
+    expect(ui.hitRects.some((r) => r.id === 'select_sector:1')).toBe(true);
+    expect(ui.hitRects.some((r) => r.id === 'select_sector:7')).toBe(true);
+    ui.render(engine, save, 'confirm_high_diff');
+    expect(ui.hitRects.some((r) => r.id === 'reset_easy_start')).toBe(true);
+    expect(ui.hitRects.some((r) => r.id === 'start_confirmed')).toBe(true);
+    engine.armory.selectSector(1);
+
+    // 2. Desktop 1280x800
+    const dv = battlefieldViewport(1280 / 800);
+    engine.setViewport(dv.width, dv.height, 1280, 800);
+    ui.render(engine, save, 'none');
+    const rightChev = ui.hitRects.find((r) => r.id === 'armory:serpent_step:1');
+    const leftChev = ui.hitRects.find((r) => r.id === 'armory:serpent_step:-1');
+    const diffRect = ui.hitRects.find((r) => r.id === 'open_difficulty');
+    const mapNext = ui.hitRects.find((r) => r.id === 'theme_step:1');
+    expect(rightChev).toBeDefined();
+    expect(leftChev).toBeDefined();
+    expect(diffRect).toBeDefined();
+    expect(mapNext).toBeDefined();
+    expect(rightChev!.y).toBeGreaterThan(dv.height * 0.65);
+    expect(rightChev!.h).toBeGreaterThan(diffRect!.h);
+    expect(ui.hitTest(rightChev!.x + rightChev!.w / 2, rightChev!.y + rightChev!.h / 2)).toBe('armory:serpent_step:1');
+    expect(ui.hitTest(leftChev!.x + leftChev!.w / 2, leftChev!.y + leftChev!.h / 2)).toBe('armory:serpent_step:-1');
   });
 });

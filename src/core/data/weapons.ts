@@ -1,3 +1,4 @@
+import { getSerpentShortLabel, getSerpentWeaponName, type SerpentId } from './serpents';
 import type { CoreColor, CoreTier, PrimaryColor } from '../types';
 
 export interface WeaponSpec {
@@ -131,11 +132,17 @@ export function getWeaponSpec(color: CoreColor, tier: CoreTier): WeaponSpec {
   return WEAPON_TABLE[color][tier];
 }
 
-export function getColorRecipeHint(color: CoreColor, tier: CoreTier): string {
+export function getColorRecipeHint(color: CoreColor, tier: CoreTier, serpentId?: SerpentId): string {
   const spec = getWeaponSpec(color, tier);
   const star = tier < 3 ? `同色×3→★${tier + 1}质变` : '已达满星 ★3';
-  if (color === 'red') return `红·导弹（爆破）｜ ${star} ｜ +黄→橙·烈焰(灼烧) ｜ +蓝→紫·激光(破甲+轻盾)`;
-  if (color === 'yellow') return `黄·机炮（连射）｜ ${star} ｜ +红→橙·烈焰(灼烧) ｜ +蓝→绿·修复(回血+轻盾)`;
-  if (color === 'blue') return `蓝·护盾（大盾）｜ ${star} ｜ +黄→绿·修复(回血+轻盾) ｜ +红→紫·激光(破甲+轻盾)`;
-  return `${spec.colorLabel}·${spec.name}（${spec.roleTag}）｜ ${star} ｜ 配方：${spec.recipeText}`;
+  const r = serpentId ? getSerpentShortLabel(serpentId, 'red') : '导弹';
+  const y = serpentId ? getSerpentShortLabel(serpentId, 'yellow') : '机炮';
+  const b = serpentId ? getSerpentShortLabel(serpentId, 'blue') : '护盾';
+  const o = serpentId ? getSerpentShortLabel(serpentId, 'orange') : '烈焰';
+  const g = serpentId ? getSerpentShortLabel(serpentId, 'green') : '修复';
+  const p = serpentId ? getSerpentShortLabel(serpentId, 'purple') : '激光';
+  if (color === 'red') return `红·${r}（爆破）｜ ${star} ｜ +黄→橙·${o}(灼烧) ｜ +蓝→紫·${p}(破甲+轻盾)`;
+  if (color === 'yellow') return `黄·${y}（连射）｜ ${star} ｜ +红→橙·${o}(灼烧) ｜ +蓝→绿·${g}(回血+轻盾)`;
+  if (color === 'blue') return `蓝·${b}（大盾）｜ ${star} ｜ +黄→绿·${g}(回血+轻盾) ｜ +红→紫·${p}(破甲+轻盾)`;
+  return `${spec.colorLabel}·${serpentId ? getSerpentWeaponName(serpentId, color) : spec.name}（${spec.roleTag}）｜ ${star} ｜ 配方：${spec.recipeText}`;
 }

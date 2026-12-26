@@ -6,6 +6,13 @@ export type SpriteKey =
   | 'smoke_1' | 'smoke_2' | 'smoke_3' | 'smoke_4' | 'smoke_5'
   | 'puff_0' | 'puff_2' | 'puff_4'
   // HD Hand-Painted & 2x Supersampled Commercial Art Kit (./sprites/hd/*.webp)
+  | 'hd_chassis_cyber'
+  | 'hd_tail_cyber_link'
+  | 'hd_tail_cyber_tip'
+  | 'hd_chassis_alien'
+  | 'hd_tail_alien_link'
+  | 'hd_tail_alien_tip'
+  | 'hd_poi_core_vault' | 'hd_poi_prism_spire'
   | 'hd_head_industrial' | 'hd_head_cyber' | 'hd_head_alien' | 'hd_hero_emblem'
   | 'hd_boss_train' | 'hd_boss_helicarrier' | 'hd_boss_kaiju_mech'
   | 'hd_alien_hive_thorax' | 'hd_alien_hive_sac' | 'hd_alien_hive_jaw' | 'hd_alien_hive_tail'
@@ -43,6 +50,10 @@ export type SpriteKey =
   | 'hd_bldg_skyscraper' | 'hd_bldg_commercial' | 'hd_bldg_factory' | 'hd_bldg_command' | 'hd_bldg_reactor'
   | 'hd_pod_red' | 'hd_pod_yellow' | 'hd_pod_orange' | 'hd_pod_purple' | 'hd_pod_blue_shield' | 'hd_pod_green_repair'
   | 'hd_turret_red' | 'hd_turret_yellow' | 'hd_turret_orange' | 'hd_turret_purple'
+  | 'hd_pod_cyber_red' | 'hd_pod_cyber_yellow' | 'hd_pod_cyber_blue' | 'hd_pod_cyber_orange' | 'hd_pod_cyber_green' | 'hd_pod_cyber_purple'
+  | 'hd_turret_cyber_red' | 'hd_turret_cyber_yellow' | 'hd_turret_cyber_orange' | 'hd_turret_cyber_purple'
+  | 'hd_pod_alien_red' | 'hd_pod_alien_yellow' | 'hd_pod_alien_blue' | 'hd_pod_alien_orange' | 'hd_pod_alien_green' | 'hd_pod_alien_purple'
+  | 'hd_turret_alien_red' | 'hd_turret_alien_yellow' | 'hd_turret_alien_orange' | 'hd_turret_alien_purple'
   | 'hd_tail_link' | 'hd_tail_tip';
 
 const KENNEY_KEYS: readonly SpriteKey[] = [
@@ -55,6 +66,14 @@ const KENNEY_KEYS: readonly SpriteKey[] = [
 ];
 
 const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
+  ['hd_chassis_cyber', 'chassis_cyber'],
+  ['hd_tail_cyber_link', 'tail_cyber_link'],
+  ['hd_tail_cyber_tip', 'tail_cyber_tip'],
+  ['hd_chassis_alien', 'chassis_alien'],
+  ['hd_tail_alien_link', 'tail_alien_link'],
+  ['hd_tail_alien_tip', 'tail_alien_tip'],
+  ['hd_poi_core_vault', 'poi_core_vault'],
+  ['hd_poi_prism_spire', 'poi_prism_spire'],
   ['hd_head_industrial', 'head_industrial'],
   ['hd_head_cyber', 'head_cyber'],
   ['hd_head_alien', 'head_alien'],
@@ -164,6 +183,26 @@ const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
   ['hd_turret_yellow', 'turret_yellow'],
   ['hd_turret_orange', 'turret_orange'],
   ['hd_turret_purple', 'turret_purple'],
+  ['hd_pod_cyber_red', 'pod_cyber_red'],
+  ['hd_pod_cyber_yellow', 'pod_cyber_yellow'],
+  ['hd_pod_cyber_blue', 'pod_cyber_blue'],
+  ['hd_pod_cyber_orange', 'pod_cyber_orange'],
+  ['hd_pod_cyber_green', 'pod_cyber_green'],
+  ['hd_pod_cyber_purple', 'pod_cyber_purple'],
+  ['hd_turret_cyber_red', 'turret_cyber_red'],
+  ['hd_turret_cyber_yellow', 'turret_cyber_yellow'],
+  ['hd_turret_cyber_orange', 'turret_cyber_orange'],
+  ['hd_turret_cyber_purple', 'turret_cyber_purple'],
+  ['hd_pod_alien_red', 'pod_alien_red'],
+  ['hd_pod_alien_yellow', 'pod_alien_yellow'],
+  ['hd_pod_alien_blue', 'pod_alien_blue'],
+  ['hd_pod_alien_orange', 'pod_alien_orange'],
+  ['hd_pod_alien_green', 'pod_alien_green'],
+  ['hd_pod_alien_purple', 'pod_alien_purple'],
+  ['hd_turret_alien_red', 'turret_alien_red'],
+  ['hd_turret_alien_yellow', 'turret_alien_yellow'],
+  ['hd_turret_alien_orange', 'turret_alien_orange'],
+  ['hd_turret_alien_purple', 'turret_alien_purple'],
   ['hd_tail_link', 'tail_link'],
   ['hd_tail_tip', 'tail_tip'],
 ];

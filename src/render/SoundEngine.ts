@@ -1,6 +1,5 @@
 import type { GameEngine } from '../core/GameEngine';
 
-type WaveType = 'sine' | 'triangle' | 'sawtooth' | 'square';
 
 export type SfxKey =
   | 'explosion_heavy'
@@ -84,7 +83,36 @@ const KEY_COOLDOWN_MS: Partial<Record<SfxKey, number>> = {
   head_breath: 420,
 };
 
-const MAX_CONCURRENT_SFX = 18;
+export const VOICE_LIMITS = {
+  gatling: [2, 110], missile: [2, 130], flame_laser: [2, 140], head_breath: [1, 320], impact: [4, 80],
+  support: [2, 400], pickup_merge: [2, 90], priority_alert: [4, 0],
+} as const;
+type Category = keyof typeof VOICE_LIMITS;
+const CATEGORY: Record<SfxKey, Category> = {
+  laser_small: 'gatling', laser_retro: 'missile', laser_heavy: 'flame_laser',
+  thruster_fire: 'flame_laser', head_breath: 'head_breath', shield_pulse: 'support',
+  explosion_heavy: 'impact', explosion_med: 'impact', impact_metal: 'impact',
+  core_pickup: 'pickup_merge', core_hover_lock: 'pickup_merge', core_snap: 'pickup_merge',
+  core_merge: 'pickup_merge', core_mix: 'pickup_merge', loot_coin: 'pickup_merge',
+  ui_click: 'priority_alert', ui_upgrade: 'priority_alert', boost_ignite: 'priority_alert',
+  alert_warn: 'priority_alert', elite_alert: 'priority_alert', explosion_boss: 'priority_alert',
+  boss_horn_helicarrier: 'priority_alert', boss_horn_kaiju: 'priority_alert',
+};
+
+export class VoiceBudget {
+  private readonly active = new Map<Category, number>();
+  private readonly last = new Map<Category, number>();
+
+  reserve(category: Category, startMs: number): (() => void) | undefined {
+    const [limit, cooldown] = VOICE_LIMITS[category];
+    const count = this.active.get(category) ?? 0;
+    if (count >= limit || (cooldown && startMs - (this.last.get(category) ?? -Infinity) < cooldown - 1e-6)) return;
+    this.last.set(category, startMs);
+    this.active.set(category, count + 1);
+    return () => this.active.set(category, (this.active.get(category) ?? 1) - 1);
+  }
+}
+
 const BGM_PLAY_VOLUME = 0.56;
 const BGM_MENU_VOLUME = 0.46;
 const BGM_DUCK_VOLUME = 0.22;
@@ -105,11 +133,10 @@ export class SoundEngine {
   private muted = false;
   private bgmVolumeScale = 1;
   private sfxVolumeScale = 1;
-  private noiseBuffer: AudioBuffer | null = null;
   private readonly samples = new Map<SfxKey, AudioBuffer>();
   private readonly bgmBuffers = new Map<BgmKey, AudioBuffer>();
   private readonly lastPlayedAt = new Map<SfxKey, number>();
-  private activeSfxCount = 0;
+  private readonly voices = new VoiceBudget();
   private samplesLoading = false;
   private bgmLoading = false;
   private activeBgm: ActiveBgmTrack | null = null;
@@ -120,6 +147,13 @@ export class SoundEngine {
   private currentBgmTargetVol = BGM_PLAY_VOLUME;
 
   constructor(private readonly engine: GameEngine) {
+    const alert = (key: SfxKey, rate: number, volume: number) =>
+      this.playSfx(key, volume, rate, 0.012, 0, 'priority_alert');
+    engine.events.on('poi:activated', ({ poi }) => alert('core_hover_lock', poi === 'core_vault' ? 0.83 : 1.15, 0.36));
+    engine.events.on('poi:destroyed', ({ poi }) => alert('core_mix', poi === 'core_vault' ? 0.9 : 1.1, 0.42));
+    engine.events.on('serpent:overdrive', () => alert('boost_ignite', 1.18, 0.46));
+    engine.events.on('airdrop:quick_dock', () => alert('core_snap', 1.23, 0.4));
+    engine.events.on('serpent:milestone', ({ length }) => alert('ui_upgrade', 0.82 + length / 500, 0.48));
     this.engine.events.on('core:picked_up', () => {
       this.playSfx('core_pickup', 0.56, 1.0, 0.03);
     });
@@ -138,24 +172,17 @@ export class SoundEngine {
       const delay = Math.max(0, (payload.chainDepth - 1) * 0.24);
       const pitch = 1 + (payload.tier - 1) * 0.08 + (payload.chainDepth - 1) * 0.06;
       this.duckBgm(0.65);
-      if (!this.playSfx('core_merge', 0.86, pitch, 0.015, delay)) {
-        const base = (360 + payload.tier * 95) * (1 + (payload.chainDepth - 1) * 0.07);
-        this.tone(base, 0.22, 'triangle', 0.08, delay + 0.18);
-        this.tone(base * 1.5, 0.28, 'sine', 0.07, delay + 0.24);
-      }
+      this.playSfx('core_merge', 0.86, pitch, 0.015, delay);
     });
 
     this.engine.events.on('core:mixed', (payload) => {
       const delay = Math.max(0, ((payload.chainDepth ?? 1) - 1) * 0.24);
       this.duckBgm(0.55);
-      if (!this.playSfx('core_mix', 0.82, 1.0, 0.02, delay)) {
-        this.tone(587, 0.18, 'triangle', 0.07, delay + 0.18);
-        this.tone(880, 0.22, 'sine', 0.065, delay + 0.24);
-      }
+      this.playSfx('core_mix', 0.82, 1.0, 0.02, delay);
     });
 
     this.engine.events.on('segment:ejected', () => {
-      if (!this.playSfx('explosion_heavy', 0.75, 1.06, 0.04)) this.impact(0.9);
+      this.playSfx('explosion_heavy', 0.75, 1.06, 0.04);
     });
 
     this.engine.events.on('weapon:fired', (payload) => {
@@ -169,25 +196,15 @@ export class SoundEngine {
         purple: ['laser_heavy', 0.42, 1.0, 0.04],
       };
       const [key, vol, rate, jitter] = pickByColor[payload.color] ?? pickByColor.red;
-      if (!this.playSfx(key, vol, rate, jitter)) {
-        const freqByColor: Record<string, [number, WaveType, number]> = {
-          purple: [580, 'triangle', 0.025],
-          yellow: [210, 'triangle', 0.018],
-          blue: [440, 'sine', 0.016],
-          red: [120, 'triangle', 0.03],
-          orange: [165, 'sawtooth', 0.024],
-        };
-        const [f, t, v] = freqByColor[payload.color] ?? freqByColor.red;
-        this.tone(f, 0.07, t, v);
-      }
+      this.playSfx(key, vol, rate, jitter);
     });
 
     this.engine.events.on('building:destroyed', () => {
-      if (!this.playSfx('explosion_heavy', 0.68, 0.98, 0.07)) this.impact(0.95);
+      this.playSfx('explosion_heavy', 0.68, 0.98, 0.07);
     });
 
     this.engine.events.on('building:rammed', () => {
-      if (!this.playSfx('impact_metal', 0.48, 1.0, 0.08)) this.impact(0.55);
+      this.playSfx('impact_metal', 0.48, 1.0, 0.08);
     });
 
     this.engine.events.on('enemy:dismantled', ({ scale }) => {
@@ -238,7 +255,7 @@ export class SoundEngine {
     });
 
     this.engine.events.on('boss:part_destroyed', () => {
-      if (!this.playSfx('explosion_heavy', 0.72, 1.08, 0.05)) this.impact(0.85);
+      this.playSfx('explosion_heavy', 0.72, 1.08, 0.05);
     });
 
     this.engine.events.on('elite:spawned', () => {
@@ -251,10 +268,7 @@ export class SoundEngine {
         : archetype === 'kaiju_mech' || archetype === 'cyber_arbiter' || archetype === 'alien_matriarch'
           ? 'boss_horn_kaiju'
           : 'alert_warn';
-      if (!this.playSfx(hornKey, 0.88, 1.0, 0.01)) {
-        this.tone(55, 0.95, 'sawtooth', 0.085, 0.02);
-        this.tone(82.4, 0.85, 'triangle', 0.065, 0.04);
-      }
+      this.playSfx(hornKey, 0.88, 1.0, 0.01);
       // Keep cinematic Gemini Boss Entrance Stinger -> smooth handoff into looping bgm_boss!
       if (this.audio && this.audio.state === 'running' && !this.muted) {
         const introBuf = this.bgmBuffers.get('bgm_boss_intro');
@@ -271,15 +285,11 @@ export class SoundEngine {
 
     this.engine.events.on('boss:enraged', () => {
       this.duckBgm(1.1);
-      if (!this.playSfx('alert_warn', 0.74, 1.14, 0.02)) {
-        this.tone(58, 0.42, 'sawtooth', 0.09);
-      }
+      this.playSfx('alert_warn', 0.74, 1.14, 0.02);
     });
 
     this.engine.events.on('head:breath', () => {
-      if (!this.playSfx('head_breath', 0.66, 1.0, 0.04)) {
-        this.playNoise(0.45, 0.75);
-      }
+      this.playSerpentBreathSfx();
     });
   }
 
@@ -352,7 +362,6 @@ export class SoundEngine {
       }
       if (this.audio) {
         this.setupBusGraph(this.audio);
-        this.noiseBuffer = this.createNoiseBuffer(this.audio);
       }
     } else if (this.audio.state === 'suspended' && typeof this.audio.resume === 'function') {
       void this.audio.resume();
@@ -368,24 +377,47 @@ export class SoundEngine {
   }
 
   playClick(): void {
-    if (!this.playSfx('ui_click', 0.52, 1.0, 0.03)) this.tone(520, 0.04, 'triangle', 0.04);
+    this.playSfx('ui_click', 0.52, 1.0, 0.03);
   }
 
   playUpgrade(): void {
-    if (!this.playSfx('ui_upgrade', 0.72, 1.0, 0.02)) {
-      this.tone(523, 0.1, 'triangle', 0.06, 0);
-      this.tone(659, 0.12, 'triangle', 0.06, 0.07);
-      this.tone(784, 0.18, 'sine', 0.07, 0.14);
-    }
+    this.playSfx('ui_upgrade', 0.72, 1.0, 0.02);
+  }
+
+  playCorePickup(): void {
+    this.playSfx('core_pickup', 0.56, 1.0, 0.03);
+  }
+
+  playCoreHover(kind: 'insert' | 'mix' | 'upgrade' | 'chain' | 'sell' = 'insert'): void {
+    const pitch = kind === 'chain' ? 1.12 : kind === 'upgrade' ? 1.08 : kind === 'mix' ? 1.04 : kind === 'sell' ? 0.88 : 0.96;
+    this.playSfx('core_hover_lock', 0.34, pitch, 0.015);
+  }
+
+  playCoreSnap(): void {
+    this.playSfx('core_snap', 0.82, 1.0, 0.03);
+  }
+
+  playCoreMix(): void {
+    this.playSfx('core_mix', 0.84, 1.0, 0.02);
+  }
+
+  playCoreMerge(tier: 1 | 2 | 3 = 2, chainDepth = 1): void {
+    const pitch = 1 + (tier - 1) * 0.08 + Math.max(0, chainDepth - 1) * 0.06;
+    this.playSfx('core_merge', 0.88, pitch, 0.015);
+  }
+
+  playRollCore(isRare = false): void {
+    this.playSfx(isRare ? 'ui_upgrade' : 'core_pickup', isRare ? 0.74 : 0.62, isRare ? 1.08 : 1.12, 0.02);
+  }
+
+  playCoinRefund(): void {
+    this.playSfx('loot_coin', 0.56, 1.08, 0.02);
   }
 
   previewSfx(key: SfxKey): void {
     this.unlock();
     this.lastPlayedAt.delete(key);
-    if (!this.playSfx(key, 0.78, 1.0, 0)) {
-      if (key.startsWith('explosion')) this.impact(key === 'explosion_boss' ? 1.05 : 0.75);
-      else this.tone(420, 0.12, 'triangle', 0.06);
-    }
+    this.playSfx(key, 0.78, 1.0, 0);
   }
 
   dispose(): void {
@@ -397,7 +429,6 @@ export class SoundEngine {
     this.masterGain = null;
     this.sfxGain = null;
     this.bgmGain = null;
-    this.noiseBuffer = null;
     this.samples.clear();
     this.bgmBuffers.clear();
     if (ctx && ctx.state !== 'closed') {
@@ -407,9 +438,7 @@ export class SoundEngine {
 
   updateBgm(engine: GameEngine): void {
     if (engine.serpent.isBoosting && !this.boostWasActive && engine.phase === 'playing') {
-      if (!this.playSfx('boost_ignite', 0.68, 1.0, 0.03)) {
-        this.tone(180, 0.2, 'sawtooth', 0.06);
-      }
+      this.playSfx('boost_ignite', 0.68, 1.0, 0.03);
     }
     this.boostWasActive = engine.serpent.isBoosting;
 
@@ -501,7 +530,13 @@ export class SoundEngine {
 
     sfx.connect(comp);
     bgm.connect(comp);
-    comp.connect(master);
+    // Bound transient peaks during compressor attack, including simultaneous alerts.
+    if (typeof audio.createWaveShaper === 'function') {
+      const limiter = audio.createWaveShaper();
+      limiter.curve = Float32Array.from({ length: 1025 }, (_, i) => 0.94 * Math.tanh((i - 512) / 480));
+      comp.connect(limiter);
+      limiter.connect(master);
+    } else comp.connect(master);
     master.connect(audio.destination);
 
     this.compressor = comp;
@@ -637,93 +672,109 @@ export class SoundEngine {
     }));
   }
 
-  private playSfx(key: SfxKey, volume = 0.55, baseRate = 1, pitchJitter = 0, delaySec = 0): boolean {
-    if (this.muted || this.sfxVolumeScale <= 0.001 || !this.audio || this.audio.state !== 'running') return false;
-    const buffer = this.samples.get(key);
-    if (!buffer) return false;
+  /** Instant kill-switch to revert all per-serpent head-breath DSP back to 100% raw original buffer */
+  serpentBreathShaping = true;
 
-    const nowMs = globalThis.performance?.now?.() ?? Date.now();
-    const minCd = KEY_COOLDOWN_MS[key] ?? 0;
-    if (minCd > 0) {
-      const prev = this.lastPlayedAt.get(key) ?? 0;
-      if (nowMs - prev < minCd) return true;
+  /**
+   * Dedicated priority Head-Ultimate audio player:
+   * - Never starved by ordinary flame/laser weapons (uses its own `head_breath` VoiceBudget lane)
+   * - #1 Industrial stays 100% original reference sample
+   * - #2 Cyber & #3 Alien apply conservative, non-resonant warm lowpass + gentle amplitude envelope (<= 1.0x loudness)
+   */
+  private playSerpentBreathSfx(): void {
+    const skin = this.engine.activeSerpent;
+    if (!this.serpentBreathShaping || skin === 'industrial') {
+      this.playSfx('head_breath', 0.66, 1.0, 0.04, 0, 'head_breath');
+      return;
     }
-    if (this.activeSfxCount >= MAX_CONCURRENT_SFX) return true;
-    this.lastPlayedAt.set(key, nowMs);
-
-    const rate = pitchJitter > 0 ? baseRate * (1 + (Math.random() * 2 - 1) * pitchJitter) : baseRate;
-    const gainJitter = pitchJitter > 0 ? 1 + (Math.random() * 2 - 1) * 0.06 : 1;
-    const startAt = this.audio.currentTime + Math.max(0, delaySec);
-
-    const source = this.audio.createBufferSource();
-    const gain = this.audio.createGain();
-    source.buffer = buffer;
-    source.playbackRate.setValueAtTime(Math.max(0.5, Math.min(2.0, rate)), startAt);
-    gain.gain.setValueAtTime(Math.max(0.01, volume * gainJitter), startAt);
-    source.connect(gain);
-    gain.connect(this.sfxGain ?? this.compressor ?? this.audio.destination);
-
-    this.activeSfxCount += 1;
-    source.onended = () => {
-      this.activeSfxCount = Math.max(0, this.activeSfxCount - 1);
-    };
-    source.start(startAt);
-    return true;
-  }
-
-  private impact(amount: number): void {
-    this.tone(86, 0.16, 'triangle', 0.05 * amount);
-    this.tone(54, 0.22, 'sine', 0.06 * amount, 0.03);
-    this.playNoise(0.42, amount);
-  }
-
-  private createNoiseBuffer(audio: AudioContext): AudioBuffer {
-    const buffer = audio.createBuffer(1, Math.floor(audio.sampleRate * 0.6), audio.sampleRate);
-    const channel = buffer.getChannelData(0);
-    let seed = 0x12345678;
-    for (let index = 0; index < channel.length; index += 1) {
-      seed = (seed * 1664525 + 1013904223) >>> 0;
-      const decay = 1 - index / channel.length;
-      channel[index] = (((seed / 0xffffffff) * 2) - 1) * decay * decay;
+    const audio = this.audio;
+    if (this.muted || this.sfxVolumeScale <= 0.001 || !audio || audio.state !== 'running') return;
+    const buffer = this.samples.get('head_breath');
+    if (!buffer || typeof audio.createBiquadFilter !== 'function') {
+      this.playSfx('head_breath', 0.64, skin === 'alien' ? 0.94 : 0.99, 0.02, 0, 'head_breath');
+      return;
     }
-    return buffer;
-  }
 
-  private playNoise(duration: number, volume: number): void {
-    if (this.muted || !this.audio || !this.noiseBuffer || this.audio.state !== 'running') return;
-    const source = this.audio.createBufferSource();
-    const filter = this.audio.createBiquadFilter();
-    const gain = this.audio.createGain();
-    const now = this.audio.currentTime;
-    source.buffer = this.noiseBuffer;
+    const start = audio.currentTime;
+    const ms = start * 1000;
+    if (ms - (this.lastPlayedAt.get('head_breath') ?? -Infinity) < (KEY_COOLDOWN_MS.head_breath ?? 0)) return;
+    const release = this.voices.reserve('head_breath', ms);
+    if (!release) return;
+    this.lastPlayedAt.set('head_breath', ms);
+
+    const src = audio.createBufferSource();
+    src.buffer = buffer;
+    const rate = skin === 'alien'
+      ? 0.94 * (1 + (Math.random() * 2 - 1) * 0.02)
+      : 0.99 * (1 + (Math.random() * 2 - 1) * 0.015);
+    src.playbackRate.setValueAtTime(rate, start);
+
+    const filter = audio.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(520 + volume * 700, now);
-    filter.frequency.exponentialRampToValueAtTime(90, now + duration);
-    gain.gain.setValueAtTime(Math.max(0.01, volume * 0.22), now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
-    source.connect(filter);
+    filter.Q.setValueAtTime(0.7, start);
+    filter.frequency.setValueAtTime(skin === 'alien' ? 3200 : 4200, start);
+
+    const gain = audio.createGain();
+    const dur = Math.max(0.4, buffer.duration / rate);
+    if (skin === 'cyber') {
+      // Steady high-energy ion release: crisp 50ms rise -> calm steady sustain -> smooth release
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.62, start + 0.05);
+      gain.gain.setValueAtTime(0.60, start + Math.max(0.12, dur - 0.22));
+      gain.gain.linearRampToValueAtTime(0.001, start + dur);
+    } else {
+      // Alien organic bio-surge: 90ms soft swell -> gentle shallow organic pulse -> warm decay
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.62, start + 0.09);
+      gain.gain.linearRampToValueAtTime(0.51, start + 0.24);
+      gain.gain.linearRampToValueAtTime(0.60, start + 0.40);
+      gain.gain.linearRampToValueAtTime(0.49, start + 0.58);
+      gain.gain.linearRampToValueAtTime(0.001, start + dur);
+    }
+
+    src.connect(filter);
     filter.connect(gain);
-    gain.connect(this.sfxGain ?? this.audio.destination);
-    source.start(now);
-    source.stop(now + duration);
+    gain.connect(this.sfxGain ?? this.compressor ?? audio.destination);
+    src.onended = release;
+    src.start(start);
   }
 
-  private scheduleTone(freq: number, duration: number, type: WaveType, volume: number, start: number): void {
-    if (!this.audio || this.audio.state !== 'running') return;
-    const osc = this.audio.createOscillator();
-    const gain = this.audio.createGain();
-    osc.type = type;
+  private playSfx(key: SfxKey, volume = 0.55, baseRate = 1, pitchJitter = 0, delaySec = 0, category = CATEGORY[key]): void {
+    const audio = this.audio;
+    if (this.muted || this.sfxVolumeScale <= 0.001 || !audio || audio.state !== 'running') return;
+    const start = audio.currentTime + Math.max(0, delaySec);
+    const ms = start * 1000;
+    if (ms - (this.lastPlayedAt.get(key) ?? -Infinity) < (KEY_COOLDOWN_MS[key] ?? 0)) return;
+    const release = this.voices.reserve(category, ms);
+    if (!release) return;
+    this.lastPlayedAt.set(key, ms);
+    const buffer = this.samples.get(key);
+    const gain = audio.createGain();
+    gain.connect(this.sfxGain ?? this.compressor ?? audio.destination);
+    const rate = baseRate * (1 + (Math.random() * 2 - 1) * pitchJitter);
+    if (buffer) {
+      const source = audio.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.setValueAtTime(Math.max(0.5, Math.min(2, rate)), start);
+      gain.gain.setValueAtTime(volume, start);
+      source.connect(gain);
+      source.onended = release;
+      source.start(start);
+      return;
+    }
+    // Loading or missing sample. One enveloped voice consumes the same reservation.
+    const osc = audio.createOscillator();
+    const freq = { gatling: 210, missile: 120, flame_laser: 320, head_breath: 240, impact: 92,
+      support: 400, pickup_merge: 480, priority_alert: 360 }[category] * rate;
+    osc.type = 'triangle';
     osc.frequency.setValueAtTime(freq, start);
-    gain.gain.setValueAtTime(volume, start);
-    gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.63, start + 0.11);
+    gain.gain.setValueAtTime(0.001, start);
+    gain.gain.linearRampToValueAtTime(volume * 0.09, start + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
     osc.connect(gain);
-    gain.connect(this.sfxGain ?? this.audio.destination);
+    osc.onended = release;
     osc.start(start);
-    osc.stop(start + duration);
-  }
-
-  private tone(freq: number, duration: number, type: WaveType, volume: number, delay = 0): void {
-    if (this.muted || !this.audio || this.audio.state !== 'running') return;
-    this.scheduleTone(freq, duration, type, volume, this.audio.currentTime + delay);
+    osc.stop(start + 0.125);
   }
 }

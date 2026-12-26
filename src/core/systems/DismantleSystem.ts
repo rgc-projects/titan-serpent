@@ -1,5 +1,5 @@
 import { BIOME_FACTIONS, bossRig } from '../data/factions';
-import type { BossPartKey, CoreColor, CoreTier, Enemy, LootPickup, ThemeId, WreckageChunk } from '../types';
+import type { Building, BossPartKey, CoreColor, CoreTier, Enemy, LootPickup, ThemeId, WreckageChunk } from '../types';
 import type { SerpentSystem } from './SerpentSystem';
 
 const UNIT_PALETTE: Record<string, [string, string]> = {
@@ -48,6 +48,17 @@ const TURRET_SPRITE_KEYS: Partial<Record<CoreColor, string>> = {
   orange: 'hd_turret_orange',
   purple: 'hd_turret_purple',
 };
+
+function resolveSkinPodKey(skin: ThemeId, color: CoreColor): string {
+  if (skin === 'industrial') return POD_SPRITE_KEYS[color] ?? 'hd_pod_red';
+  return `hd_pod_${skin}_${color}`;
+}
+
+function resolveSkinTurretKey(skin: ThemeId, color: CoreColor): string | undefined {
+  if (!TURRET_SPRITE_KEYS[color]) return undefined;
+  if (skin === 'industrial') return TURRET_SPRITE_KEYS[color];
+  return `hd_turret_${skin}_${color}`;
+}
 
 interface KaijuRigSpec {
   readonly key: string;
@@ -920,6 +931,17 @@ function spawnLootFountain(
   }
 }
 
+export function spawnPoiDismantle(b: Building, allocId: () => number, out: WreckageChunk[]): void {
+  if (!b.poi) return;
+  const size = Math.max(b.w, b.h) * 1.08;
+  spawnSpriteSlices(out, allocId, {
+    cx: b.x, cy: b.y, rot: 0, spriteKey: `hd_poi_${b.poi}`,
+    fullW: size, fullH: size, regions: buildGridRegions(3, 3),
+    scale: 'friendly', shape: 'pod_shard', color: '#64748b', trimColor: b.poi === 'core_vault' ? '#ffc842' : '#c084fc',
+    baseSpeed: 148, baseVz: 186, baseZ: 10, baseTtl: 1.55,
+  });
+}
+
 export function spawnFriendlySegmentDismantle(
   x: number,
   y: number,
@@ -928,10 +950,19 @@ export function spawnFriendlySegmentDismantle(
   allocId: () => number,
   outWreckage: WreckageChunk[],
   angle = 0,
+  skin: ThemeId = 'industrial',
 ): void {
   const [primary, trim] = POD_COLORS[color] ?? ['#64748b', '#cbd5e1'];
   const podSize = 48 + tier * 5;
-  const turretKey = TURRET_SPRITE_KEYS[color];
+  if (skin !== 'industrial') {
+    spawnSpriteSlices(outWreckage, allocId, {
+      cx: x, cy: y, rot: angle, spriteKey: `hd_chassis_${skin}`,
+      fullW: podSize * 1.25, fullH: podSize * 1.4, regions: buildGridRegions(1, 2),
+      scale: 'friendly', shape: 'pod_shard', color: primary, trimColor: trim,
+      baseSpeed: 130, baseVz: 125, baseZ: 8, baseTtl: 1.15,
+    });
+  }
+  const turretKey = resolveSkinTurretKey(skin, color);
   if (turretKey) {
     spawnWholeSpritePart(outWreckage, allocId, {
       cx: x, cy: y, localX: 0, localY: 0, rot: angle,
@@ -942,7 +973,7 @@ export function spawnFriendlySegmentDismantle(
   }
   spawnSpriteSlices(outWreckage, allocId, {
     cx: x, cy: y, rot: angle,
-    spriteKey: POD_SPRITE_KEYS[color] ?? 'hd_pod_red',
+    spriteKey: resolveSkinPodKey(skin, color),
     fullW: podSize, fullH: podSize,
     regions: buildGridRegions(2, 2),
     scale: 'friendly', shape: 'pod_shard', color: primary, trimColor: trim,

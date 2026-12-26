@@ -3,26 +3,22 @@
  * Usage: node scripts/balance-sim.mjs [seeds=32] [maxDistrict=12]
  */
 import { build } from 'esbuild';
-import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import os from 'node:os';
-import fs from 'node:fs';
 
 const seeds = Math.max(4, Number(process.argv[2] ?? 32));
 const maxDistrict = Math.max(6, Number(process.argv[3] ?? 12));
 
-const tmpOut = path.join(os.tmpdir(), `titan_balance_sim_v2_${Date.now()}.mjs`);
-await build({
+const { outputFiles } = await build({
   entryPoints: [path.resolve('src/core/GameEngine.ts')],
   bundle: true,
   format: 'esm',
   platform: 'node',
-  outfile: tmpOut,
+  write: false,
   define: { 'import.meta.env.DEV': 'false' },
 });
 
-const { GameEngine } = await import(pathToFileURL(tmpOut).href);
-fs.rmSync(tmpOut, { force: true });
+const bundle = Buffer.from(outputFiles[0].contents).toString('base64');
+const { GameEngine } = await import(`data:text/javascript;base64,${bundle}`);
 
 function median(arr) {
   if (arr.length === 0) return null;
@@ -190,10 +186,7 @@ function runOne(bot, seed) {
         const boss = e.combat.enemies.find((x) => x.kind === 'boss');
         if (boss && focusCd <= 0) {
           focusCd = 2.6;
-          // Prioritize breaking opening escort defense link first!
-          const guard = e.combat.bossEncounter.getActiveInterceptGuard(e.combat.enemies, boss.id);
-          if (guard) e.handleWorldTap(guard.x, guard.y);
-          else e.handleWorldTap(boss.x, boss.y);
+          e.handleWorldTap(boss.x, boss.y);
         }
         const danger = e.combat.dangerZones.find((z) => !z.fired && z.maxCharge - z.charge <= 0.55);
         if (danger) e.activateBoost();

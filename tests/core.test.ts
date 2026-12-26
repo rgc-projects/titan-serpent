@@ -260,10 +260,10 @@ describe('V10 battlefield invariants', () => {
     expect(labels[0].text).toBe('+' + e.score.toLocaleString('en-US'));
   });
 
-  it('scales trail dynamically up to the 60-segment safety cap without losing rejected drops or blocking valid merges', () => {
+  it('scales trail dynamically up to the 200-segment safety cap without losing rejected drops or blocking valid merges', () => {
     const e = new GameEngine();
     e.startRun(1);
-    expect(MAX_SEGMENTS).toBe(60);
+    expect(MAX_SEGMENTS).toBe(200);
     e.serpent.reset(Array.from({ length: MAX_SEGMENTS }, () => ({ color: 'blue', tier: 3 })));
     expect(e.serpent.segments[MAX_SEGMENTS - 1].radius).toBe(32);
     const tail = e.serpent.segments[MAX_SEGMENTS - 1], prev = e.serpent.segments[MAX_SEGMENTS - 2];
@@ -448,7 +448,7 @@ describe('V10 battlefield invariants', () => {
     for (let i = 0; i < 25; i += 1) e.update(1 / 60);
     expect(hpBefore - boss.hp).toBe(46);
 
-    // 4. Full-cap 60/60 snake automatically skips non-merging nearest gap and locks onto nearby legal merge gap
+    // 4. Full-cap 200/200 snake automatically skips non-merging nearest gap and locks onto nearby legal merge gap
     e.startRun(78);
     e.serpent.reset([
       ...Array.from({ length: MAX_SEGMENTS - 2 }, () => ({ color: 'orange' as const, tier: 3 as const })),

@@ -1,8 +1,10 @@
+import { PARTICLE_LIMIT, type FrameVisuals } from './VisualBudget';
 import { BASE_UNITS, BIOME_FACTIONS } from '../core/data/factions';
 import type { GameEngine } from '../core/GameEngine';
 import type { CoreColor } from '../core/types';
-import { CORE_PALETTE } from './SerpentRenderer';
+import { CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
+import type { ThemeId } from '../core/types';
 
 const WRECK_KIND = new Map<string, keyof typeof BASE_UNITS>(
   (Object.keys(BASE_UNITS) as Array<keyof typeof BASE_UNITS>).map((kind) => [BASE_UNITS[kind], kind]),
@@ -20,12 +22,14 @@ const TURRET_SPRITE: Partial<Record<CoreColor, SpriteKey>> = {
 };
 
 export class VfxRenderer {
+  private particles = Infinity;
+
   constructor(private readonly ctx: CanvasRenderingContext2D) {}
 
-  /** Shared commercial beam renderer for BOTH Player lasers (purple/blue) AND Enemy beams (Prism Tank cyan / Kaiju tracer)! */
-  renderBeams(engine: GameEngine): void {
+  /** Shared commercial beam renderer with per-serpent faction styling (Industrial siege / Cyber refracted rails / Alien void-eye tendrils)! */
+  renderBeams(beams: FrameVisuals['beams'], skin: ThemeId = 'industrial'): void {
     const ctx = this.ctx;
-    for (const beam of engine.combat.beams) {
+    for (const beam of beams) {
       const a = Math.max(0, Math.min(1, beam.ttl / Math.max(0.01, beam.maxTtl)));
       const pal = CORE_PALETTE[beam.color];
       const dx = beam.x2 - beam.x1;
@@ -35,7 +39,8 @@ export class VfxRenderer {
       const ang = Math.atan2(dy, dx);
       const nx = -dy / len;
       const ny = dx / len;
-      const outerCol = beam.color === 'purple' ? '#da30fa' : beam.color === 'blue' ? '#22d3ee' : pal.main;
+      const isPurple = beam.color === 'purple';
+      const outerCol = isPurple ? (skin === 'alien' ? '#a855f7' : skin === 'cyber' ? '#c084fc' : '#da30fa') : beam.color === 'blue' ? '#22d3ee' : pal.main;
       const w = beam.width * (0.85 + a * 0.45);
 
       ctx.save();
@@ -45,7 +50,7 @@ export class VfxRenderer {
 
       // 1. Wide translucent outer energy sheath
       ctx.strokeStyle = outerCol;
-      ctx.lineWidth = w * 1.95;
+      ctx.lineWidth = w * (isPurple && skin === 'cyber' ? 1.45 : 1.95);
       ctx.globalAlpha = a * 0.34;
       ctx.beginPath();
       ctx.moveTo(beam.x1, beam.y1);
@@ -55,27 +60,64 @@ export class VfxRenderer {
       // 2. Main colored plasma beam body
       ctx.globalAlpha = a * 0.92;
       ctx.strokeStyle = outerCol;
-      ctx.lineWidth = w * 1.05;
+      ctx.lineWidth = w * (isPurple && skin === 'cyber' ? 0.82 : 1.05);
       ctx.beginPath();
       ctx.moveTo(beam.x1, beam.y1);
       ctx.lineTo(beam.x2, beam.y2);
       ctx.stroke();
 
-      // 3. Crackling secondary electric/helical plasma arc running along shaft (both Prism cyan & Purple laser!)
-      const steps = Math.max(5, Math.min(14, Math.floor(len / 32)));
-      ctx.beginPath();
-      ctx.moveTo(beam.x1, beam.y1);
-      for (let s = 1; s < steps; s += 1) {
-        const t = s / steps;
-        const env = Math.sin(t * Math.PI);
-        const amp = (beam.color === 'blue' ? 10 : 7) * env;
-        const jitter = Math.sin(beam.id * 11 + s * 15 + a * 18) * amp;
-        ctx.lineTo(beam.x1 + dx * t + nx * jitter, beam.y1 + dy * t + ny * jitter);
+      // 3. Faction-specific beam signature layer
+      if (isPurple && skin === 'cyber') {
+        // Cyber Quantum Refractor: crisp parallel cyan-violet holographic refraction rails!
+        ctx.save();
+        ctx.setLineDash([12, 8]);
+        ctx.strokeStyle = '#67e8f9';
+        ctx.lineWidth = Math.max(1.4, w * 0.24);
+        ctx.globalAlpha = a * 0.82;
+        for (const side of [-1, 1]) {
+          const off = side * (w * 0.92 + 3.5);
+          ctx.beginPath();
+          ctx.moveTo(beam.x1 + nx * off, beam.y1 + ny * off);
+          ctx.lineTo(beam.x2 + nx * off, beam.y2 + ny * off);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      } else if (isPurple && skin === 'alien') {
+        // Alien Void-Eye Beam: twin sinuous dark-violet & neon-lime organic bio-filaments coiling the core!
+        const steps = Math.max(8, Math.min(18, Math.floor(len / 24)));
+        for (const [phase, col, lw] of [[0, '#c084fc', 2.4], [Math.PI, '#4ade80', 1.8]] as const) {
+          ctx.beginPath();
+          ctx.moveTo(beam.x1, beam.y1);
+          for (let s = 1; s < steps; s += 1) {
+            const t = s / steps;
+            const env = Math.sin(t * Math.PI);
+            const wave = Math.sin(t * 14 + phase + beam.id * 3) * (w * 1.15 + 5) * env;
+            ctx.lineTo(beam.x1 + dx * t + nx * wave, beam.y1 + dy * t + ny * wave);
+          }
+          ctx.lineTo(beam.x2, beam.y2);
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.globalAlpha = a * 0.88;
+          ctx.stroke();
+        }
+      } else {
+        // Industrial Siege Beam / EMP Arc: crackling helical plasma line + muzzle shock ring
+        const steps = Math.max(5, Math.min(14, Math.floor(len / 32)));
+        ctx.beginPath();
+        ctx.moveTo(beam.x1, beam.y1);
+        for (let s = 1; s < steps; s += 1) {
+          const t = s / steps;
+          const env = Math.sin(t * Math.PI);
+          const amp = (beam.color === 'blue' ? 10 : 7) * env;
+          const jitter = Math.sin(beam.id * 11 + s * 15 + a * 18) * amp;
+          ctx.lineTo(beam.x1 + dx * t + nx * jitter, beam.y1 + dy * t + ny * jitter);
+        }
+        ctx.lineTo(beam.x2, beam.y2);
+        ctx.strokeStyle = pal.light;
+        ctx.lineWidth = Math.max(1.8, w * 0.38);
+        ctx.stroke();
       }
-      ctx.lineTo(beam.x2, beam.y2);
-      ctx.strokeStyle = pal.light;
-      ctx.lineWidth = Math.max(1.8, w * 0.38);
-      ctx.stroke();
 
       // 4. Hot white inner beam core
       ctx.strokeStyle = '#ffffff';
@@ -84,6 +126,20 @@ export class VfxRenderer {
       ctx.moveTo(beam.x1, beam.y1);
       ctx.lineTo(beam.x2, beam.y2);
       ctx.stroke();
+
+      if (beam.emp) {
+        ctx.save();
+        ctx.translate(beam.x1, beam.y1); ctx.rotate(ang);
+        ctx.strokeStyle = '#cbffff'; ctx.lineWidth = 2.6;
+        for (let i = 0; i < 5; i++) {
+          const x = (i + 1 - a) * len / 5;
+          const r = 16 + (1 - a) * 30;
+          ctx.beginPath(); ctx.ellipse(x, 0, r * 0.35, r, 0, 0, 2 * Math.PI); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(x, r); ctx.lineTo(x + 14, r + 6);
+          ctx.moveTo(x, -r); ctx.lineTo(x - 14, -r - 6); ctx.stroke();
+        }
+        ctx.restore();
+      }
 
       // 5. Emitter nozzle flare + Impact plasma starburst & sparks at (x2, y2)!
       for (const [px, py, scale] of [[beam.x1, beam.y1, 0.72], [beam.x2, beam.y2, 1.0]] as const) {
@@ -124,7 +180,7 @@ export class VfxRenderer {
       const energy = fx.text.startsWith('+');
       const y = fx.y - (1 - life) * (energy ? 60 : 36);
       ctx.globalAlpha = Math.min(1, life * 2.2);
-      ctx.font = energy ? 'italic 1000 25px Arial, system-ui' : '900 18px system-ui, sans-serif';
+      ctx.font = energy ? 'italic 900 25px Arial, system-ui' : '900 18px system-ui, sans-serif';
       ctx.strokeStyle = '#17253a';
       ctx.lineWidth = 5;
       ctx.strokeText(fx.text, fx.x, y);
@@ -302,7 +358,9 @@ export class VfxRenderer {
     }
   }
 
-  renderBursts(engine: GameEngine, left: number, right: number, top: number, bottom: number): void {
+  renderBursts(engine: GameEngine, left: number, right: number, top: number, bottom: number, dense: boolean): void {
+    // Reserve one slot per burst. Smoke motes, bubbles and sparks share the rest.
+    this.particles = dense ? Math.max(0, PARTICLE_LIMIT - engine.combat.vfx.length) : Infinity;
     const ctx = this.ctx;
     for (const fx of engine.combat.vfx) {
       if (fx.kind === 'floating_text') continue;
@@ -310,21 +368,143 @@ export class VfxRenderer {
       const p = 1 - fx.ttl / Math.max(0.01, fx.maxTtl);
       ctx.save();
 
+      if (fx.effect === 'acid') {
+        // Sharp corrosive bio-tendril splatter & violet-emerald fractures (ZERO cartoonish soap bubbles!)
+        const r = fx.radius * (0.42 + 0.58 * Math.sqrt(p));
+        const fade = Math.max(0, 1 - p);
+        const mist = ctx.createRadialGradient(fx.x, fx.y, 0, fx.x, fx.y, r);
+        mist.addColorStop(0, 'rgba(163, 230, 53, 0.55)');
+        mist.addColorStop(0.55, 'rgba(16, 185, 129, 0.35)');
+        mist.addColorStop(0.85, 'rgba(139, 92, 246, 0.22)');
+        mist.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = mist;
+        ctx.globalAlpha = fade;
+        ctx.beginPath(); ctx.arc(fx.x, fx.y, r, 0, Math.PI * 2); ctx.fill();
+
+        ctx.lineCap = 'round';
+        for (let i = 0; i < 10 && this.particles > 0; i += 1, this.particles -= 1) {
+          const ang = (i / 10) * Math.PI * 2 + p * 0.8 + (fx.id % 5) * 0.4;
+          const len = r * (0.65 + 0.35 * Math.sin(i * 3.1));
+          const midX = fx.x + Math.cos(ang + 0.22) * len * 0.55;
+          const midY = fx.y + Math.sin(ang + 0.22) * len * 0.55;
+          const endX = fx.x + Math.cos(ang) * len;
+          const endY = fx.y + Math.sin(ang) * len;
+          ctx.strokeStyle = i % 2 === 0 ? '#a3e635' : '#a855f7';
+          ctx.lineWidth = (4.5 - p * 3.2) * (i % 2 === 0 ? 1 : 0.8);
+          ctx.beginPath();
+          ctx.moveTo(fx.x, fx.y);
+          ctx.quadraticCurveTo(midX, midY, endX, endY);
+          ctx.stroke();
+        }
+      }
       if (fx.kind === 'shockwave' || fx.kind === 'shield' || fx.kind === 'heal') {
-        ctx.globalAlpha = Math.max(0, 1 - p);
+        const skin = engine.activeSerpent;
+        const rad = fx.radius * (0.28 + p * 0.92);
+        const fade = Math.max(0, 1 - p);
+        ctx.globalAlpha = fade;
         ctx.strokeStyle = fx.color;
-        ctx.lineWidth = fx.kind === 'shockwave' ? 6 * (1 - p) + 2 : 4;
-        ctx.beginPath();
-        ctx.arc(fx.x, fx.y, fx.radius * (0.28 + p * 0.92), 0, Math.PI * 2);
-        ctx.stroke();
-        if (fx.kind === 'heal') {
-          ctx.fillStyle = '#35cb7e';
-          ctx.font = '900 16px system-ui';
-          ctx.textAlign = 'center';
-          ctx.fillText('+', fx.x, fx.y - p * 22);
+        ctx.lineWidth = fx.kind === 'shockwave' ? 6 * fade + 2 : 3.4;
+
+        if (fx.kind === 'shield' && skin === 'cyber') {
+          // Cyber Phase Shield: crisp hexagonal holographic pulse
+          ctx.beginPath();
+          for (let k = 0; k < 6; k += 1) {
+            const a = (k * Math.PI) / 3 + p * 0.45;
+            const px = fx.x + Math.cos(a) * rad;
+            const py = fx.y + Math.sin(a) * rad;
+            if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        } else if ((fx.kind === 'shield' || fx.kind === 'shockwave') && skin === 'alien') {
+          // Alien Spore Shield / Thorn Retaliation Wave: cellular ring with radiating chitin thorns!
+          ctx.beginPath();
+          ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = fx.kind === 'shockwave' ? '#a3e635' : '#67e8f9';
+          const thorns = fx.kind === 'shockwave' ? 10 : 6;
+          for (let k = 0; k < thorns && this.particles > 0; k += 1, this.particles -= 1) {
+            const a = (k / thorns) * Math.PI * 2 + p * 0.6;
+            const tx = fx.x + Math.cos(a) * rad;
+            const ty = fx.y + Math.sin(a) * rad;
+            ctx.beginPath();
+            ctx.moveTo(tx + Math.cos(a) * 11 * fade, ty + Math.sin(a) * 11 * fade);
+            ctx.lineTo(tx - Math.sin(a) * 3.5, ty + Math.cos(a) * 3.5);
+            ctx.lineTo(tx + Math.sin(a) * 3.5, ty - Math.cos(a) * 3.5);
+            ctx.closePath();
+            ctx.fill();
+          }
+        } else if (fx.kind === 'heal' && skin === 'cyber') {
+          // Cyber Nano Matrix: converging geometric cyan-emerald brackets
+          const cr = fx.radius * (1.05 - p * 0.62);
+          ctx.strokeStyle = '#2dd4bf';
+          ctx.lineWidth = 2.4;
+          for (let k = 0; k < 4; k += 1) {
+            const a = (k * Math.PI) / 2 + Math.PI / 4;
+            ctx.beginPath();
+            ctx.arc(fx.x, fx.y, cr, a - 0.32, a + 0.32);
+            ctx.stroke();
+          }
+        } else if (fx.kind === 'heal' && skin === 'alien') {
+          // Alien Symbiont: glowing emerald life-motes flowing inward toward segment!
+          ctx.beginPath();
+          ctx.arc(fx.x, fx.y, fx.radius * (0.95 - p * 0.45), 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(74, 222, 128, 0.55)';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.fillStyle = '#a3e635';
+          for (let k = 0; k < 5 && this.particles > 0; k += 1, this.particles -= 1) {
+            const a = (k / 5) * Math.PI * 2 + p * 2.4;
+            const dist = fx.radius * (1 - p * 0.78);
+            ctx.beginPath();
+            ctx.arc(fx.x + Math.cos(a) * dist, fx.y + Math.sin(a) * dist, 3.2 * fade + 1.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          ctx.beginPath();
+          ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          if (fx.kind === 'heal') {
+            ctx.fillStyle = '#35cb7e';
+            ctx.font = '900 16px system-ui';
+            ctx.textAlign = 'center';
+            ctx.fillText('+', fx.x, fx.y - p * 22);
+          }
         }
         ctx.restore();
         continue;
+      }
+
+      // Faction-accented impact geometry on small/medium player explosions (0 extra textures!)
+      const activeSkin = engine.activeSerpent;
+      if (fx.radius < 74 && activeSkin === 'cyber') {
+        const cr = fx.radius * (1.05 - p * 0.45);
+        ctx.globalAlpha = Math.max(0, (1 - p) * 0.85);
+        ctx.strokeStyle = '#38e8ff';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        for (let k = 0; k < 6; k += 1) {
+          const a = (k * Math.PI) / 3 + p * 0.9;
+          const px = fx.x + Math.cos(a) * cr;
+          const py = fx.y + Math.sin(a) * cr;
+          if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+      } else if (fx.radius < 74 && activeSkin === 'alien') {
+        ctx.globalAlpha = Math.max(0, (1 - p) * 0.82);
+        ctx.fillStyle = '#a3e635';
+        for (let k = 0; k < 6 && this.particles > 0; k += 1, this.particles -= 1) {
+          const a = fx.id * 1.7 + (k / 6) * Math.PI * 2;
+          const d = fx.radius * (0.35 + p * 0.88);
+          ctx.save();
+          ctx.translate(fx.x + Math.cos(a) * d, fx.y + Math.sin(a) * d);
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 5.5 * (1 - p * 0.5), 2.2, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
 
       // 5-Frame Kenney Comic Explosion + Smoke Puff + Debris Shards
@@ -347,7 +527,7 @@ export class VfxRenderer {
         ctx.stroke();
       }
       // Soot rolls outward behind the incandescent front.
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 8 && this.particles > 0; i++, this.particles--) {
         const a = fx.id * 3 + i * Math.PI / 4;
         const x = fx.x + Math.cos(a) * size * 0.31;
         const y = fx.y + Math.sin(a) * size * 0.31 - p * 24;
@@ -381,7 +561,7 @@ export class VfxRenderer {
 
       // Flying comic rubble/spark shards
       ctx.globalAlpha = Math.max(0, 1 - p);
-      for (let i = 0; i < 13; i++) {
+      for (let i = 0; fx.effect !== 'poi' && i < 13 && this.particles > 0; i++, this.particles--) {
         const a = fx.id + i * 2.4;
         const d = fx.radius * (0.3 + Math.sqrt(p) * (1.1 + i % 3 * 0.28));
         ctx.save();
@@ -402,6 +582,7 @@ export class VfxRenderer {
   /** Renders along-spine hydraulic compression, perpendicular forge lens blades, welding sparks, steel shards & stamped metallic ★2/★3 crests! */
   renderRituals(engine: GameEngine, nowSec: number): void {
     const ctx = this.ctx;
+    const skin = engine.activeSerpent;
     for (const r of engine.combat.rituals) {
       if (r.elapsed < r.delay) continue;
       const localT = r.elapsed - r.delay;
@@ -427,7 +608,7 @@ export class VfxRenderer {
           ctx.moveTo(src.x + (cx - src.x) * 0.35, src.y + (cy - src.y) * 0.35);
           ctx.lineTo(cx, cy);
           ctx.stroke();
-          this.drawRitualPod(cx, cy, 46, src.color, r.spineAngle, 1 + 0.06 * (1 - p), 1 - 0.04 * (1 - p));
+          this.drawRitualPod(cx, cy, 46, src.color, r.spineAngle, 1 + 0.06 * (1 - p), 1 - 0.04 * (1 - p), skin);
           ctx.restore();
           continue;
         }
@@ -463,7 +644,7 @@ export class VfxRenderer {
           const isOuter = i !== midIdx;
           const sx = isOuter ? 1 - squeeze * 0.38 : 1 - squeeze * 0.14;
           const sy = isOuter ? 1 + squeeze * 0.08 : 1 + squeeze * 0.10;
-          this.drawRitualPod(ps.x, ps.y, ps.radius * 2.3, ps.color, ps.angle, sx, sy);
+          this.drawRitualPod(ps.x, ps.y, ps.radius * 2.3, ps.color, ps.angle, sx, sy, skin);
 
           // Silhouette-preserving hot-seam rim glow (never covers the steel pod with a white circle!)
           ctx.save();
@@ -657,6 +838,8 @@ export class VfxRenderer {
     for (let i = 0; i < count; i += 1) {
       const life = 0.13 + ((seed + i * 37) % 10) * 0.012;
       if (age >= life) continue;
+      if (this.particles <= 0) break;
+      this.particles--;
       const side = i % 2 === 0 ? 1 : -1;
       const spread = ((((seed * 13 + i * 29) % 100) / 100) - 0.5) * 1.15;
       const ang = spineAngle + side * (Math.PI / 2) + spread;
@@ -690,6 +873,8 @@ export class VfxRenderer {
     for (let i = 0; i < count; i += 1) {
       const life = 0.24 + ((seed + i * 23) % 8) * 0.02;
       if (age >= life) continue;
+      if (this.particles <= 0) break;
+      this.particles--;
       const side = i % 2 === 0 ? 1 : -1;
       const spread = ((((seed * 7 + i * 41) % 100) / 100) - 0.5) * 1.4;
       const ang = spineAngle + side * (Math.PI / 2) + spread;
@@ -788,11 +973,11 @@ export class VfxRenderer {
     ctx.restore();
   }
 
-  private drawRitualPod(x: number, y: number, size: number, color: CoreColor, rot: number, scaleX = 1, scaleY = 1): void {
+  private drawRitualPod(x: number, y: number, size: number, color: CoreColor, rot: number, scaleX = 1, scaleY = 1, skin: ThemeId = 'industrial'): void {
     const ctx = this.ctx;
-    const pod = spriteRegistry.get(POD_SPRITE[color]);
-    const tk = TURRET_SPRITE[color];
-    const tur = tk ? spriteRegistry.get(tk) : null;
+    const pod = spriteRegistry.get(getPodSpriteKey(skin, color)) ?? spriteRegistry.get(POD_SPRITE[color]);
+    const tk = getTurretSpriteKey(skin, color);
+    const tur = tk ? (spriteRegistry.get(tk) ?? spriteRegistry.get(TURRET_SPRITE[color]!)) : null;
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(rot);

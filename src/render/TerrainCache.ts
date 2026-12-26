@@ -167,27 +167,113 @@ function paint(
     for (let x = sx; x <= ox + TILE + slab; x += slab) {
       for (let y = sy; y <= oy + TILE + slab; y += slab) {
         const hash = Math.abs((x / slab) * 31 + (y / slab) * 17) % 7;
-        ctx.fillStyle = hash === 0 ? '#445060' : hash === 3 ? '#343e4b' : '#3d4857';
+        ctx.fillStyle = hash === 0 ? '#465363' : hash === 3 ? '#374250' : '#3f4b5a';
         ctx.fillRect(x + 2, y + 2, slab - 4, slab - 4);
         ctx.strokeStyle = '#262f3b';
         ctx.lineWidth = 2;
         ctx.strokeRect(x + 1, y + 1, slab - 2, slab - 2);
-        // Subtle industrial deck bolt marks at slab corners
         ctx.fillStyle = '#5d6b7c55';
         ctx.fillRect(x + 8, y + 8, 4, 4);
         ctx.fillRect(x + slab - 12, y + slab - 12, 4, 4);
       }
     }
-    // Occasional docked shipping container stacks / steel deck plates along harbor yard
+
+    // Coastal Harbor Waterfront Greenbelt along shipping canal banks (drawn beneath canal & bridges!)
+    ctx.save();
+    ctx.lineCap = 'round';
+    const cw = layout.channelHalf * 2;
+    for (const [bw, bcol] of [
+      [cw + 136, '#1a2330'],
+      [cw + 128, '#7a8a9a'],
+      [cw + 114, '#365e44'],
+      [cw + 76, '#437252'],
+    ] as const) {
+      for (const route of layout.channels) {
+        trace(route);
+        edge(bcol, bw);
+      }
+    }
+    ctx.restore();
+
+    // Central Harbor Hub Coastal Garden Ring (visible right on the Home Lobby!)
+    if (near(1200, 1180, 240)) {
+      polygon(1200, 1180, 224, 8, Math.PI / 8);
+      fill('#3a6548');
+      edge('#1a2330', 10);
+      edge('#7e8e9e', 4);
+      polygon(1200, 1180, 200, 8, Math.PI / 8);
+      fill('#447554');
+    }
+
+    // Curated Inter-Block Urban Harbor Park Lawns (~28% lush coastal greenery with mowing stripes & concrete curbs)
+    const parkRng = new SeededRng(411);
+    const parks: Array<{ x: number; y: number; w: number; h: number }> = [];
+    for (let i = 0; i < 64; i++) {
+      const px = parkRng.next() * 2120 + 140;
+      const py = parkRng.next() * 2120 + 140;
+      const pw = 116 + Math.floor(parkRng.next() * 68);
+      const ph = 96 + Math.floor(parkRng.next() * 62);
+      if (layout.isOnRoad(px, py, Math.max(pw, ph) * 0.56) || layout.isOnWater(px, py, Math.max(pw, ph) * 0.54)) continue;
+      if (layout.lots.some((l) => Math.abs(l.x - px) < pw * 0.5 + 78 && Math.abs(l.y - py) < ph * 0.5 + 78)) continue;
+      if (parks.some((p) => Math.abs(p.x - px) < (p.w + pw) * 0.55 && Math.abs(p.y - py) < (p.h + ph) * 0.55)) continue;
+      parks.push({ x: px, y: py, w: pw, h: ph });
+      if (!near(px, py, Math.max(pw, ph) * 0.65)) continue;
+
+      const x0 = px - pw / 2;
+      const y0 = py - ph / 2;
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(x0, y0, pw, ph, 14);
+      ctx.fillStyle = '#386146';
+      ctx.fill();
+      ctx.save();
+      ctx.clip();
+      // Subtle mowed turf bands
+      ctx.fillStyle = '#447453';
+      for (let s = -ph; s < pw + ph; s += 26) {
+        ctx.beginPath();
+        ctx.moveTo(x0 + s, y0);
+        ctx.lineTo(x0 + s + 13, y0);
+        ctx.lineTo(x0 + s - ph + 13, y0 + ph);
+        ctx.lineTo(x0 + s - ph, y0 + ph);
+        ctx.closePath();
+        ctx.fill();
+      }
+      // Subtle diagonal stone footpath cutting across larger parks
+      if (pw > 142) {
+        ctx.strokeStyle = '#6f7e8e';
+        ctx.lineWidth = 10;
+        ctx.beginPath();
+        ctx.moveTo(x0 + 12, y0 + ph / 2);
+        ctx.lineTo(x0 + pw - 12, y0 + ph / 2);
+        ctx.stroke();
+        ctx.strokeStyle = '#8b9aa8';
+        ctx.lineWidth = 6;
+        ctx.stroke();
+      }
+      ctx.restore();
+      // Crisp urban concrete curb outline
+      ctx.strokeStyle = '#1b2430';
+      ctx.lineWidth = 5;
+      ctx.stroke();
+      ctx.strokeStyle = '#8291a1';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Occasional docked shipping container stacks along concrete harbor yards (skip parks!)
     const rng = new SeededRng(705);
     const contCols = ['#2a5c8a', '#9c4138', '#3c705c', '#b07b32'];
-    for (let i = 0; i < 180; i++) {
+    for (let i = 0; i < 150; i++) {
       const cx = rng.next() * 2300 + 50;
       const cy = rng.next() * 2300 + 50;
       if (!near(cx, cy, 48)) continue;
-      if (layout.isOnRoad(cx, cy, 52) || layout.isOnWater(cx, cy, 58)) continue;
+      if (layout.isOnRoad(cx, cy, 52) || layout.isOnWater(cx, cy, 74)) continue;
+      if (Math.hypot(cx - 1200, cy - 1180) < 240) continue;
       const nearLot = layout.lots.some((l) => Math.abs(l.x - cx) < 92 && Math.abs(l.y - cy) < 92);
-      if (nearLot) continue;
+      const inPark = parks.some((p) => Math.abs(p.x - cx) < p.w * 0.55 + 18 && Math.abs(p.y - cy) < p.h * 0.55 + 18);
+      if (nearLot || inPark) continue;
       const horiz = i % 2 === 0;
       const cw = horiz ? 34 : 16;
       const ch = horiz ? 16 : 34;
@@ -606,6 +692,145 @@ function paint(
       }
     }
 
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------
+  // Earth Harbor Hand-Painted Layered Urban Trees & Shrubs
+  // ------------------------------------------------------------
+  if (industrial) {
+    const drawTree = (tx: number, ty: number, r: number, seed: number): void => {
+      if (!near(tx, ty, r + 14)) return;
+      const variant = Math.abs(Math.floor(seed)) % 3;
+      const darkCol = variant === 0 ? '#1b3e28' : variant === 1 ? '#22452a' : '#1e3a2d';
+      const midCol = variant === 0 ? '#326c44' : variant === 1 ? '#3f7c4a' : '#2e664b';
+      const hiCol = variant === 0 ? '#6db066' : variant === 1 ? '#83c26e' : '#5ca372';
+
+      ctx.save();
+      ctx.translate(tx, ty);
+      // 1. Soft sunlit cast ground shadow
+      ctx.fillStyle = 'rgba(11, 18, 30, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(r * 0.28, r * 0.34, r * 0.96, r * 0.84, 0, 0, TAU);
+      ctx.fill();
+
+      // 2. Scalloped organic foliage silhouette + hand-painted ink outline
+      ctx.beginPath();
+      const lobes = 7;
+      for (let k = 0; k < lobes; k++) {
+        const a = (k / lobes) * TAU + (seed % 5) * 0.4;
+        const lr = r * (0.82 + 0.18 * Math.sin(k * 2.7 + seed));
+        const lx = Math.cos(a) * lr * 0.44;
+        const ly = Math.sin(a) * lr * 0.44;
+        ctx.moveTo(lx + r * 0.62, ly);
+        ctx.arc(lx, ly, r * 0.62, 0, TAU);
+      }
+      ctx.fillStyle = '#122018';
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let k = 0; k < lobes; k++) {
+        const a = (k / lobes) * TAU + (seed % 5) * 0.4;
+        const lr = r * (0.82 + 0.18 * Math.sin(k * 2.7 + seed));
+        const lx = Math.cos(a) * lr * 0.40;
+        const ly = Math.sin(a) * lr * 0.40;
+        ctx.moveTo(lx + r * 0.54, ly);
+        ctx.arc(lx, ly, r * 0.54, 0, TAU);
+      }
+      ctx.fillStyle = darkCol;
+      ctx.fill();
+
+      // 3. Midtone coastal emerald canopy shifted upper-left toward sunlight
+      ctx.beginPath();
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 5) * TAU + seed * 0.7;
+        const lx = -r * 0.10 + Math.cos(a) * r * 0.28;
+        const ly = -r * 0.12 + Math.sin(a) * r * 0.28;
+        ctx.moveTo(lx + r * 0.44, ly);
+        ctx.arc(lx, ly, r * 0.44, 0, TAU);
+      }
+      ctx.fillStyle = midCol;
+      ctx.fill();
+
+      // 4. Warm sunlit leaf highlight clusters on upper-left crown
+      ctx.fillStyle = hiCol;
+      ctx.beginPath();
+      ctx.arc(-r * 0.24, -r * 0.26, r * 0.30, 0, TAU);
+      ctx.arc(-r * 0.02, -r * 0.32, r * 0.22, 0, TAU);
+      ctx.arc(-r * 0.34, -r * 0.04, r * 0.18, 0, TAU);
+      ctx.fill();
+
+      // Tiny sunlit leaf gleam speck
+      ctx.fillStyle = '#b4e49c99';
+      ctx.beginPath();
+      ctx.arc(-r * 0.28, -r * 0.30, r * 0.10, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    };
+
+    const clearForTree = (x: number, y: number, pad = 22): boolean => {
+      if (x < 36 || x > 2364 || y < 36 || y > 2364) return false;
+      if (layout.isOnRoad(x, y, pad) || layout.isOnWater(x, y, pad - 4)) return false;
+      return !layout.lots.some((l) => Math.abs(l.x - x) < 76 + pad * 0.45 && Math.abs(l.y - y) < 72 + pad * 0.45);
+    };
+
+    // A. Waterfront Promenade Tree Rows along both banks of the blue harbor canal
+    for (const route of layout.channels) {
+      for (let d = 56; d < route.length - 40; d += 76) {
+        for (const side of [-1, 1]) {
+          const offset = side * (layout.channelHalf + 40);
+          const pt = roadPoint(route, d, offset);
+          if (!clearForTree(pt.x, pt.y, 18)) continue;
+          drawTree(pt.x, pt.y, 15 + ((d * 7 + (side > 0 ? 3 : 0)) % 6), d + side * 19);
+        }
+      }
+    }
+
+    // B. Symmetrical Harbor Hub Corner Trees (frames the central Home Lobby plaza!)
+    for (let k = 0; k < 8; k++) {
+      const ang = (k / 8) * TAU + Math.PI / 8;
+      const hx = 1200 + Math.cos(ang) * 196;
+      const hy = 1180 + Math.sin(ang) * 196;
+      if (clearForTree(hx, hy, 16)) {
+        drawTree(hx, hy, 17 + (k % 3) * 2, 900 + k * 13);
+      }
+    }
+
+    // C. Urban Park Groves & Roadside Accent Trees
+    const treeRng = new SeededRng(823);
+    for (let i = 0; i < 210; i++) {
+      const tx = treeRng.next() * 2240 + 80;
+      const ty = treeRng.next() * 2240 + 80;
+      if (!clearForTree(tx, ty, 24)) continue;
+      const r = 13 + treeRng.next() * 9;
+      drawTree(tx, ty, r, i * 17 + 5);
+      // Occasional cozy companion shrub next to park trees
+      if (i % 3 === 0) {
+        const sx = tx + (treeRng.next() - 0.5) * 32;
+        const sy = ty + (treeRng.next() - 0.5) * 32;
+        if (clearForTree(sx, sy, 14)) {
+          drawTree(sx, sy, 9 + treeRng.next() * 4, i * 31 + 11);
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------
+  // World Perimeter Seawall / Firewall / Bio-Cliff Border (0..2400)
+  // ------------------------------------------------------------
+  const WMAX = TILE * GRID;
+  if (ox === 0 || oy === 0 || ox + TILE >= WMAX || oy + TILE >= WMAX) {
+    ctx.save();
+    const borderCol = industrial ? '#f4be4f' : cyber ? '#38e8ff' : '#a855f7';
+    const backingCol = industrial ? '#1b2430' : cyber ? '#071128' : '#1b0d2d';
+    ctx.strokeStyle = backingCol;
+    ctx.lineWidth = 28;
+    ctx.strokeRect(14, 14, WMAX - 28, WMAX - 28);
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 5;
+    ctx.setLineDash(industrial ? [22, 14] : cyber ? [34, 12] : [18, 10]);
+    ctx.strokeRect(20, 20, WMAX - 40, WMAX - 40);
+    ctx.setLineDash([]);
     ctx.restore();
   }
 

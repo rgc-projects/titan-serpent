@@ -3,6 +3,7 @@ import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
 import { createDefaultSave, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createArmoryActions } from '../armoryActions';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -46,7 +47,7 @@ async function bootstrapMiniGame(): Promise<void> {
   const renderer = new CanvasRenderer(ctx, () => wxApi!.createCanvas());
   const ratio = sys.windowWidth / Math.max(1, sys.windowHeight);
   const { width: logicalWidth, height: logicalHeight } = battlefieldViewport(ratio);
-  engine.setViewport(logicalWidth, logicalHeight);
+  engine.setViewport(logicalWidth, logicalHeight, sys.windowWidth, sys.windowHeight);
   renderer.resize(logicalWidth, logicalHeight, sys.pixelRatio, sys.windowWidth, sys.windowHeight);
 
   const ui = new CanvasUiRenderer(ctx);
@@ -89,8 +90,9 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.hydrateFromSave(save);
       applyAudioSettings();
     },
-    isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0,
-    scoreProgress: (value) => value.bestScore + value.bestDistrict * 500 + value.coins + getTotalInvestedMetaValue(value.upgrades, value.tech),
+    isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
+      && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0,
+    scoreProgress: (value) => value.bestScore + value.bestDistrict * 500 + value.coins + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory),
   });
   void cloudSync.pullAndMerge();
 
@@ -141,8 +143,66 @@ async function bootstrapMiniGame(): Promise<void> {
     y: (t.clientY / Math.max(1, sys.windowHeight)) * engine.viewHeight,
   });
 
+  const armoryAction = createArmoryActions(engine, ui, () => save, persist, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  ui.onArmorySfx = (ev) => {
+    if (ev === 'pickup') sound.playCorePickup();
+    else if (ev === 'hover_sell') sound.playCoreHover('sell');
+    else if (ev === 'hover_chain') sound.playCoreHover('chain');
+    else if (ev === 'hover_upgrade') sound.playCoreHover('upgrade');
+    else if (ev === 'hover_mix') sound.playCoreHover('mix');
+    else sound.playCoreHover('insert');
+  };
   const handleAction = async (action: UiActionId): Promise<void> => {
-    sound.playClick();
+    if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll') {
+      sound.playClick();
+    }
+    if (action === 'open_armory') { ui.conflicts = []; ui.armoryPreviewSkin = null; modal = 'armory'; return; }
+    if (action === 'open_difficulty') { modal = 'difficulty'; return; }
+    if (action === 'theme_step:-1' || action === 'theme_step:1') {
+      const order: ThemeId[] = ['industrial', 'cyber', 'alien'];
+      const delta = action === 'theme_step:1' ? 1 : -1;
+      if (engine.unlockedThemes.length <= 1) {
+        modal = 'themes';
+        showToast('解锁更多星域战场后即可在主页直接切换');
+        return;
+      }
+      const cur = Math.max(0, order.indexOf(engine.themeId));
+      for (let step = 1; step <= order.length; step += 1) {
+        const nextId = order[(cur + delta * step + order.length * 2) % order.length];
+        if (engine.unlockedThemes.includes(nextId) && engine.setActiveTheme(nextId)) {
+          persist(false);
+          showToast(`✓ 已切换战场：${getThemeProfile(nextId).name}`);
+          return;
+        }
+      }
+      return;
+    }
+    if (action === 'reset_easy_only') {
+      engine.armory.selectSector(1);
+      persist(false);
+      showToast('✓ 已切回简单难度（第1区起步）');
+      return;
+    }
+    if (action.startsWith('select_sector:')) {
+      const sec = Number(action.slice('select_sector:'.length)) as 1 | 4 | 7 | 10;
+      if (sec > engine.armory.bestDistrict) {
+        showToast(`需先在实战中抵达第 ${sec} 区后解锁该难度`);
+        return;
+      }
+      engine.armory.selectSector(sec);
+      modal = 'none';
+      persist(false);
+      if (sec >= 10) showToast('☠ 已切换至地狱难度（第10区起步），极高危险！');
+      else if (sec >= 7) showToast('⚠ 已切换至困难难度（第7区起步），敌军火力大幅强化！');
+      else if (sec >= 4) showToast('✓ 已切换至普通难度（第4区起步）');
+      else showToast('✓ 已切换至简单难度（第1区起步）');
+      return;
+    }
+    if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
+      modal = 'confirm_high_diff';
+      return;
+    }
+    if (((action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') && engine.phase === 'title') || action.startsWith('armory:') || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
     if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); }
     else if (action === 'open_themes') modal = 'themes';
     else if (action === 'open_upgrades') modal = 'upgrades';
@@ -157,6 +217,7 @@ async function bootstrapMiniGame(): Promise<void> {
     }
     else if (action === 'close_modal') {
       const wasRecipes = modal === 'recipes';
+      ui.armoryPreviewSkin = null;
       modal = 'none';
       if (wasRecipes && resumeAfterModal && engine.phase === 'paused') {
         resumeAfterModal = false;
@@ -204,13 +265,14 @@ async function bootstrapMiniGame(): Promise<void> {
     if (!touch || dragging || steering || !bootComplete) return;
     sound.unlock();
     const p = mapTouch(touch);
+    if (modal === 'armory' && ui.beginArmoryDrag(engine, p.x, p.y)) return;
     const action = ui.hitTest(p.x, p.y);
     if (action) { void handleAction(action); return; }
     if (engine.phase !== 'playing' || modal !== 'none') return;
     const world = engine.screenToWorld(p.x, p.y);
     const drop = engine.findAirdropAt(world.x, world.y);
     if (drop && engine.beginDragFromAirdrop(drop.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
-    const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34);
+    const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
     if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
     if (engine.handleWorldTap(world.x, world.y)) return;
     if (engine.controlMode === 'manual') { steering = true; engine.setSteeringInput({ steerTarget: world, steerDir: null }); }
@@ -219,16 +281,27 @@ async function bootstrapMiniGame(): Promise<void> {
   wxApi?.onTouchMove?.((ev) => {
     if (!ev.touches[0] || !bootComplete) return;
     const p = mapTouch(ev.touches[0]);
+    if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(p.x, p.y); return; }
     if (dragging) engine.updateDrag(p.x, p.y);
     else if (steering) engine.setSteeringInput({ steerTarget: engine.screenToWorld(p.x, p.y), steerDir: null });
   });
 
   wxApi?.onTouchCancel?.(() => {
+    ui.cancelArmoryDrag();
     engine.cancelDrag();
     engine.setSteeringInput({ steerTarget: null, steerDir: null });
     dragging = steering = false;
   });
   wxApi?.onTouchEnd?.((ev) => {
+    if (ui.isArmoryPointerActive) {
+      if (ev.changedTouches[0]) {
+        const p = mapTouch(ev.changedTouches[0]);
+        ui.moveArmoryDrag(p.x, p.y);
+      }
+      const dropAction = ui.endArmoryDrag();
+      if (dropAction) void handleAction(dropAction);
+      return;
+    }
     if (dragging) {
       if (ev.changedTouches[0]) {
         const p = mapTouch(ev.changedTouches[0]);

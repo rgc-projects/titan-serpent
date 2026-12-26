@@ -1,6 +1,10 @@
 import { createMigrationPipeline, type VersionedSave } from '@rgc/game-kit/core';
+import { isStartSectorUnlocked, normalizeArmory, type ArmorySave, type StartSector } from './data/armory';
+import type { SerpentId } from './data/serpents';
 import { META_COSTS } from './data/metaTech';
-import type { ControlMode, MetaLevels, TacticalTech, ThemeId } from './types';
+import type { ControlMode, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId } from './types';
+
+export type { ArmorySave, StartSector } from './data/armory';
 
 export interface GameSaveV1 extends VersionedSave {
   schemaVersion: 1;
@@ -16,6 +20,7 @@ export interface GameSaveV1 extends VersionedSave {
 }
 
 export interface UserSettings {
+  quickDockPolicy?: QuickDockPolicy;
   bgmVolume: number;
   sfxVolume: number;
   vibration: boolean;
@@ -23,6 +28,12 @@ export interface UserSettings {
 
 export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades'> {
   schemaVersion: 2;
+  armory?: ArmorySave;
+  purpleEverCrafted?: boolean;
+  selectedStartDistrict?: StartSector;
+  activeSerpent?: SerpentId;
+  unlockedSerpents?: SerpentId[];
+  serpentAdProgress?: Record<SerpentId, number>;
   upgrades: MetaLevels;
   tech: TacticalTech;
   settings: UserSettings;
@@ -48,6 +59,12 @@ function createDefaultV1(): GameSaveV1 {
 export function createDefaultSave(): GameSaveV2 {
   return {
     schemaVersion: 2,
+    activeSerpent: 'industrial',
+    unlockedSerpents: ['industrial'],
+    serpentAdProgress: { industrial: 0, cyber: 0, alien: 0 },
+    armory: normalizeArmory(),
+    purpleEverCrafted: false,
+    selectedStartDistrict: 1,
     bestScore: 0,
     bestDistrict: 1,
     coins: 0,
@@ -58,7 +75,7 @@ export function createDefaultSave(): GameSaveV2 {
     unlockedThemes: ['industrial'],
     themeAdProgress: { industrial: 0, cyber: 0, alien: 0 },
     controlMode: 'auto_cruise',
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand' },
     tutorialCompleted: false,
     revision: 0,
   };
@@ -151,7 +168,7 @@ function upgradeV1ToV2(raw: Record<string, unknown>): Record<string, unknown> {
     coins: Math.min(Number.MAX_SAFE_INTEGER, old.coins + refund),
     upgrades: { ...old.upgrades, overclock: 0 },
     tech: { starter: false, forge: false, repair: false, hunter: false },
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand' },
     tutorialCompleted: old.totalRuns > 0,
     revision: 0,
   };
@@ -168,11 +185,30 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
     const rawTech = raw.tech && typeof raw.tech === 'object' ? raw.tech as Record<string, unknown> : {};
     const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings as Record<string, unknown> : {};
     const themeState = sanitizeThemeState(raw, defaults);
+    const rawSerpProg = raw.serpentAdProgress && typeof raw.serpentAdProgress === 'object'
+      ? raw.serpentAdProgress as Record<string, unknown>
+      : {};
+    const serpCyberAds = finiteInt(rawSerpProg.cyber, 0, 0, 3);
+    const serpAlienAds = finiteInt(rawSerpProg.alien, 0, 0, 3);
+    const unlockedSerpentsSet = new Set<SerpentId>(['industrial', ...themeState.unlockedThemes]);
+    if (Array.isArray(raw.unlockedSerpents)) {
+      for (const value of raw.unlockedSerpents) unlockedSerpentsSet.add(normalizeTheme(value));
+    }
+    if (serpCyberAds >= 3) unlockedSerpentsSet.add('cyber');
+    if (serpAlienAds >= 3) unlockedSerpentsSet.add('alien');
+    const unlockedSerpents = Array.from(unlockedSerpentsSet);
+    const activeSerpent: SerpentId = unlockedSerpents.find(id => id === raw.activeSerpent) ?? themeState.activeTheme;
+    const armory = normalizeArmory(raw.armory);
+    const bestDistrict = finiteInt(raw.bestDistrict, defaults.bestDistrict, 1);
+    const policy = rawSettings.quickDockPolicy;
     const totalRuns = finiteInt(raw.totalRuns, defaults.totalRuns);
     return {
       schemaVersion: 2,
       bestScore: finiteInt(raw.bestScore, defaults.bestScore),
-      bestDistrict: finiteInt(raw.bestDistrict, defaults.bestDistrict, 1),
+      bestDistrict,
+      armory,
+      purpleEverCrafted: raw.purpleEverCrafted === true || armory.purpleUnlocked,
+      selectedStartDistrict: isStartSectorUnlocked(raw.selectedStartDistrict, bestDistrict) ? raw.selectedStartDistrict : 1,
       coins: finiteInt(raw.coins, defaults.coins),
       totalRuns,
       upgrades: {
@@ -191,9 +227,14 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
         bgmVolume: finiteRatio(rawSettings.bgmVolume, defaults.settings.bgmVolume),
         sfxVolume: finiteRatio(rawSettings.sfxVolume, defaults.settings.sfxVolume),
         vibration: rawSettings.vibration !== false,
+        // Legacy V2 settings keep their original shape until the next engine save.
+        ...(policy === undefined ? {} : { quickDockPolicy: policy === 'merge' || policy === 'free_mix' ? policy : 'expand' }),
       },
       tutorialCompleted: typeof raw.tutorialCompleted === 'boolean' ? raw.tutorialCompleted : totalRuns > 0,
       ...themeState,
+      activeSerpent,
+      unlockedSerpents,
+      serpentAdProgress: { industrial: 0, cyber: serpCyberAds, alien: serpAlienAds },
       controlMode: raw.controlMode === 'manual' ? 'manual' : 'auto_cruise',
       revision: finiteInt(raw.revision, defaults.revision),
     };

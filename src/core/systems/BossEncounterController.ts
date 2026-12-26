@@ -19,13 +19,17 @@ export interface BossEncounterHost {
   onAirWingLaunched?: (count: number, source: 'district' | 'carrier', x: number, y: number) => void;
 }
 
+const AIR_WING_HP_RATIO: readonly [number, number, number, number] = [0.40, 0.44, 0.46, 0.46];
+
 /**
- * Computes crisp "popcorn" swarm unit HP (1-2 hits to kill for explosive arcade spectacle
- * while preserving total DPS balance via reduced per-unit damage).
+ * Computes sector-calibrated swarm unit HP (survives high-speed entry long enough to strafe
+ * cleanly while remaining crisp and satisfying to shoot down across all builds).
  */
 export function getSwarmHp(kind: NonBossEnemyKind, district: number): number {
   const cfg = getDifficultyConfig(district);
-  const ratio = kind === 'fighter_jet' ? 0.36 : 0.44;
+  const ratio = kind === 'fighter_jet'
+    ? AIR_WING_HP_RATIO[Math.min(3, Math.max(0, cfg.sector - 1))]
+    : 0.44;
   return Math.max(18, Math.round(ENEMY_SPECS[kind].baseHp * cfg.enemyHpMult * ratio));
 }
 
@@ -59,8 +63,8 @@ export function spawnVFormationAirWing(
   for (let i = 0; i < actual; i += 1) {
     const rank = Math.ceil(i / 2);
     const side = i === 0 ? 0 : (i % 2 === 1 ? -1 : 1);
-    const backOff = -rank * 52;
-    const latOff = side * rank * 56;
+    const backOff = -rank * 72;
+    const latOff = side * rank * 76;
     const ex = Math.max(100, Math.min(WORLD_WIDTH - 100, originX + fx * backOff + rx * latOff));
     const ey = Math.max(100, Math.min(WORLD_HEIGHT - 100, originY + fy * backOff + ry * latOff));
     host.enemies.push({
@@ -77,7 +81,7 @@ export function spawnVFormationAirWing(
       radius: Math.round(spec.radius * 0.9),
       hp,
       maxHp: hp,
-      fireCooldown: 0.62 + (i % 6) * 0.14,
+      fireCooldown: 0.50 + i * 0.09,
       recoil: 0,
       hitFlash: 0,
       slowTimer: 0,
@@ -87,6 +91,8 @@ export function spawnVFormationAirWing(
       escortBossId: bossId,
       isFirstEscortWave: false,
       swarm: true,
+      airAge: 0,
+      swarmShotsLeft: 2,
       formationPassTimer: 2.5 + rank * 0.12,
       attackSequence: i,
     });

@@ -1,4 +1,8 @@
 import { FixedStepAccumulator, SeededRng, TypedEventBus } from '@rgc/game-kit/core';
+import { normalizeArmory, type StartSector } from './data/armory';
+import { bossCoreShower, primaryCore, poiRewards } from './data/coreRewards';
+import { ArmorySystem } from './systems/ArmorySystem';
+import { MAX_AMBIENT_DROPS, RewardDropSystem } from './systems/RewardDropSystem';
 import { BIO_SHIELD_AMOUNT, BIO_SHIELD_DURATION } from './data/biomes';
 import { getBossTierSpec } from './data/bossTiers';
 import {
@@ -11,6 +15,8 @@ import {
 import { BOSS_ENTRANCE_PROFILES } from './data/enemies';
 import { bossRig } from './data/factions';
 import { getMetaStats, TACTICAL_TECH_MAP, type TacticalTechSpec } from './data/metaTech';
+import { SERPENTS, type SerpentId } from './data/serpents';
+import { BURST_PROTECTION, gutsMultiplier, tickTimer } from './data/survival';
 import { getThemeProfile } from './data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from './data/waves';
 import { getWeaponSpec } from './data/weapons';
@@ -18,7 +24,7 @@ import type { GameSaveV2 } from './save';
 import { CombatSystem } from './systems/CombatSystem';
 import { DifficultyDirector } from './systems/DifficultyDirector';
 import { RunEconomy } from './systems/RunEconomy';
-import { SerpentSystem } from './systems/SerpentSystem';
+import { MAX_SEGMENTS, SerpentSystem } from './systems/SerpentSystem';
 import type {
   AirdropCore,
   BossEntranceState,
@@ -30,6 +36,7 @@ import type {
   GamePhase,
   MetaLevels,
   PrimaryColor,
+  QuickDockPolicy,
   SandboxRules,
   SteeringInput,
   TacticalTech,
@@ -41,9 +48,11 @@ import type {
 import { WORLD_HEIGHT, WORLD_WIDTH } from './types';
 
 const SHOWCASE: CoreColor[] = ['red', 'orange', 'yellow', 'blue', 'green', 'purple', 'red', 'orange', 'blue', 'yellow'];
-const MAX_DROPS = 3;
+export interface RunOptions {
+  startDistrict?: StartSector;
+  vanguardAdBoost?: boolean;
+}
 const MIN_DROP_COOLDOWN = 2.2;
-const DROP_LIFETIME = 18;
 const DRAG_SCALE = 0.18;
 
 export class GameEngine {
@@ -57,11 +66,18 @@ export class GameEngine {
   runSeed = 1337;
   declare devRules?: Readonly<SandboxRules>;
 
-  phase: GamePhase = 'title';
+  private currentPhase: GamePhase = 'title';
+  get phase(): GamePhase { return this.currentPhase; }
+  set phase(value: GamePhase) {
+    if (value !== 'playing') this.dockIds.length = 0;
+    this.currentPhase = value;
+  }
   themeId: ThemeId = 'industrial';
   trialThemeId: ThemeId | null = null;
   unlockedThemes: ThemeId[] = ['industrial'];
   themeAdProgress: Record<ThemeId, number> = { industrial: 0, cyber: 0, alien: 0 };
+  unlockedSerpents: SerpentId[] = ['industrial'];
+  serpentAdProgress: Record<SerpentId, number> = { industrial: 0, cyber: 0, alien: 0 };
   controlMode: ControlMode = 'auto_cruise';
   district = 1;
   destruction = 0;
@@ -79,6 +95,7 @@ export class GameEngine {
   kickX = 0;
   kickY = 0;
   bossEntrance: BossEntranceState | null = null;
+  cameraZoom = 1;
   cameraX = WORLD_WIDTH * 0.5;
   cameraY = WORLD_HEIGHT * 0.54;
   viewWidth = 1280;
@@ -98,20 +115,72 @@ export class GameEngine {
   bannerText = '';
   bannerTimer = 0;
   tray: TraySlot[] = [];
-  airdrops: AirdropCore[] = [];
+  readonly armory = new ArmorySystem();
+  readonly rewardDrops = new RewardDropSystem(this.events, this);
+  get airdrops(): AirdropCore[] { return this.rewardDrops.field; }
+  set airdrops(drops: AirdropCore[]) { this.rewardDrops.field = drops; }
+  get rewardQueue() { return this.rewardDrops.rewardQueue; }
+  quickDockPolicy: QuickDockPolicy = 'expand';
+  private dockIds: number[] = [];
+  private dockTimer = 0;
+  private lootRng = new SeededRng(1337);
+  private screenScaleX = 1;
+  private screenScaleY = 1;
+  private tapStartX = 0;
+  private tapStartY = 0;
+  private tapDuration = 0;
+  private tapDistance = 0;
   drag: DragState | null = null;
   upgrades: MetaLevels = { armor: 0, overclock: 0, supply: 0, bounty: 0 };
   tech: TacticalTech = { starter: false, forge: false, repair: false, hunter: false };
 
-  private nextAirdropId = 1;
   private mergedCount = 0;
   private dropTimer = 0;
   private sinceLastDrop = 0;
-  private recentDropColors: PrimaryColor[] = [];
+  private recentDropColors: CoreColor[] = [];
   private dragStartWorldX = 0;
   private dragStartWorldY = 0;
   private headDamageHistory: DamageWindow[] = [];
   private emergencyRepairUsed = false;
+  private highHpBurstAt = -Infinity;
+  ospCooldown = 0;
+  ospGrace = 0;
+  private nextMilestone = 50;
+  private collapseIndex = 0;
+
+  get combatTime(): number { return this.serpent.combatTime; }
+  get activeSerpent(): SerpentId { return this.serpent.activeSerpent; }
+  set activeSerpent(id: SerpentId) {
+    this.serpent.activeSerpent = id;
+    this.combat.activeSerpent = id;
+  }
+
+  setActiveSerpent(id: SerpentId): boolean {
+    if (!this.unlockedSerpents.includes(id) && !this.unlockedThemes.includes(id)) return false;
+    if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
+    this.activeSerpent = id;
+    return true;
+  }
+
+  isSerpentUnlocked(id: SerpentId): boolean {
+    return id === 'industrial' || this.unlockedSerpents.includes(id) || this.unlockedThemes.includes(id);
+  }
+
+  recordSerpentAd(id: SerpentId): { progress: number; required: number; unlocked: boolean } {
+    const required = 3;
+    if (id === 'industrial' || this.isSerpentUnlocked(id)) {
+      if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
+      return { progress: required, required, unlocked: true };
+    }
+    this.serpentAdProgress[id] = Math.min(required, (this.serpentAdProgress[id] ?? 0) + 1);
+    const unlocked = this.serpentAdProgress[id] >= required;
+    if (unlocked) {
+      if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
+      this.activeSerpent = id;
+    }
+    return { progress: this.serpentAdProgress[id], required, unlocked };
+  }
+
   serpentCollapseTimer = 0;
   private collapseNextPopAt = 0;
 
@@ -121,6 +190,8 @@ export class GameEngine {
     this.showTitle();
 
     this.events.on('core:inserted', (p) => {
+      this.checkDockCapacity();
+      this.checkLengthMilestones();
       if (this.tutorialStep === 0) {
         this.tutorialStep = 1;
         this.tutorialStepTimer = 0;
@@ -169,6 +240,7 @@ export class GameEngine {
       this.combat.pushRitual('upgrade', p.segmentId ?? 0, p.x, p.y, p.color, p.tier, parts, p.chainDepth, undefined, spineAngle, centerDist);
     });
     this.events.on('core:mixed', (p) => {
+      if (p.color === 'purple' && this.phase === 'playing') this.armory.purpleEverCrafted = true;
       this.runMerges += 1;
       this.runMaxChain = Math.max(this.runMaxChain, p.chainDepth ?? 1);
       if (this.tutorialStep <= 1) {
@@ -190,7 +262,14 @@ export class GameEngine {
           ];
       this.combat.pushRitual('mix', p.segmentId ?? 0, p.x, p.y, p.color, p.tier, parts, p.chainDepth ?? 1, label, spineAngle, centerDist);
     });
+    this.events.on('poi:destroyed', ({ id, poi, district }) => {
+      const source = poi === 'core_vault' ? 'vault' : 'spire';
+      const { cores, overdrive } = poiRewards(poi, district, this.lootRng);
+      this.rewardDrops.commit({ id: source + ':' + district + ':' + id, source, cores, committed: false });
+      if (overdrive) this.serpent.activateOverdrive();
+    });
     this.events.on('building:destroyed', (p) => {
+      if (p.kind === 'core_vault' || p.kind === 'prism_spire') this.healOnObjective();
       this.totalBuildingsDestroyed += 1;
       this.showEnergy(p.bounty, p.x, p.y);
       this.hitstopTimer = Math.max(this.hitstopTimer, 0.048);
@@ -225,6 +304,7 @@ export class GameEngine {
     this.events.on('enemy:killed', (p) => {
       this.showEnergy(p.bounty, p.x, p.y);
       if (p.kind === 'boss') {
+        this.healOnObjective();
         this.hitstopTimer = Math.max(this.hitstopTimer, 0.22);
         this.addTrauma(0.85, p.x - this.serpent.headX, p.y - this.serpent.headY);
       } else if (p.kind === 'heavy_mech' || p.kind === 'prism_tank') {
@@ -288,19 +368,37 @@ export class GameEngine {
     });
   }
 
+  private healOnObjective(): void {
+    const ratio = SERPENTS[this.activeSerpent].poiOrBossHealRatio;
+    if (ratio && this.serpent.headCoreHp > 0) this.serpent.healAll(0, ratio);
+  }
+
+  private checkLengthMilestones(): void {
+    if (this.phase !== 'playing') return;
+    while (this.nextMilestone <= MAX_SEGMENTS && this.serpent.segments.length >= this.nextMilestone) {
+      const length = this.nextMilestone;
+      this.nextMilestone += 50;
+      this.bannerText = `泰坦崛起 · 蛇身突破 ${length} 节！`;
+      this.bannerTimer = 2.4;
+      this.events.emit('serpent:milestone', { length });
+    }
+  }
+
   private showEnergy(amount: number, x: number, y: number): void {
     if (amount <= 0) return;
     this.combat.pushVfx('floating_text', x, y - 28, 25, '#fff5ad', 1.1, '+' + amount.toLocaleString('en-US'));
   }
 
   showTitle(): void {
+    this.cameraZoom = 1;
     this.phase = 'title';
     this.elapsedSec = 0;
     this.drag = null;
-    this.airdrops = [];
+    this.rewardDrops.reset();
     this.screenShake = this.cameraTrauma = this.kickX = this.kickY = 0;
     this.timeScale = 1;
     this.serpent.reset(SHOWCASE.map(color => ({ color, tier: 2 })));
+    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.combat.reset(1, {}, 1337, this.trialThemeId ?? this.themeId);
     this.updateTitle(0);
   }
@@ -308,36 +406,33 @@ export class GameEngine {
   updateTitle(dt: number): void {
     this.elapsedSec += dt;
     this.combat.updateCarriers(dt);
-    this.serpent.update(dt * 0.55, {
-      steerTarget: null,
-      steerDir: {
-        x: Math.cos(this.elapsedSec * 0.32),
-        y: Math.sin(this.elapsedSec * 0.32) + 0.48 * Math.sin(this.elapsedSec * 1.44),
-      },
-    });
-    let minX = this.serpent.headX, maxX = minX, minY = this.serpent.headY, maxY = minY;
-    for (const s of this.serpent.segments) {
-      minX = Math.min(minX, s.x); maxX = Math.max(maxX, s.x);
-      minY = Math.min(minY, s.y); maxY = Math.max(maxY, s.y);
-    }
-    this.cameraX = (minX + maxX) / 2;
-    this.cameraY = (minY + maxY) / 2 + this.viewHeight * 0.055;
+    this.serpent.poseShowcase(this.elapsedSec);
+    this.cameraX = WORLD_WIDTH / 2;
+    this.cameraY = WORLD_HEIGHT / 2 + this.viewHeight * (this.viewHeight > this.viewWidth ? 0.1 : 0.102);
     this.clampCamera();
   }
 
-  startRun(seed = Date.now()): void {
+  startRun(seedOrOptions: number | RunOptions = Date.now(), options: RunOptions = {}): void {
+    const seed = typeof seedOrOptions === 'number' ? seedOrOptions : Date.now();
+    if (typeof seedOrOptions !== 'number') options = seedOrOptions;
+    const start = options.startDistrict ?? this.armory.selectedStartDistrict;
+    if (!this.armory.selectSector(start)) this.armory.selectSector(1);
+    this.district = this.armory.selectedStartDistrict;
     this.runSeed = (Math.floor(seed) >>> 0) || 1337;
     this.rng = new SeededRng((this.runSeed ^ 0x517cc1b7) >>> 0);
     this.director.reset();
-    this.economy.reset(1);
+    this.lootRng = new SeededRng((this.runSeed ^ 0xd1b54a35) >>> 0);
+    this.economy.reset(this.district);
     this.headDamageHistory = [];
     this.emergencyRepairUsed = false;
+    this.highHpBurstAt = -Infinity;
+    this.ospCooldown = this.ospGrace = 0;
+    this.nextMilestone = 50;
     this.serpentCollapseTimer = 0;
     this.collapseNextPopAt = 0;
     this.phase = 'playing';
     this.themeId = this.trialThemeId ?? this.themeId;
     this.trialThemeId = null;
-    this.district = 1;
     this.destruction = 0;
     this.destructionTarget = 100;
     this.score = 0;
@@ -367,7 +462,7 @@ export class GameEngine {
     this.kickX = 0;
     this.kickY = 0;
     this.elapsedSec = 0;
-    this.nextAirdropId = 1;
+    this.dockIds.length = 0;
     this.dropTimer = this.dropInterval();
     this.steeringInput = { steerTarget: null, steerDir: null };
     this.stepper.reset();
@@ -375,32 +470,38 @@ export class GameEngine {
     const meta = getMetaStats(this.upgrades);
     this.serpent.setArmorMultiplier(meta.armorMult);
     this.serpent.setForgeTechEnabled(this.tech.forge);
-    this.serpent.reset();
-    this.serpent.headCoreMaxHp = Math.round(180 * meta.armorMult);
+    this.serpent.reset(normalizeArmory(this.armory.state).slots);
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.serpent.colorMixUnlocked = true;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
+    this.cameraZoom = 1;
     this.cameraX = this.serpent.headX;
     this.cameraY = this.serpent.headY;
+    this.clampCamera();
 
-    this.combat.reset(1, this.buildCombatCallbacks(), this.runSeed, this.themeId);
+    this.combat.reset(this.district, this.buildCombatCallbacks(), this.runSeed, this.themeId);
+    this.destructionTarget = this.combat.destructionTarget;
 
     this.tray = [
       { index: 0, color: 'red', cooldown: 0, maxCooldown: this.getTrayCooldown() },
       { index: 1, color: 'yellow', cooldown: 0, maxCooldown: this.getTrayCooldown() },
       { index: 2, color: 'blue', cooldown: 0, maxCooldown: this.getTrayCooldown() },
     ];
-    this.airdrops = [];
+    this.rewardDrops.reset();
     this.drag = null;
 
     this.spawnBattlefieldAirdrop(this.serpent.headX + 168, this.serpent.headY - 120, 'red');
     this.spawnBattlefieldAirdrop(this.serpent.headX - 160, this.serpent.headY - 135, 'yellow');
     if (this.tech.starter) {
-      this.spawnBattlefieldAirdrop(this.serpent.headX + 12, this.serpent.headY - 196, 'blue');
+      this.rewardDrops.commit({ id: 'starter', source: 'starter', cores: [{ color: 'blue', tier: 1 }], committed: false });
     }
     this.sinceLastDrop = 0;
     this.events.emit('run:started', { seed });
+    if (options.vanguardAdBoost) {
+      const cores = Array.from({ length: 5 }, (_, i) => primaryCore(this.lootRng, i === 4 ? 2 : 1));
+      this.rewardDrops.commit({ id: 'vanguard', source: 'vanguard', cores, committed: false });
+    }
   }
 
   private buildCombatCallbacks() {
@@ -421,10 +522,10 @@ export class GameEngine {
         this.economy.recordFirstEscortWaveCleared();
         this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
       },
-      onEliteGoldenDrop: (x: number, y: number) => {
-        const drop = this.spawnBattlefieldAirdrop(x, y, undefined, true);
+      onEliteGoldenDrop: () => {
+        this.rewardDrops.commit({ id: 'elite:' + this.district, source: 'elite', cores: [primaryCore(this.lootRng, 2)], committed: false });
         if (!this.bossEntrance) {
-          this.bannerText = `精英击破 · 掉落金色 ★${drop.tier} 核心`;
+          this.bannerText = `精英击破 · 掉落金色 ★2 核心`;
           this.bannerTimer = 2.0;
         }
       },
@@ -445,14 +546,14 @@ export class GameEngine {
   }
 
   handleWorldTap(worldX: number, worldY: number): boolean {
-    if (this.phase !== 'playing') return false;
+    if (this.phase !== 'playing' || this.serpentCollapseTimer > 0) return false;
     // 1. Check clickable Boss weapon parts first so players can dismantle specific threats!
     for (const e of this.combat.enemies) {
       if (e.kind === 'boss' && e.bossParts) {
         for (const p of e.bossParts) {
           if (p.destroyed) continue;
           const wp = getBossPartWorldPosition(e, p);
-          if (Math.hypot(wp.x - worldX, wp.y - worldY) <= p.radius + 22) {
+          if (Math.hypot(wp.x - worldX, wp.y - worldY) <= (p.radius + 22) / this.cameraZoom) {
             this.combat.focusTargetId = e.id;
             this.combat.focusPartKey = p.key;
             this.combat.focusTimer = 3.5;
@@ -466,7 +567,7 @@ export class GameEngine {
     }
     // 2. Fallback: tap enemy or Boss center (auto-selects highest-priority Boss weapon part!)
     for (const e of this.combat.enemies) {
-      if (Math.hypot(e.x - worldX, e.y - worldY) <= e.radius + 26) {
+      if (Math.hypot(e.x - worldX, e.y - worldY) <= (e.radius + 26) / this.cameraZoom) {
         this.combat.focusTargetId = e.id;
         this.combat.focusPartKey = e.kind === 'boss' ? (pickPriorityBossPart(e)?.key ?? null) : null;
         this.combat.focusTimer = 3.5;
@@ -479,6 +580,7 @@ export class GameEngine {
   }
 
   update(frameDtSec: number): number {
+    if (this.drag?.source === 'airdrop') this.tapDuration += frameDtSec;
     return this.stepper.advance(frameDtSec, (dt) => this.tick(dt));
   }
 
@@ -501,32 +603,38 @@ export class GameEngine {
 
   beginDragFromTray(index: number, screenX = 0, screenY = 0): boolean {
     const slot = this.tray[index];
-    if (this.drag || !slot || !slot.color || slot.cooldown > 0 || this.phase !== 'playing') return false;
+    if (this.serpentCollapseTimer > 0 || this.drag || !slot || !slot.color || slot.cooldown > 0 || this.phase !== 'playing') return false;
     const w = this.screenToWorld(screenX, screenY);
     this.dragStartWorldX = w.x; this.dragStartWorldY = w.y;
     this.timeScale = DRAG_SCALE;
+    this.dockIds.length = 0;
     this.drag = { active: true, source: 'tray', sourceIndexOrId: index, color: slot.color, tier: 1, screenX, screenY, worldX: w.x, worldY: w.y, snapIndex: null, preview: null };
     return true;
   }
 
   beginDragFromAirdrop(id: number, screenX = 0, screenY = 0): boolean {
     const drop = this.airdrops.find((c) => c.id === id);
-    if (this.drag || !drop || this.phase !== 'playing') return false;
+    if (this.serpentCollapseTimer > 0 || this.drag || !drop || this.phase !== 'playing') return false;
+    this.tapStartX = screenX;
+    this.tapStartY = screenY;
+    this.tapDuration = this.tapDistance = 0;
     this.dragStartWorldX = drop.x; this.dragStartWorldY = drop.y;
     this.timeScale = DRAG_SCALE;
+    this.dockIds.length = 0;
     this.drag = { active: true, source: 'airdrop', sourceIndexOrId: id, color: drop.color, tier: drop.tier, screenX, screenY, worldX: drop.x, worldY: drop.y, snapIndex: null, preview: null };
     this.events.emit('core:picked_up', { color: drop.color, tier: drop.tier, source: 'airdrop' });
     return true;
   }
 
   beginDragFromSegment(segmentId: number, screenX: number, screenY: number): boolean {
-    if (this.drag || this.phase !== 'playing') return false;
+    if (this.serpentCollapseTimer > 0 || this.drag || this.phase !== 'playing') return false;
     const originalIndex = this.serpent.segments.findIndex((s) => s.id === segmentId);
     const seg = this.serpent.detachSegment(originalIndex);
     if (!seg) return false;
     const w = this.screenToWorld(screenX, screenY);
     this.dragStartWorldX = seg.x; this.dragStartWorldY = seg.y;
     this.timeScale = DRAG_SCALE;
+    this.dockIds.length = 0;
     this.drag = {
       active: true, source: 'segment', sourceIndexOrId: segmentId, color: seg.color, tier: seg.tier,
       originalSegmentId: segmentId, originalIndex, originalHp: seg.hp, originalMaxHp: seg.maxHp,
@@ -543,18 +651,23 @@ export class GameEngine {
     if (source === 'segment') {
       // Crisp reorder snap along spine while preserving clean grenade fling zone (>= ~110px)
       const snapRadius = Math.round(Math.max(96, Math.min(108, shortSide * 0.115)));
-      return { snapRadius, guideRadius: snapRadius };
+      return { snapRadius: snapRadius / this.cameraZoom, guideRadius: snapRadius / this.cameraZoom };
     }
     // Generous ergonomic supply snap so fingers/thumbs never have to cover the snake body!
     const forgeBoost = this.tech.forge ? 1.08 : 1;
     const snapRadius = Math.round(Math.max(210, Math.min(280, shortSide * (portrait ? 0.35 : 0.24))) * forgeBoost);
     const guideRadius = Math.round(Math.max(460, shortSide * (portrait ? 0.78 : 0.68)));
-    return { snapRadius, guideRadius };
+    return { snapRadius: snapRadius / this.cameraZoom, guideRadius: guideRadius / this.cameraZoom };
   }
 
   updateDrag(screenX: number, screenY: number, worldX?: number, worldY?: number): DragState | null {
     if (!this.drag) return null;
     const w = worldX === undefined || worldY === undefined ? this.screenToWorld(screenX, screenY) : { x: worldX, y: worldY };
+    if (this.drag.source === 'airdrop') {
+      this.tapDistance = Math.max(this.tapDistance, Math.hypot(
+        (screenX - this.tapStartX) * this.screenScaleX, (screenY - this.tapStartY) * this.screenScaleY,
+      ));
+    }
     this.drag.screenX = screenX; this.drag.screenY = screenY;
     this.drag.worldX = w.x; this.drag.worldY = w.y;
     const excl = this.drag.source === 'segment' ? this.drag.originalSegmentId : undefined;
@@ -605,8 +718,9 @@ export class GameEngine {
       return false;
     }
 
-    if (pending.source === 'airdrop' && pending.snapIndex === null && dragDist < 28) {
-      return this.collectAirdrop(pending.sourceIndexOrId);
+    if (this.phase !== 'playing') return false;
+    if (pending.source === 'airdrop' && this.tapDuration <= 0.25 + 1e-9 && this.tapDistance <= 12) {
+      return this.tapAirdrop(pending.sourceIndexOrId);
     }
     if (pending.snapIndex === null) return false;
     const res = this.serpent.insertCore(pending.snapIndex, pending.color, pending.tier, pending.worldX, pending.worldY);
@@ -615,20 +729,17 @@ export class GameEngine {
       const slot = this.tray[pending.sourceIndexOrId];
       if (slot) { slot.color = null; slot.cooldown = slot.maxCooldown; slot.maxCooldown = this.getTrayCooldown(); }
     } else {
-      const idx = this.airdrops.findIndex((d) => d.id === pending.sourceIndexOrId);
-      if (idx >= 0) {
-        const drop = this.airdrops[idx];
-        this.airdrops.splice(idx, 1);
-        this.events.emit('airdrop:caught', { id: drop.id, color: drop.color, tier: drop.tier });
-      }
+      this.rewardDrops.catchDrop(pending.sourceIndexOrId);
     }
     if (res.merged > 0) this.checkMixUnlock();
     return true;
   }
 
-  setViewport(width: number, height: number): void {
+  setViewport(width: number, height: number, screenWidth = width, screenHeight = height): void {
     this.viewWidth = Math.max(1, width);
     this.viewHeight = Math.max(1, height);
+    this.screenScaleX = screenWidth / this.viewWidth;
+    this.screenScaleY = screenHeight / this.viewHeight;
     this.updateCamera(0);
   }
 
@@ -639,21 +750,28 @@ export class GameEngine {
       boost: input.boost === true,
       autoTarget: null,
     };
-    if (input.boost) this.serpent.activateBoost();
+    if (input.boost && this.serpentCollapseTimer <= 0) this.serpent.activateBoost();
   }
 
   activateBoost(): boolean {
+    if (this.serpentCollapseTimer > 0) return false;
     const ok = this.serpent.activateBoost();
     if (ok && this.tutorialStep === 2) this.completeTutorial();
     return ok;
   }
 
+  get visibleWorldRect() {
+    const width = this.viewWidth / this.cameraZoom, height = this.viewHeight / this.cameraZoom;
+    const left = this.cameraX - width / 2, top = this.cameraY - height / 2;
+    return { left, top, right: left + width, bottom: top + height, width, height };
+  }
+
   screenToWorld(sx: number, sy: number): { x: number; y: number } {
-    return { x: this.cameraX + (sx - this.viewWidth / 2), y: this.cameraY + (sy - this.viewHeight / 2) };
+    return { x: this.cameraX + (sx - this.viewWidth / 2) / this.cameraZoom, y: this.cameraY + (sy - this.viewHeight / 2) / this.cameraZoom };
   }
 
   worldToScreen(wx: number, wy: number): { x: number; y: number } {
-    return { x: wx - this.cameraX + this.viewWidth / 2, y: wy - this.cameraY + this.viewHeight / 2 };
+    return { x: (wx - this.cameraX) * this.cameraZoom + this.viewWidth / 2, y: (wy - this.cameraY) * this.cameraZoom + this.viewHeight / 2 };
   }
 
   setActiveTheme(theme: ThemeId): boolean {
@@ -692,6 +810,10 @@ export class GameEngine {
     this.phase = 'playing';
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.serpent.healAll(48);
+    this.serpent.reviveGrace = 2;
+    this.headDamageHistory.length = 0;
+    this.highHpBurstAt = -Infinity;
+    this.ospGrace = 0;
     this.hitstopTimer = 0;
     return true;
   }
@@ -720,12 +842,22 @@ export class GameEngine {
   }
 
   hydrateFromSave(save: GameSaveV2): void {
+    this.armory.hydrate(save);
+    this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
     this.upgrades = { ...save.upgrades };
     this.tech = { ...save.tech };
     this.themeId = save.activeTheme;
+    this.activeSerpent = save.activeSerpent ?? save.activeTheme;
     this.trialThemeId = null;
     this.unlockedThemes = [...save.unlockedThemes];
     this.themeAdProgress = { ...save.themeAdProgress };
+    const serpSet = new Set<SerpentId>(['industrial', ...this.unlockedThemes, ...(save.unlockedSerpents ?? [])]);
+    this.unlockedSerpents = Array.from(serpSet);
+    this.serpentAdProgress = {
+      industrial: 0,
+      cyber: save.serpentAdProgress?.cyber ?? 0,
+      alien: save.serpentAdProgress?.alien ?? 0,
+    };
     this.controlMode = save.controlMode === 'manual' ? 'manual' : 'auto_cruise';
     this.tutorialCompleted = save.tutorialCompleted === true;
     if (this.phase === 'title') {
@@ -735,14 +867,20 @@ export class GameEngine {
 
   applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' = 'gameover'): GameSaveV2 {
     save.activeTheme = this.themeId;
+    save.activeSerpent = this.activeSerpent;
     save.unlockedThemes = [...this.unlockedThemes];
     save.themeAdProgress = { ...this.themeAdProgress };
+    save.unlockedSerpents = [...this.unlockedSerpents];
+    save.serpentAdProgress = { ...this.serpentAdProgress };
     save.upgrades = { ...this.upgrades };
     save.tech = { ...this.tech };
     save.controlMode = this.controlMode;
     save.tutorialCompleted = this.tutorialCompleted || save.tutorialCompleted;
     save.bestScore = Math.max(save.bestScore, this.score);
     save.bestDistrict = Math.max(save.bestDistrict, this.district);
+    this.armory.bestDistrict = save.bestDistrict;
+    this.armory.applyToSave(save);
+    save.settings.quickDockPolicy = this.quickDockPolicy;
     if (bankRunCoins) {
       const settled = this.economy.settleIntoWallet({
         walletBefore: save.coins,
@@ -794,12 +932,8 @@ export class GameEngine {
     return walletCoins - cfg.cost;
   }
 
-  spawnBattlefieldAirdrop(nearX?: number, nearY?: number, forcedColor?: PrimaryColor, forcedGolden = false): AirdropCore {
-    if (this.airdrops.length >= MAX_DROPS) {
-      const held = this.drag?.source === 'airdrop' ? this.drag.sourceIndexOrId : null;
-      this.airdrops.splice(this.airdrops.findIndex(d => d.id !== held), 1);
-    }
-    const id = this.nextAirdropId++;
+  spawnBattlefieldAirdrop(nearX?: number, nearY?: number, forcedColor?: CoreColor, forcedGolden = false): AirdropCore {
+    const id = this.rewardDrops.nextDropId;
     const isGolden = forcedGolden;
     const tier: 1 | 2 = isGolden ? 2 : 1;
     const color = forcedColor ?? this.pickSmartAirdropColor(tier);
@@ -842,29 +976,16 @@ export class GameEngine {
     // Keep new supplies comfortably clear of top HUD bar and bottom controls on both desktop & portrait!
     const topSafe = this.viewHeight > this.viewWidth ? 168 : 106;
     const bottomSafe = 114;
-    const marginX = Math.max(0, this.viewWidth / 2 - 74);
-    const minY = Math.max(120, this.cameraY - this.viewHeight / 2 + topSafe);
-    const maxY = Math.min(WORLD_HEIGHT - 120, this.cameraY + this.viewHeight / 2 - bottomSafe);
+    const marginX = Math.max(0, (this.viewWidth / 2 - 74) / this.cameraZoom);
+    const minY = Math.max(120, this.cameraY - (this.viewHeight / 2 - topSafe) / this.cameraZoom);
+    const maxY = Math.min(WORLD_HEIGHT - 120, this.cameraY + (this.viewHeight / 2 - bottomSafe) / this.cameraZoom);
     const x = Math.max(this.cameraX - marginX, Math.min(this.cameraX + marginX, rawX));
     const y = maxY > minY ? Math.max(minY, Math.min(maxY, rawY)) : Math.max(120, Math.min(WORLD_HEIGHT - 120, rawY));
-    const drop: AirdropCore = {
-      id,
-      color,
-      tier,
-      x: Math.max(120, Math.min(WORLD_WIDTH - 120, x)),
-      y: Math.max(120, Math.min(WORLD_HEIGHT - 120, y)),
-      dropHeight: 56,
-      vx: Math.cos(angle) * 20,
-      vy: Math.sin(angle) * 14,
-      ttl: DROP_LIFETIME,
-      maxTtl: DROP_LIFETIME,
-      golden: isGolden,
-      phase: 'descending',
-    };
     this.sinceLastDrop = 0;
-    this.airdrops.push(drop);
-    this.events.emit('airdrop:spawned', { id: drop.id, color, tier: drop.tier, x: drop.x, y: drop.y });
-    return drop;
+    const held = this.drag?.source === 'airdrop' ? this.drag.sourceIndexOrId : undefined;
+    return this.rewardDrops.addAmbient({ color, tier },
+      Math.max(120, Math.min(WORLD_WIDTH - 120, x)),
+      Math.max(120, Math.min(WORLD_HEIGHT - 120, y)), angle, held);
   }
 
   private pickSmartAirdropColor(tier: 1 | 2): PrimaryColor {
@@ -874,7 +995,8 @@ export class GameEngine {
       ? this.recentDropColors[1]
       : null;
     const { damagedTriples, triples, mixes } = this.serpent.findLegalTripleColors(tier);
-    const allowed = (arr: PrimaryColor[]) => arr.filter((c) => c !== banned);
+    const allowed = (arr: CoreColor[]) => arr.filter((c): c is PrimaryColor =>
+      c !== banned && (c === 'red' || c === 'yellow' || c === 'blue'));
     const preferred = allowed(damagedTriples)[0] ?? allowed(triples)[0] ?? allowed(mixes)[0] ?? null;
     const roll = this.rng.next();
     if (preferred && roll < this.director.getAirdropHelpChance()) return preferred;
@@ -917,7 +1039,7 @@ export class GameEngine {
       this.collapseNextPopAt -= dt;
       if (this.collapseNextPopAt <= 0 && this.serpent.segments.length > 0) {
         this.collapseNextPopAt = 0.16;
-        const popped = this.serpent.segments.shift();
+        const popped = this.serpent.segments[this.collapseIndex++];
         if (popped) {
           this.combat.spawnSegmentDismantle(popped.x, popped.y, popped.color, popped.tier);
           this.addTrauma(0.32);
@@ -930,6 +1052,7 @@ export class GameEngine {
       return;
     }
 
+    if (this.serpent.headCoreHp > 0) this.updateQuickDock(dt);
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       this.combat.updateFx(dt, this.serpent);
@@ -952,10 +1075,13 @@ export class GameEngine {
         : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget };
 
     const effDt = dt * this.timeScale;
+    this.checkLengthMilestones();
+    this.ospCooldown = tickTimer(this.ospCooldown, effDt);
+    this.ospGrace = tickTimer(this.ospGrace, effDt);
     this.serpent.update(effDt, input, this.combat.layout.id);
     // Physical spine parting always runs at unscaled real dt (~120ms snappy even during 18% drag slow-mo!)
     this.serpent.updateParting(dt);
-    this.updateCamera(effDt);
+    this.updateCamera(dt);
     this.director.update(
       effDt,
       this.district,
@@ -973,6 +1099,7 @@ export class GameEngine {
       import.meta.env.DEV ? this.devRules : undefined,
       this.director,
     );
+    if (this.serpentCollapseTimer > 0) return;
     this.destruction = this.combat.destruction;
     this.destructionTarget = this.combat.destructionTarget;
     this.updateTray(effDt);
@@ -986,22 +1113,37 @@ export class GameEngine {
 
   private updateCamera(dt: number): void {
     if (this.phase === 'title') { this.updateTitle(0); return; }
-    const middle = this.serpent.segments[Math.floor(this.serpent.segments.length / 2)];
-    const weight = middle ? Math.min(0.78, this.serpent.segments.length * 0.06) : 0;
-    const lookAhead = 42 * (1 - weight);
-    const tx = this.serpent.headX + Math.cos(this.serpent.headAngle) * lookAhead + (middle ? (middle.x - this.serpent.headX) * weight : 0);
-    const ty = this.serpent.headY + Math.sin(this.serpent.headAngle) * lookAhead + (middle ? (middle.y - this.serpent.headY) * weight : 0);
-    const s = dt <= 0 ? 1 : Math.min(1, dt * 5.5);
-    this.cameraX += (tx - this.cameraX) * s + this.kickX * 0.12;
-    this.cameraY += (ty - this.cameraY) * s + this.kickY * 0.12;
+    const { headX, headY, headAngle, segments } = this.serpent;
+    const t = Math.min(1, Math.max(0, (segments.length - 12) / 108));
+    const smooth = t * t * (3 - 2 * t);
+    if (!this.drag?.active) {
+      const targetZoom = 1 - 0.25 * smooth;
+      this.cameraZoom += (targetZoom - this.cameraZoom) * (1 - Math.exp(-dt / 1.2));
+    }
+    const n = Math.min(8, segments.length);
+    let dx = 0, dy = 0;
+    for (let i = 0; i < n; i++) {
+      dx += segments[i].x - headX;
+      dy += segments[i].y - headY;
+    }
+    const ahead = 42 + 33 * smooth;
+    const weight = 0.25 / Math.max(1, n);
+    const tx = headX + dx * weight + Math.cos(headAngle) * ahead;
+    const ty = headY + dy * weight + Math.sin(headAngle) * ahead;
+    const follow = dt <= 0 ? 1 : 1 - Math.exp(-5.5 * dt * this.timeScale);
+    this.cameraX += (this.boundAxis(tx, this.viewWidth, WORLD_WIDTH) - this.cameraX) * follow + this.kickX * 0.12;
+    this.cameraY += (this.boundAxis(ty, this.viewHeight, WORLD_HEIGHT) - this.cameraY) * follow + this.kickY * 0.12;
     this.clampCamera();
   }
 
+  private boundAxis(value: number, view: number, world: number): number {
+    const half = Math.min(world / 2, view / (2 * this.cameraZoom));
+    return Math.max(half, Math.min(world - half, value));
+  }
+
   private clampCamera(): void {
-    const hw = this.viewWidth / 2;
-    const hh = this.viewHeight / 2;
-    this.cameraX = this.viewWidth >= WORLD_WIDTH ? WORLD_WIDTH / 2 : Math.max(hw, Math.min(WORLD_WIDTH - hw, this.cameraX));
-    this.cameraY = this.viewHeight >= WORLD_HEIGHT ? WORLD_HEIGHT / 2 : Math.max(hh, Math.min(WORLD_HEIGHT - hh, this.cameraY));
+    this.cameraX = this.boundAxis(this.cameraX, this.viewWidth, WORLD_WIDTH);
+    this.cameraY = this.boundAxis(this.cameraY, this.viewHeight, WORLD_HEIGHT);
   }
 
   private updateTray(dt: number): void {
@@ -1018,7 +1160,7 @@ export class GameEngine {
 
   findAirdropAt(x: number, y: number): AirdropCore | undefined {
     let closest: AirdropCore | undefined;
-    let distance = 42;
+    let distance = 42 / this.cameraZoom;
     for (const drop of this.airdrops) {
       const d = Math.hypot(drop.x - x, drop.y - y);
       if (d <= distance) { closest = drop; distance = d; }
@@ -1036,7 +1178,7 @@ export class GameEngine {
     this.sinceLastDrop += dt;
     this.dropTimer -= dt;
     const allowSupply = !(import.meta.env.DEV && this.devRules?.autoSupply === false);
-    if (allowSupply && this.dropTimer <= 0 && this.sinceLastDrop >= MIN_DROP_COOLDOWN && this.airdrops.length < MAX_DROPS) {
+    if (allowSupply && this.dropTimer <= 0 && this.sinceLastDrop >= MIN_DROP_COOLDOWN && this.rewardDrops.ambientCount < MAX_AMBIENT_DROPS) {
       this.dropTimer = this.dropInterval();
       this.spawnBattlefieldAirdrop();
     }
@@ -1044,10 +1186,10 @@ export class GameEngine {
     const topSafe = portrait ? 158 : 98;
     const bottomSafe = 96;
     const sidePad = 62;
-    const safeMinX = Math.max(100, this.cameraX - this.viewWidth / 2 + sidePad);
-    const safeMaxX = Math.min(WORLD_WIDTH - 100, this.cameraX + this.viewWidth / 2 - sidePad);
-    const safeMinY = Math.max(100, this.cameraY - this.viewHeight / 2 + topSafe);
-    const safeMaxY = Math.min(WORLD_HEIGHT - 100, this.cameraY + this.viewHeight / 2 - bottomSafe);
+    const safeMinX = Math.max(100, this.cameraX - (this.viewWidth / 2 - sidePad) / this.cameraZoom);
+    const safeMaxX = Math.min(WORLD_WIDTH - 100, this.cameraX + (this.viewWidth / 2 - sidePad) / this.cameraZoom);
+    const safeMinY = Math.max(100, this.cameraY - (this.viewHeight / 2 - topSafe) / this.cameraZoom);
+    const safeMaxY = Math.min(WORLD_HEIGHT - 100, this.cameraY + (this.viewHeight / 2 - bottomSafe) / this.cameraZoom);
     const escortR = Math.min(225, Math.max(150, Math.min(this.viewWidth, this.viewHeight) * 0.34));
     const boss = this.combat.enemies.find((e) => e.kind === 'boss');
     const velBlend = 1 - Math.exp(-5.4 * dt);
@@ -1066,9 +1208,11 @@ export class GameEngine {
 
       // 1. Colossatron-style Twin-Thruster Flanking Escort: hover comfortably beside the serpent!
       const age = d.maxTtl - d.ttl;
-      const flankAng = (d.id * 2.399) + Math.sin(age * 0.45 + d.id) * 0.35;
-      const slotX = Math.max(safeMinX, Math.min(safeMaxX, this.serpent.headX + Math.cos(flankAng) * escortR));
-      const slotY = Math.max(safeMinY, Math.min(safeMaxY, this.serpent.headY + Math.sin(flankAng) * escortR));
+      const flankAng = d.escortAngle === undefined
+        ? (d.id * 2.399) + Math.sin(age * 0.45 + d.id) * 0.35
+        : this.serpent.headAngle + d.escortAngle;
+      const slotX = Math.max(safeMinX, Math.min(safeMaxX, this.serpent.headX + Math.cos(flankAng) * (d.escortRadius ?? escortR)));
+      const slotY = Math.max(safeMinY, Math.min(safeMaxY, this.serpent.headY + Math.sin(flankAng) * (d.escortRadius ?? escortR)));
       const toSlotX = slotX - d.x;
       const toSlotY = slotY - d.y;
       const slotDist = Math.hypot(toSlotX, toSlotY);
@@ -1109,7 +1253,7 @@ export class GameEngine {
       for (let j = 0; j < this.airdrops.length; j += 1) {
         if (j === i) continue;
         const other = this.airdrops[j];
-        pushFrom(other.x, other.y, 88, 2.4);
+        pushFrom(other.x, other.y, 102, 3.4);
       }
 
       // 3. Soft camera-safe viewport guidance (keeps pods clear of top HUD & bottom controls)
@@ -1135,21 +1279,48 @@ export class GameEngine {
       d.x = Math.max(96, Math.min(WORLD_WIDTH - 96, d.x + d.vx * dt));
       d.y = Math.max(96, Math.min(WORLD_HEIGHT - 96, d.y + d.vy * dt));
     }
+    this.rewardDrops.refill();
   }
 
-  private collectAirdrop(id: number): boolean {
-    const idx = this.airdrops.findIndex(d => d.id === id);
-    if (idx < 0) return false;
-    const drop = this.airdrops[idx];
-    // Quick-tap smartly snaps into an available triple-upgrade / chain slot (e.g., 3x Blue Shield -> ★2!) before falling back to tail!
-    const guide = this.serpent.findRecommendedGuide(drop.x, drop.y, drop.color, drop.tier, 2400);
-    const targetIndex = guide && (guide.kind === 'chain' || guide.kind === 'upgrade')
-      ? guide.insertIndex
-      : this.serpent.segments.length;
-    if (this.serpent.insertCore(targetIndex, drop.color, drop.tier, drop.x, drop.y).index < 0) return false;
-    this.airdrops.splice(idx, 1);
-    this.events.emit('airdrop:caught', { id: drop.id, color: drop.color, tier: drop.tier });
+  tapAirdrop(id: number): boolean {
+    if (this.phase !== 'playing' || this.serpentCollapseTimer > 0 || this.drag) return false;
+    const drop = this.airdrops.find(d => d.id === id);
+    if (!drop) return false;
+    const index = this.serpent.findBestAutoDockSlot(drop.color, drop.tier, this.quickDockPolicy);
+    if (index === null || this.serpent.insertCore(index, drop.color, drop.tier, drop.x, drop.y).index < 0) return false;
+    this.rewardDrops.catchDrop(id);
     return true;
+  }
+
+  get quickDockActive(): boolean { return this.dockIds.length > 0; }
+
+  startQuickDockAll(): boolean {
+    if (this.phase !== 'playing' || this.serpentCollapseTimer > 0 || this.drag || this.quickDockActive) return false;
+    this.dockIds = this.airdrops.filter(d => d.source !== 'ambient').map(d => d.id);
+    this.dockTimer = 0.18;
+    this.checkDockCapacity();
+    if (this.quickDockActive) this.events.emit('airdrop:quick_dock', { count: this.dockIds.length });
+    return this.quickDockActive;
+  }
+
+  private checkDockCapacity(): void {
+    if (!this.quickDockActive || this.serpent.segments.length < MAX_SEGMENTS) return;
+    const legal = this.dockIds.findIndex(id => {
+      const d = this.airdrops.find(drop => drop.id === id);
+      return d && this.serpent.findBestAutoDockSlot(d.color, d.tier, this.quickDockPolicy) !== null;
+    });
+    if (legal < 0) this.dockIds.length = 0;
+    else if (legal > 0) this.dockIds.unshift(...this.dockIds.splice(legal, 1));
+  }
+
+  private updateQuickDock(dt: number): void {
+    if (!this.quickDockActive) return;
+    this.dockTimer -= dt;
+    if (this.dockTimer > 1e-9) return;
+    while (this.dockIds.length && !this.tapAirdrop(this.dockIds.shift()!)) {
+      // Skip an expired or blocked pod without spending an interval.
+    }
+    this.dockTimer += 0.18;
   }
 
   private checkMixUnlock(): void {
@@ -1159,32 +1330,47 @@ export class GameEngine {
 
   private damageHead(amount: number, shieldBreak = 1, shieldPierce = 0): void {
     if (import.meta.env.DEV && this.devRules?.playerInvincible) return;
-    const scaled = amount * (this.serpent.isBoosting ? 0.5 : 1) * (this.serpent.segments.length > 0 ? 0.4 : 1);
-    const capped = capIncomingDamage(scaled, this.serpent.headCoreMaxHp, this.elapsedSec, this.headDamageHistory);
+    const head = this.serpent;
+    if (head.reviveGrace > 0 || head.headCoreHp <= 0) return;
+    const scaled = amount * (head.segments.length > 0 ? 0.80 : 1) * (head.isBoosting ? 0.50 : 1);
+    const capped = capIncomingDamage(scaled, head.headBaseHp, this.combatTime, this.headDamageHistory);
     if (capped <= 0) return;
-    const activeShield = this.serpent.headShieldTimer > 0 ? this.serpent.headShieldHp : 0;
+    const activeShield = head.headShieldTimer > 0 ? head.headShieldHp : 0;
     const { shieldLoss, hpDamage } = computeShieldDamage(capped, activeShield, shieldBreak, shieldPierce);
     if (shieldLoss > 0) {
-      this.serpent.headShieldHp = Math.max(0, this.serpent.headShieldHp - shieldLoss);
-      if (this.serpent.headShieldHp <= 0.01) {
-        this.serpent.headShieldHp = 0;
-        this.serpent.headShieldTimer = 0;
+      head.headShieldHp = Math.max(0, head.headShieldHp - shieldLoss);
+      if (head.headShieldHp <= 0.01) {
+        head.headShieldHp = 0;
+        head.headShieldTimer = 0;
       }
     }
-    if (hpDamage > 0) {
-      this.serpent.headCoreHp = Math.max(0, this.serpent.headCoreHp - hpDamage);
+    if (hpDamage > 0 && this.ospGrace <= 0) {
+      const ratio = head.headCoreHp / head.headCoreMaxHp;
+      const osp = BURST_PROTECTION;
+      if (ratio >= osp.threshold && this.ospCooldown <= 0) this.highHpBurstAt = this.combatTime;
+      let nextHp = head.headCoreHp - hpDamage * gutsMultiplier(ratio);
+      const floor = head.headCoreMaxHp * osp.floor;
+      if (nextHp < floor && this.combatTime - this.highHpBurstAt <= osp.window + 1e-9 && this.ospCooldown <= 0) {
+        nextHp = floor;
+        this.ospGrace = osp.grace;
+        this.ospCooldown = osp.cooldown;
+      }
+      head.headCoreHp = Math.max(0, nextHp);
+      if (head.headCoreHp <= 0) {
+        this.beginSerpentCollapse();
+        return;
+      }
       // Tactical Tech — Emergency Repair: once per run when head drops to <=25% HP (still alive), heal +18% Max HP!
       if (
         this.tech.repair
         && !this.emergencyRepairUsed
-        && this.serpent.headCoreHp > 0
-        && this.serpent.headCoreHp <= this.serpent.headCoreMaxHp * 0.25
+        && head.headCoreHp <= head.headCoreMaxHp * 0.25
       ) {
         this.emergencyRepairUsed = true;
-        const healAmt = Math.round(this.serpent.headCoreMaxHp * 0.18);
-        this.serpent.headCoreHp = Math.min(this.serpent.headCoreMaxHp, this.serpent.headCoreHp + healAmt);
-        this.combat.pushVfx('heal', this.serpent.headX, this.serpent.headY, 56, '#35cb7e', 0.55);
-        this.combat.pushVfx('floating_text', this.serpent.headX, this.serpent.headY - 36, 18, '#6ee7b7', 1.15, `应急修复 +${healAmt}!`);
+        const healAmt = Math.round(head.headCoreMaxHp * 0.18);
+        head.headCoreHp = Math.min(head.headCoreMaxHp, head.headCoreHp + healAmt);
+        this.combat.pushVfx('heal', head.headX, head.headY, 56, '#35cb7e', 0.55);
+        this.combat.pushVfx('floating_text', head.headX, head.headY - 36, 18, '#6ee7b7', 1.15, `应急修复 +${healAmt}!`);
       }
     }
   }
@@ -1204,6 +1390,9 @@ export class GameEngine {
 
   private handleBossDefeated(): void {
     if (this.phase !== 'playing') return;
+    this.rewardDrops.commit({
+      id: 'boss:' + this.district, source: 'boss', cores: bossCoreShower(this.district, this.lootRng), committed: false,
+    });
     this.runBossesDefeated += 1;
     const clearedCfg = getDifficultyConfig(this.district);
     this.events.emit('district:cleared', { district: this.district, score: this.score });
@@ -1214,20 +1403,16 @@ export class GameEngine {
     // Surviving segments & head receive modest inter-district repair (+8 HP normal, +22 HP sector finale; destroyed cores stay gone!)
     this.serpent.healAll(clearedCfg.clearRepairHp);
     this.district += 1;
+    this.armory.bestDistrict = Math.max(this.armory.bestDistrict, this.district);
     this.economy.advanceDistrict(this.district);
     this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
     const nextSeed = (this.runSeed ^ Math.imul(this.district, 2654435761)) >>> 0;
-    this.combat.reset(this.district, this.buildCombatCallbacks(), nextSeed, this.themeId);
+    this.combat.reset(this.district, this.buildCombatCallbacks(), nextSeed, this.themeId,
+      { x: this.serpent.headX, y: this.serpent.headY });
+    this.destructionTarget = this.combat.destructionTarget;
     this.destruction = 0;
     this.colorMixUnlocked = true;
     this.serpent.colorMixUnlocked = true;
-    // Guaranteed Boss Spoils: deliver 1 celebratory Golden ★2 Tactical Core right beside the serpent in the new district!
-    this.spawnBattlefieldAirdrop(
-      this.serpent.headX + Math.cos(this.serpent.headAngle + 0.65) * 165,
-      this.serpent.headY + Math.sin(this.serpent.headAngle + 0.65) * 165,
-      undefined,
-      true,
-    );
     if (clearedCfg.stageInSector === 2) {
       this.bannerText = `战区 ${clearedCfg.sector} 制霸 · 全蛇微修 +${clearedCfg.clearRepairHp} HP`;
       this.bannerTimer = 3.2;
@@ -1237,9 +1422,11 @@ export class GameEngine {
   private beginSerpentCollapse(): void {
     if (this.phase !== 'playing' || this.serpentCollapseTimer > 0) return;
     this.cancelDrag();
+    this.dockIds.length = 0;
     this.serpentCollapseTimer = 1.05;
+    this.collapseIndex = 0;
     this.collapseNextPopAt = 0.14;
-    this.combat.spawnHeadCollapse(this.serpent.headX, this.serpent.headY, this.trialThemeId ?? this.themeId, this.serpent.headAngle);
+    this.combat.spawnHeadCollapse(this.serpent.headX, this.serpent.headY, this.activeSerpent, this.serpent.headAngle);
     this.addTrauma(0.9);
     this.events.emit('serpent:collapsing', { x: this.serpent.headX, y: this.serpent.headY });
   }

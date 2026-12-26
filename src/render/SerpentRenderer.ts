@@ -1,3 +1,4 @@
+import { SERPENTS } from '../core/data/serpents';
 import { getThemeProfile } from '../core/data/themes';
 import type { GameEngine } from '../core/GameEngine';
 import type { CoreColor, CoreRitualFx, SerpentSegment, ThemeId } from '../core/types';
@@ -12,7 +13,7 @@ export const CORE_PALETTE: Record<CoreColor, { main: string; light: string; dark
   purple: { main: '#a764f5', light: '#dfc2ff', dark: '#542194', rim: '#f1e3ff' },
 };
 
-const POD_SPRITE_BY_COLOR: Record<CoreColor, SpriteKey> = {
+export const POD_SPRITE_BY_COLOR: Record<CoreColor, SpriteKey> = {
   red: 'hd_pod_red',
   yellow: 'hd_pod_yellow',
   blue: 'hd_pod_blue_shield',
@@ -21,12 +22,23 @@ const POD_SPRITE_BY_COLOR: Record<CoreColor, SpriteKey> = {
   purple: 'hd_pod_purple',
 };
 
-const TURRET_SPRITE_BY_COLOR: Partial<Record<CoreColor, SpriteKey>> = {
+export const TURRET_SPRITE_BY_COLOR: Partial<Record<CoreColor, SpriteKey>> = {
   red: 'hd_turret_red',
   yellow: 'hd_turret_yellow',
   orange: 'hd_turret_orange',
   purple: 'hd_turret_purple',
 };
+
+export function getPodSpriteKey(skin: ThemeId, color: CoreColor): SpriteKey {
+  if (skin === 'industrial') return POD_SPRITE_BY_COLOR[color];
+  return `hd_pod_${skin}_${color}` as SpriteKey;
+}
+
+export function getTurretSpriteKey(skin: ThemeId, color: CoreColor): SpriteKey | undefined {
+  if (!TURRET_SPRITE_BY_COLOR[color]) return undefined;
+  if (skin === 'industrial') return TURRET_SPRITE_BY_COLOR[color];
+  return `hd_turret_${skin}_${color}` as SpriteKey;
+}
 
 const HEAD_SPRITE_BY_THEME: Record<ThemeId, SpriteKey> = {
   industrial: 'hd_head_industrial',
@@ -36,12 +48,29 @@ const HEAD_SPRITE_BY_THEME: Record<ThemeId, SpriteKey> = {
 
 const INK = '#121b2d';
 
+export function headBarColor(engine: GameEngine): string {
+  const ratio = engine.serpent.headCoreHp / engine.serpent.headCoreMaxHp;
+  if (engine.ospGrace > 0) return '#67faff';
+  if (ratio > 0.5) return '#34d399';
+  if (ratio >= 0.25) return '#fbbf24';
+  return 'rgb(' + Math.round(220 + 35 * Math.sin(engine.elapsedSec * 13)) + ',30,65)';
+}
+
 export class SerpentRenderer {
+  private skin: ThemeId = 'industrial';
+  private bounds!: GameEngine['visibleWorldRect'];
+
+  private visible({ x, y }: { x: number; y: number }): boolean {
+    const b = this.bounds;
+    return x >= b.left - 90 && x <= b.right + 90 && y >= b.top - 90 && y <= b.bottom + 90;
+  }
+
   constructor(private readonly ctx: CanvasRenderingContext2D) {}
 
   render(engine: GameEngine, nowSec: number): void {
     const serpent = engine.serpent;
-    const themeId = engine.trialThemeId ?? engine.themeId;
+    this.bounds = engine.visibleWorldRect;
+    const themeId = this.skin = engine.activeSerpent;
     const theme = getThemeProfile(themeId);
     const segs = serpent.segments;
     const tail = serpent.getTailNodes();
@@ -57,6 +86,7 @@ export class SerpentRenderer {
     }
 
     for (let i = segs.length - 1; i >= 0; i -= 1) {
+      if (!this.visible(segs[i])) continue;
       this.drawPowercoreSegment(segs[i], nowSec, pendingBySeg.get(segs[i].id));
     }
 
@@ -75,12 +105,14 @@ export class SerpentRenderer {
     ctx.fillStyle = 'rgba(18, 27, 45, 0.34)';
     for (let i = tail.length - 1; i >= 0; i -= 1) {
       const t = tail[i];
+      if (!this.visible(t)) continue;
       ctx.beginPath();
       ctx.ellipse(t.x + 10, t.y + 14, t.radius * 1.4, t.radius * 0.85, t.angle, 0, Math.PI * 2);
       ctx.fill();
     }
     for (let i = segs.length - 1; i >= 0; i -= 1) {
       const s = segs[i];
+      if (!this.visible(s)) continue;
       ctx.beginPath();
       ctx.ellipse(s.x + 11, s.y + 15, s.radius * 1.12, s.radius * 0.96, s.angle, 0, Math.PI * 2);
       ctx.fill();
@@ -105,10 +137,14 @@ export class SerpentRenderer {
     const ctx = this.ctx;
     ctx.save();
     ctx.lineCap = 'round';
+    const cyber = this.skin === 'cyber', alien = this.skin === 'alien';
+    const plate = cyber ? '#384581' : alien ? '#632b84' : '#64748b';
+    const vein = cyber ? '#42f5ff' : alien ? '#58ffad' : energyColor;
     const chain: Array<{ x: number; y: number }> = [{ x: headX, y: headY }, ...segs, ...tail];
     for (let i = 1; i < chain.length; i += 1) {
       const a = chain[i - 1];
       const b = chain[i];
+      if (!this.visible(a) && !this.visible(b)) continue;
       const isTailLink = i > segs.length;
       const ang = Math.atan2(b.y - a.y, b.x - a.x);
       // Exposed telescoping chrome hydraulic rail when this spine joint parts open for docking!
@@ -189,7 +225,7 @@ export class SerpentRenderer {
       ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
       ctx.rotate(ang);
       ctx.fillStyle = INK; ctx.fillRect(-14, -15, 28, 30);
-      ctx.fillStyle = '#566579';
+      ctx.fillStyle = cyber ? '#fb54db' : alien ? '#b37ad8' : '#566579';
       for (let k = -12; k <= 10; k += 6) ctx.fillRect(k, -14, 4, 28);
       ctx.restore();
 
@@ -203,14 +239,14 @@ export class SerpentRenderer {
       ctx.moveTo(a.x - nx, a.y - ny); ctx.lineTo(b.x - nx, b.y - ny);
       ctx.stroke();
 
-      ctx.strokeStyle = '#64748b';
+      ctx.strokeStyle = plate;
       ctx.lineWidth = 6;
       ctx.beginPath();
       ctx.moveTo(a.x + nx, a.y + ny); ctx.lineTo(b.x + nx, b.y + ny);
       ctx.moveTo(a.x - nx, a.y - ny); ctx.lineTo(b.x - nx, b.y - ny);
       ctx.stroke();
 
-      ctx.strokeStyle = boosting ? '#ffd84c' : energyColor;
+      ctx.strokeStyle = boosting ? '#ffd84c' : vein;
       ctx.lineWidth = boosting ? 5 : 4;
       ctx.beginPath();
       ctx.moveTo(a.x, a.y);
@@ -225,12 +261,13 @@ export class SerpentRenderer {
     boosting: boolean,
   ): void {
     const ctx = this.ctx;
-    const linkSprite = spriteRegistry.get('hd_tail_link');
-    const tipSprite = spriteRegistry.get('hd_tail_tip');
+    const linkSprite = spriteRegistry.get(this.skin === 'industrial' ? 'hd_tail_link' : `hd_tail_${this.skin}_link`);
+    const tipSprite = spriteRegistry.get(this.skin === 'industrial' ? 'hd_tail_tip' : `hd_tail_${this.skin}_tip`);
 
     // Draw from tip -> base so front armored tail vertebrae overlap rear ones cleanly!
     for (let i = tail.length - 1; i >= 0; i -= 1) {
       const node = tail[i];
+      if (!this.visible(node)) continue;
       const r = node.radius;
       ctx.save();
       ctx.translate(node.x, node.y);
@@ -325,24 +362,29 @@ export class SerpentRenderer {
     ctx.rotate(seg.angle);
     ctx.scale(r / 21, r / 21);
     ctx.lineJoin = 'round';
-    for (const sign of [-1, 1]) {
-      ctx.save(); ctx.scale(1, sign);
-      ctx.beginPath();
-      ctx.moveTo(19, 10); ctx.lineTo(8, 22); ctx.lineTo(-18, 27);
-      ctx.lineTo(-9, 19); ctx.lineTo(-24, 18); ctx.lineTo(-14, 9); ctx.closePath();
-      ctx.fillStyle = '#536279'; ctx.strokeStyle = '#101a26'; ctx.lineWidth = 2.8;
-      ctx.fill(); ctx.stroke();
-      ctx.fillStyle = '#c1d0d9';
-      ctx.beginPath(); ctx.moveTo(14, 14); ctx.lineTo(6, 21); ctx.lineTo(-14, 25);
-      ctx.lineTo(-4, 19); ctx.closePath(); ctx.fill();
-      ctx.fillStyle = pal.main; ctx.fillRect(-7, 18, 12, 3);
-      ctx.restore();
+    const chassis = this.skin === 'industrial' ? null : spriteRegistry.get(`hd_chassis_${this.skin}`);
+    if (chassis) {
+      ctx.drawImage(chassis, -31, -35, 62, 70);
+    } else {
+      for (const sign of [-1, 1]) {
+        ctx.save(); ctx.scale(1, sign);
+        ctx.beginPath();
+        ctx.moveTo(19, 10); ctx.lineTo(8, 22); ctx.lineTo(-18, 27);
+        ctx.lineTo(-9, 19); ctx.lineTo(-24, 18); ctx.lineTo(-14, 9); ctx.closePath();
+        ctx.fillStyle = '#536279'; ctx.strokeStyle = '#101a26'; ctx.lineWidth = 2.8;
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#c1d0d9';
+        ctx.beginPath(); ctx.moveTo(14, 14); ctx.lineTo(6, 21); ctx.lineTo(-14, 25);
+        ctx.lineTo(-4, 19); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = pal.main; ctx.fillRect(-7, 18, 12, 3);
+        ctx.restore();
+      }
     }
     ctx.restore();
 
-    // 1. HD 2x Supersampled Armored Powercore Chassis Pod
-    const podSprite = spriteRegistry.get(POD_SPRITE_BY_COLOR[seg.color]);
-    const podSize = r * 2.34;
+    // 1. HD 2x Supersampled Bespoke Per-Serpent Powercore Chassis Pod
+    const podSprite = spriteRegistry.get(getPodSpriteKey(this.skin, seg.color)) ?? spriteRegistry.get(POD_SPRITE_BY_COLOR[seg.color]);
+    const podSize = r * (this.skin === 'industrial' ? 2.34 : 2.46);
     ctx.save();
     ctx.rotate(seg.angle);
     if (podSprite) {
@@ -358,6 +400,20 @@ export class SerpentRenderer {
     }
     ctx.restore();
 
+    const coreTrait = SERPENTS[this.skin][seg.color];
+    if ('mutated' in coreTrait && coreTrait.mutated) {
+      ctx.save();
+      ctx.rotate(seg.angle);
+      for (const side of [-1, 1]) {
+        const angle = side * Math.PI / 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, r + 2, angle - 0.36, angle + 0.36);
+        ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.stroke();
+        ctx.strokeStyle = pal.light; ctx.lineWidth = 2.4; ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     // Critical low-HP pulsing red alert rim or white hurt flash
     if (seg.hurtFlash > 0) {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
@@ -372,33 +428,33 @@ export class SerpentRenderer {
       ctx.stroke();
     }
 
-    // 2. Independently Rotating HD Weapon Turret (Offensive roles only; Blue/Green are dedicated support pods!)
-    const turretKey = TURRET_SPRITE_BY_COLOR[seg.color];
+    // 2. Independently Rotating Bespoke HD Weapon Turret (Offensive roles only; Blue/Green are dedicated support pods!)
+    const turretKey = getTurretSpriteKey(this.skin, seg.color);
     if (turretKey) {
-      const turretSprite = spriteRegistry.get(turretKey);
+      const turretSprite = spriteRegistry.get(turretKey) ?? spriteRegistry.get(TURRET_SPRITE_BY_COLOR[seg.color]!);
       const kick = seg.recoil * 5;
       ctx.save();
       ctx.rotate(seg.turretAngle);
       if (turretSprite) {
         const aspect = turretSprite.width / Math.max(1, turretSprite.height);
-        const th = r * (seg.color === 'purple' ? 1.56 : 2.15);
+        const th = r * (this.skin === 'industrial' ? (seg.color === 'purple' ? 1.56 : 2.15) : 1.98);
         const tw = th * aspect;
         // Anchor turret collar at segment center so barrels extend cleanly forward (+X)!
-        const offsetX = seg.color === 'purple' ? -tw * 0.28 : -tw * 0.36;
+        const offsetX = this.skin === 'industrial' && seg.color === 'purple' ? -tw * 0.28 : -tw * 0.38;
         ctx.drawImage(turretSprite, offsetX - kick, -th / 2, tw, th);
       }
       ctx.restore();
     } else if (seg.color === 'green') {
-      // Live orbiting emerald nano-drones above Green Repair Pod
+      // Live orbiting emerald nano-drones / bio-spores above Green Repair Pod
       for (let d = 0; d < 2; d += 1) {
         const a = nowSec * 3.6 + d * Math.PI;
         const dx = Math.cos(a) * (r * 0.78);
         const dy = Math.sin(a) * (r * 0.78);
-        ctx.fillStyle = '#86efac';
+        ctx.fillStyle = this.skin === 'alien' ? '#a3e635' : this.skin === 'cyber' ? '#2dd4bf' : '#86efac';
         ctx.strokeStyle = INK;
         ctx.lineWidth = 2.2;
         ctx.beginPath();
-        ctx.arc(dx, dy, 5.5, 0, Math.PI * 2);
+        ctx.arc(dx, dy, 5.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
@@ -524,6 +580,15 @@ export class SerpentRenderer {
     ctx.save();
     ctx.translate(serpent.headX, serpent.headY);
 
+    if (serpent.overdriveTimer > 0 || engine.ospGrace > 0) {
+      ctx.save();
+      ctx.rotate(nowSec * 2);
+      ctx.strokeStyle = engine.ospGrace > 0 ? '#9cffff' : '#ffd441';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([18, 7]);
+      ctx.beginPath(); ctx.arc(0, 0, r + 14, 0, 2 * Math.PI); ctx.stroke();
+      ctx.restore();
+    }
     if (serpent.headShieldTimer > 0 && serpent.headShieldHp > 0) {
       const ring = spriteRegistry.get('shield_ring');
       ctx.save();
@@ -536,9 +601,15 @@ export class SerpentRenderer {
     ctx.rotate(serpent.headAngle);
     ctx.translate(lungeX, vibY);
 
-    // 1. Volumetric Turbulent Rolling-Fireball Flamethrower (ZERO flat geometric cones!)
+    // 1. Per-Serpent Signature Sustained Head Ultimate (Volcanic Flame / Sustained Orbital Ion-EMP Beam / Bio-Plasma Tendril Lash!)
     if (serpent.headBreathActive > 0) {
-      this.drawVolumetricBreath(r * 0.92, themeId, nowSec);
+      if (themeId === 'cyber') {
+        this.drawCyberIonBeam(r * 0.94, nowSec, serpent.headBreathActive);
+      } else if (themeId === 'alien') {
+        this.drawAlienBioTendrilTorrent(r * 0.92, nowSec, serpent.headBreathActive);
+      } else {
+        this.drawVolumetricBreath(r * 0.92, nowSec);
+      }
     }
 
     // 2. Twin Rear Exhaust Thrusters + Subtle High-Pressure Steam/Ember Cheek Vents
@@ -676,7 +747,7 @@ export class SerpentRenderer {
     ctx.save();
     ctx.fillStyle = INK;
     ctx.fillRect(serpent.headX - bw / 2 - 1, by - 1, bw + 2, 8);
-    ctx.fillStyle = hpRatio > 0.45 ? '#35cb7e' : hpRatio > 0.2 ? '#ffd039' : '#eb454b';
+    ctx.fillStyle = headBarColor(engine);
     ctx.fillRect(serpent.headX - bw / 2, by, bw * Math.max(0, hpRatio), 6);
     ctx.restore();
   }
@@ -687,17 +758,11 @@ export class SerpentRenderer {
    * Layer 2: 24 turbulent expanding fireballs transitioning white -> gold -> orange -> crimson
    * Layer 3: Fast high-velocity ember streaks shooting out along & off the flame plume
    */
-  private drawVolumetricBreath(startX: number, themeId: ThemeId, nowSec: number): void {
+  private drawVolumetricBreath(startX: number, nowSec: number): void {
     const ctx = this.ctx;
     const maxLen = 285;
-    const isCyber = themeId === 'cyber';
-    const isAlien = themeId === 'alien';
-
-    const colHot = isCyber ? '#e0fcff' : isAlien ? '#ecfff3' : '#fffbe0';
-    const colMid = isCyber ? '#38bdf8' : isAlien ? '#4ade80' : '#facc15';
-    const colBody = isCyber ? '#9333ea' : isAlien ? '#10b981' : '#f97316';
-    const colEdge = isCyber ? '#4c1d95' : isAlien ? '#581c87' : '#b91c1c';
-    const colSmoke = isCyber ? '#1e1b4b' : '#292128';
+    const colHot = '#fffbe0', colMid = '#facc15', colBody = '#f97316';
+    const colEdge = '#b91c1c', colSmoke = '#292128';
 
     ctx.save();
     ctx.translate(startX, 0);
@@ -769,6 +834,265 @@ export class SerpentRenderer {
       ctx.lineTo(sx - len, sy - Math.sin(s * 9.3) * 3);
       ctx.stroke();
     }
+
+    ctx.restore();
+  }
+
+  /**
+   * #2 Cyber Serpent Sustained Orbital Ion-EMP Laser Beam (1.35s channel):
+   * Deep cyan-violet containment sheath, high-energy white-cyan plasma core,
+   * 7 traveling tilted electromagnetic rings, twin crackling lightning helices, and muzzle starburst.
+   */
+  private drawCyberIonBeam(startX: number, nowSec: number, remaining: number): void {
+    const ctx = this.ctx;
+    const maxLen = 540;
+    const envelope = Math.min(1, remaining / 0.16);
+    const pulse = 1 + 0.11 * Math.sin(nowSec * 52);
+
+    ctx.save();
+    ctx.translate(startX, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Layer 1: Wide electric cyan-violet atmospheric sheath tapering softly at the far end
+    const sheathW = 54 * pulse * envelope;
+    const sheathGrad = ctx.createLinearGradient(0, 0, maxLen, 0);
+    sheathGrad.addColorStop(0, 'rgba(56, 189, 248, 0.42)');
+    sheathGrad.addColorStop(0.55, 'rgba(139, 92, 246, 0.30)');
+    sheathGrad.addColorStop(0.92, 'rgba(34, 211, 238, 0.18)');
+    sheathGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = sheathGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, -sheathW * 0.38);
+    ctx.lineTo(maxLen, -sheathW * 0.62);
+    ctx.lineTo(maxLen, sheathW * 0.62);
+    ctx.lineTo(0, sheathW * 0.38);
+    ctx.closePath();
+    ctx.fill();
+
+    // Layer 2: Main vivid cyan-blue laser body
+    const bodyW = 24 * pulse * envelope;
+    const bodyGrad = ctx.createLinearGradient(0, -bodyW * 0.5, 0, bodyW * 0.5);
+    bodyGrad.addColorStop(0, 'rgba(56, 189, 248, 0.25)');
+    bodyGrad.addColorStop(0.28, '#22d3ee');
+    bodyGrad.addColorStop(0.5, '#e0faff');
+    bodyGrad.addColorStop(0.72, '#22d3ee');
+    bodyGrad.addColorStop(1, 'rgba(168, 85, 247, 0.25)');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.roundRect(0, -bodyW * 0.5, maxLen, bodyW, bodyW * 0.4);
+    ctx.fill();
+
+    // Layer 3: Blinding incandescent white core rail
+    const coreH = (8.5 + Math.sin(nowSec * 68) * 1.8) * envelope;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.roundRect(0, -coreH * 0.5, maxLen * 0.98, coreH, coreH * 0.5);
+    ctx.fill();
+
+    // Layer 4: Twin crackling electromagnetic lightning helices spiraling down the beam!
+    const segs = 22;
+    for (const [phaseOff, col, lw] of [[0, '#67e8f9', 2.8], [Math.PI, '#e879f9', 2.2]] as const) {
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i += 1) {
+        const u = i / segs;
+        const x = u * maxLen;
+        const amp = (12 + u * 16) * envelope;
+        const jitter = Math.sin(nowSec * 44 + i * 3.7 + phaseOff) * 3.5;
+        const y = Math.sin(u * 18 - nowSec * 28 + phaseOff) * amp + jitter;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.88 * envelope;
+      ctx.lineWidth = lw;
+      ctx.stroke();
+    }
+
+    // Layer 5: 7 Traveling electromagnetic containment rings surging outward from the jaws!
+    for (let r = 0; r < 7; r += 1) {
+      const t = (nowSec * 2.4 + r / 7) % 1;
+      const rx = 18 + t * (maxLen - 34);
+      const radY = (16 + t * 24) * envelope;
+      const radX = radY * 0.34;
+      const fade = Math.sin(t * Math.PI);
+      ctx.globalAlpha = fade * 0.85 * envelope;
+      ctx.strokeStyle = r % 2 === 0 ? '#a5f3fc' : '#d8b4fe';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.ellipse(rx, 0, radX, radY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Layer 6: High-velocity quantum photon streaks & Emitter Starburst at (0, 0)
+    for (let s = 0; s < 14; s += 1) {
+      const t = (nowSec * 4.8 + s / 14) % 1;
+      const sx = 14 + t * (maxLen + 18);
+      const sy = Math.sin(s * 7.1 + nowSec * 12) * (10 + t * 22);
+      ctx.globalAlpha = (1 - t) * 0.9 * envelope;
+      ctx.strokeStyle = s % 3 === 0 ? '#ffffff' : '#67e8f9';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx - 24, sy);
+      ctx.stroke();
+    }
+
+    // Starburst lens flare at jaws
+    const sr = 30 * pulse * envelope;
+    ctx.globalAlpha = 0.95 * envelope;
+    const muzzle = ctx.createRadialGradient(4, 0, 2, 4, 0, sr * 1.4);
+    muzzle.addColorStop(0, '#ffffff');
+    muzzle.addColorStop(0.36, '#67e8f9');
+    muzzle.addColorStop(0.75, 'rgba(168, 85, 247, 0.45)');
+    muzzle.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = muzzle;
+    ctx.beginPath();
+    ctx.arc(4, 0, sr * 1.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(4 - sr * 0.5, 0); ctx.lineTo(4, -sr * 0.95);
+    ctx.lineTo(4 + sr * 1.25, 0); ctx.lineTo(4, sr * 0.95);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  /**
+   * #3 Alien Leviathan Bio-Plasma Tendril Lash & Corrosive Needle Torrent (1.15s channel):
+   * ZERO soap bubbles! 5 thick writhing organic emerald-violet bio-tendril whips lashing forward
+   * with bioluminescent veins, dark-void plasma surge, and 18 razor-sharp caustic venom needles.
+   */
+  private drawAlienBioTendrilTorrent(startX: number, nowSec: number, remaining: number): void {
+    const ctx = this.ctx;
+    const maxLen = 308;
+    const envelope = Math.min(1, remaining / 0.16);
+
+    ctx.save();
+    ctx.translate(startX, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Layer 1: Dark abyssal violet-emerald corrosive mist plume (subtle depth backdrop, no crisp round bubbles!)
+    const mistGrad = ctx.createRadialGradient(85, 0, 12, 130, 0, maxLen * 0.62);
+    mistGrad.addColorStop(0, `rgba(134, 239, 172, ${(0.34 * envelope).toFixed(3)})`);
+    mistGrad.addColorStop(0.45, `rgba(16, 185, 129, ${(0.22 * envelope).toFixed(3)})`);
+    mistGrad.addColorStop(0.78, `rgba(126, 34, 206, ${(0.18 * envelope).toFixed(3)})`);
+    mistGrad.addColorStop(1, 'rgba(88, 28, 135, 0)');
+    ctx.fillStyle = mistGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, -16);
+    ctx.quadraticCurveTo(maxLen * 0.52, -112, maxLen * 1.02, -84);
+    ctx.lineTo(maxLen * 1.02, 84);
+    ctx.quadraticCurveTo(maxLen * 0.52, 112, 0, 16);
+    ctx.closePath();
+    ctx.fill();
+
+    // Layer 2: 5 Writhing Organic Bio-Plasma Tendril Whips lashing forward!
+    const tendrilConfigs = [
+      { fanY: -0.34, lenScale: 0.90, freq: 7.4, speed: 15.5, phase: 0.4, width: 10.5 },
+      { fanY: -0.17, lenScale: 0.98, freq: 8.6, speed: 17.2, phase: 1.9, width: 12.0 },
+      { fanY: 0.0,   lenScale: 1.05, freq: 9.2, speed: 18.8, phase: 3.1, width: 13.8 },
+      { fanY: 0.17,  lenScale: 0.98, freq: 8.4, speed: 16.8, phase: 4.5, width: 12.0 },
+      { fanY: 0.34,  lenScale: 0.90, freq: 7.6, speed: 15.0, phase: 5.7, width: 10.5 },
+    ];
+    const samples = 16;
+
+    for (let tIdx = 0; tIdx < tendrilConfigs.length; tIdx += 1) {
+      const cfg = tendrilConfigs[tIdx];
+      const len = maxLen * cfg.lenScale * (0.88 + 0.12 * Math.sin(nowSec * 14 + cfg.phase));
+      const pts: Array<{ x: number; y: number }> = [];
+      for (let i = 0; i <= samples; i += 1) {
+        const u = i / samples;
+        const x = u * len;
+        const whipAmp = (6 + u * u * 38) * envelope;
+        const wave = Math.sin(u * cfg.freq - nowSec * cfg.speed + cfg.phase) * whipAmp;
+        const y = x * cfg.fanY + wave;
+        pts.push({ x, y });
+      }
+
+      // Outer dark violet-chitin membrane outline
+      ctx.globalAlpha = 0.88 * envelope;
+      ctx.strokeStyle = '#3b0764';
+      ctx.lineWidth = cfg.width * 1.45 * envelope;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      // Mid vibrant emerald-toxic tendril flesh
+      ctx.strokeStyle = tIdx % 2 === 0 ? '#10b981' : '#22c55e';
+      ctx.lineWidth = cfg.width * 0.92 * envelope;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      // Inner bioluminescent lime-white spine vein
+      ctx.strokeStyle = '#d9f99d';
+      ctx.lineWidth = Math.max(2, cfg.width * 0.34 * envelope);
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+
+      // Razor-sharp glowing venom barb at tendril tip!
+      const tip = pts[pts.length - 1];
+      const prev = pts[pts.length - 2];
+      const tipAng = Math.atan2(tip.y - prev.y, tip.x - prev.x);
+      ctx.save();
+      ctx.translate(tip.x, tip.y);
+      ctx.rotate(tipAng);
+      ctx.fillStyle = '#ecfccb';
+      ctx.strokeStyle = '#4c1d95';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(15 * envelope, 0);
+      ctx.lineTo(-4, -5.5 * envelope);
+      ctx.lineTo(-1, 0);
+      ctx.lineTo(-4, 5.5 * envelope);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Layer 3: 18 High-velocity razor-sharp corrosive bio-needles streaking through the lash cone!
+    for (let s = 0; s < 18; s += 1) {
+      const t = (nowSec * 4.6 + s / 18) % 1;
+      const spreadAng = (((s * 43) % 100) / 100 - 0.5) * 0.96;
+      const dist = 16 + t * (maxLen + 24);
+      const nx = Math.cos(spreadAng) * dist;
+      const ny = Math.sin(spreadAng) * dist + Math.sin(nowSec * 16 + s) * 6;
+      const nLen = (14 + (s % 4) * 5) * (1 - t * 0.35);
+      ctx.save();
+      ctx.translate(nx, ny);
+      ctx.rotate(spreadAng);
+      ctx.globalAlpha = (1 - t) * 0.95 * envelope;
+      ctx.fillStyle = s % 3 === 0 ? '#e9d5ff' : s % 2 === 0 ? '#a3e635' : '#34d399';
+      ctx.beginPath();
+      ctx.moveTo(nLen * 0.65, 0);
+      ctx.lineTo(-nLen * 0.55, -2.4);
+      ctx.lineTo(-nLen * 0.35, 0);
+      ctx.lineTo(-nLen * 0.55, 2.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Layer 4: Bioluminescent emerald-violet jaw discharge core
+    const jawCore = ctx.createRadialGradient(6, 0, 2, 6, 0, 28 * envelope);
+    jawCore.addColorStop(0, '#f7fee7');
+    jawCore.addColorStop(0.45, '#4ade80');
+    jawCore.addColorStop(0.82, 'rgba(147, 51, 234, 0.55)');
+    jawCore.addColorStop(1, 'rgba(88, 28, 135, 0)');
+    ctx.globalAlpha = 0.92 * envelope;
+    ctx.fillStyle = jawCore;
+    ctx.beginPath();
+    ctx.arc(6, 0, 28 * envelope, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.restore();
   }

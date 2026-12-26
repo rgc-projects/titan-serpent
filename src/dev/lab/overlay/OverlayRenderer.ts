@@ -26,7 +26,9 @@ export class OverlayRenderer {
 
     ctx.save();
     ctx.setTransform(ctx.canvas.width / w, 0, 0, ctx.canvas.height / h, 0, 0);
-    ctx.translate(w / 2 - engine.cameraX + shakeX, h / 2 - engine.cameraY + shakeY);
+    ctx.translate(w / 2 + shakeX, h / 2 + shakeY);
+    ctx.scale(engine.cameraZoom, engine.cameraZoom);
+    ctx.translate(-engine.cameraX, -engine.cameraY);
 
     if (flags.spine) this.drawSpineOverlay(engine, selectedSegId);
     if (flags.magnet) this.drawMagnetOverlay(engine);

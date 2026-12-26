@@ -103,32 +103,32 @@ interface AnchorRow {
   readonly expectedBossPower: number;
 }
 
-/** V2.0 12-district sawtooth anchor curve (simulation-verified across 24 seeds × 4 bots) */
+/** V2.0 12-district sawtooth anchor curve calibrated for Vault/Spire POIs, Boss Core Showers & 3-Serpent mutations */
 const ANCHORS: readonly AnchorRow[] = [
   // D1 (S1 Mk.I — Ground-only ramp + Armored Dreadnought)
   { targetDestruction: 168, minPreBossSec: 55, enemyHpMult: 1.40, escortHpMult: 19.0, buildingHpMult: 1.90, enemyDmgMult: 1.45, bossDmgMult: 1.25, bossHp: 6200, bossTier: 1, spawnInterval: 1.90, timeRampRate: 0.0090, maxNonBossEnemies: 18, eliteCode: 'E1', escorts: 'TTS', reinforce: 'TS', baseDropInterval: 8.6, expectedBossPower: 750 },
   // D2 (S1 Mk.I — Air unlocks + Sky Helicarrier)
-  { targetDestruction: 172, minPreBossSec: 57, enemyHpMult: 2.70, escortHpMult: 13.0, buildingHpMult: 3.50, enemyDmgMult: 2.35, bossDmgMult: 1.75, bossHp: 11800, bossTier: 1, spawnInterval: 1.78, timeRampRate: 0.0090, maxNonBossEnemies: 20, eliteCode: 'E2', escorts: 'FAJJ', reinforce: 'CJ', baseDropInterval: 9.2, expectedBossPower: 1250 },
+  { targetDestruction: 172, minPreBossSec: 57, enemyHpMult: 3.10, escortHpMult: 13.0, buildingHpMult: 3.50, enemyDmgMult: 2.55, bossDmgMult: 1.90, bossHp: 14200, bossTier: 1, spawnInterval: 1.78, timeRampRate: 0.0090, maxNonBossEnemies: 20, eliteCode: 'E2', escorts: 'FAJJ', reinforce: 'CJ', baseDropInterval: 9.2, expectedBossPower: 1250 },
   // D3 (S1 Mk.I — Boom Trucks + Kaiju Mech first climax)
-  { targetDestruction: 176, minPreBossSec: 60, enemyHpMult: 4.40, escortHpMult: 12.1, buildingHpMult: 5.00, enemyDmgMult: 3.85, bossDmgMult: 3.00, bossHp: 19300, bossTier: 1, spawnInterval: 1.65, timeRampRate: 0.0095, maxNonBossEnemies: 22, eliteCode: 'E3', escorts: 'SSMC', reinforce: 'SM', baseDropInterval: 9.8, expectedBossPower: 1750 },
+  { targetDestruction: 176, minPreBossSec: 60, enemyHpMult: 5.30, escortHpMult: 12.1, buildingHpMult: 5.00, enemyDmgMult: 4.15, bossDmgMult: 3.25, bossHp: 24500, bossTier: 1, spawnInterval: 1.65, timeRampRate: 0.0095, maxNonBossEnemies: 22, eliteCode: 'E3', escorts: 'SSMC', reinforce: 'SM', baseDropInterval: 9.8, expectedBossPower: 1750 },
   // D4 (S2 Mk.II — Breaching dip + Double Boom Truck + Mk.II aura)
-  { targetDestruction: 172, minPreBossSec: 56, enemyHpMult: 5.20, escortHpMult: 10.0, buildingHpMult: 6.00, enemyDmgMult: 3.70, bossDmgMult: 2.42, bossHp: 18500, bossTier: 2, spawnInterval: 1.75, timeRampRate: 0.0090, maxNonBossEnemies: 22, eliteCode: 'E2', escorts: 'TTSSH', reinforce: 'TC', baseDropInterval: 10.0, expectedBossPower: 1800 },
+  { targetDestruction: 172, minPreBossSec: 56, enemyHpMult: 6.40, escortHpMult: 10.0, buildingHpMult: 6.00, enemyDmgMult: 3.95, bossDmgMult: 2.65, bossHp: 23800, bossTier: 2, spawnInterval: 1.75, timeRampRate: 0.0090, maxNonBossEnemies: 22, eliteCode: 'E2', escorts: 'TTSSH', reinforce: 'TC', baseDropInterval: 10.0, expectedBossPower: 1800 },
   // D5 (S2 Mk.II — Prism Focus Mark + Helicarrier Armada)
-  { targetDestruction: 176, minPreBossSec: 59, enemyHpMult: 6.30, escortHpMult: 9.4, buildingHpMult: 7.00, enemyDmgMult: 4.20, bossDmgMult: 2.65, bossHp: 27700, bossTier: 2, spawnInterval: 1.62, timeRampRate: 0.0095, maxNonBossEnemies: 24, eliteCode: 'E3', escorts: 'FFAAJ', reinforce: 'FJ', baseDropInterval: 10.2, expectedBossPower: 2200 },
+  { targetDestruction: 176, minPreBossSec: 59, enemyHpMult: 8.10, escortHpMult: 9.4, buildingHpMult: 7.00, enemyDmgMult: 4.55, bossDmgMult: 2.95, bossHp: 38500, bossTier: 2, spawnInterval: 1.62, timeRampRate: 0.0095, maxNonBossEnemies: 24, eliteCode: 'E3', escorts: 'FFAAJ', reinforce: 'FJ', baseDropInterval: 10.2, expectedBossPower: 2200 },
   // D6 (S2 Mk.II — Mid-game build checkpoint)
-  { targetDestruction: 180, minPreBossSec: 62, enemyHpMult: 7.25, escortHpMult: 9.9, buildingHpMult: 8.00, enemyDmgMult: 4.55, bossDmgMult: 2.95, bossHp: 38500, bossTier: 2, spawnInterval: 1.50, timeRampRate: 0.0100, maxNonBossEnemies: 26, eliteCode: 'E3', escorts: 'SSMMHC', reinforce: 'MC', baseDropInterval: 10.4, expectedBossPower: 2600 },
+  { targetDestruction: 180, minPreBossSec: 62, enemyHpMult: 9.80, escortHpMult: 9.9, buildingHpMult: 8.00, enemyDmgMult: 5.05, bossDmgMult: 3.35, bossHp: 56000, bossTier: 2, spawnInterval: 1.50, timeRampRate: 0.0100, maxNonBossEnemies: 26, eliteCode: 'E3', escorts: 'SSMMHC', reinforce: 'MC', baseDropInterval: 10.4, expectedBossPower: 2600 },
   // D7 (S3 Mk.III — Dual Elite + Overclocked Boss Mk.III)
-  { targetDestruction: 176, minPreBossSec: 58, enemyHpMult: 8.10, escortHpMult: 8.8, buildingHpMult: 9.00, enemyDmgMult: 4.35, bossDmgMult: 2.80, bossHp: 37200, bossTier: 3, spawnInterval: 1.58, timeRampRate: 0.0095, maxNonBossEnemies: 26, eliteCode: 'E4', escorts: 'TTCSMP', reinforce: 'TCM', baseDropInterval: 10.6, expectedBossPower: 2800 },
+  { targetDestruction: 176, minPreBossSec: 58, enemyHpMult: 11.40, escortHpMult: 8.8, buildingHpMult: 9.00, enemyDmgMult: 4.80, bossDmgMult: 3.15, bossHp: 54500, bossTier: 3, spawnInterval: 1.58, timeRampRate: 0.0095, maxNonBossEnemies: 26, eliteCode: 'E4', escorts: 'TTCSMP', reinforce: 'TCM', baseDropInterval: 10.6, expectedBossPower: 2800 },
   // D8 (S3 Mk.III — Sky Armada Mk.III)
-  { targetDestruction: 180, minPreBossSec: 61, enemyHpMult: 9.00, escortHpMult: 8.6, buildingHpMult: 10.00, enemyDmgMult: 4.78, bossDmgMult: 3.10, bossHp: 43600, bossTier: 3, spawnInterval: 1.46, timeRampRate: 0.0100, maxNonBossEnemies: 28, eliteCode: 'E4', escorts: 'FFAAJJH', reinforce: 'FCJ', baseDropInterval: 10.8, expectedBossPower: 3200 },
+  { targetDestruction: 180, minPreBossSec: 61, enemyHpMult: 13.20, escortHpMult: 8.6, buildingHpMult: 10.00, enemyDmgMult: 5.35, bossDmgMult: 3.50, bossHp: 68000, bossTier: 3, spawnInterval: 1.46, timeRampRate: 0.0100, maxNonBossEnemies: 28, eliteCode: 'E4', escorts: 'FFAAJJH', reinforce: 'FCJ', baseDropInterval: 10.8, expectedBossPower: 3200 },
   // D9 (S3 Mk.III — Late-game Casual wall)
-  { targetDestruction: 184, minPreBossSec: 64, enemyHpMult: 10.20, escortHpMult: 9.0, buildingHpMult: 11.00, enemyDmgMult: 5.25, bossDmgMult: 3.55, bossHp: 62600, bossTier: 3, spawnInterval: 1.35, timeRampRate: 0.0105, maxNonBossEnemies: 30, eliteCode: 'E5', escorts: 'SSMMCHP', reinforce: 'SMC', baseDropInterval: 11.0, expectedBossPower: 3900 },
+  { targetDestruction: 184, minPreBossSec: 64, enemyHpMult: 15.60, escortHpMult: 9.0, buildingHpMult: 11.00, enemyDmgMult: 5.85, bossDmgMult: 3.95, bossHp: 98000, bossTier: 3, spawnInterval: 1.35, timeRampRate: 0.0105, maxNonBossEnemies: 30, eliteCode: 'E5', escorts: 'SSMMCHP', reinforce: 'SMC', baseDropInterval: 11.0, expectedBossPower: 3900 },
   // D10 (S4 Ω — Omega Tier Breaching Dip)
-  { targetDestruction: 180, minPreBossSec: 60, enemyHpMult: 11.10, escortHpMult: 9.4, buildingHpMult: 12.00, enemyDmgMult: 5.08, bossDmgMult: 3.35, bossHp: 62500, bossTier: 4, spawnInterval: 1.42, timeRampRate: 0.0100, maxNonBossEnemies: 30, eliteCode: 'E4', escorts: 'TTCCSMHP', reinforce: 'TCS', baseDropInterval: 11.2, expectedBossPower: 4200 },
+  { targetDestruction: 180, minPreBossSec: 60, enemyHpMult: 17.20, escortHpMult: 9.4, buildingHpMult: 12.00, enemyDmgMult: 5.55, bossDmgMult: 3.65, bossHp: 95000, bossTier: 4, spawnInterval: 1.42, timeRampRate: 0.0100, maxNonBossEnemies: 30, eliteCode: 'E4', escorts: 'TTCCSMHP', reinforce: 'TCS', baseDropInterval: 11.2, expectedBossPower: 4200 },
   // D11 (S4 Ω — Omega Sky Armada)
-  { targetDestruction: 184, minPreBossSec: 63, enemyHpMult: 12.10, escortHpMult: 8.2, buildingHpMult: 13.00, enemyDmgMult: 5.55, bossDmgMult: 3.65, bossHp: 65400, bossTier: 4, spawnInterval: 1.30, timeRampRate: 0.0105, maxNonBossEnemies: 32, eliteCode: 'E5', escorts: 'FFAAJJHP', reinforce: 'FCJ', baseDropInterval: 11.4, expectedBossPower: 4500 },
+  { targetDestruction: 184, minPreBossSec: 63, enemyHpMult: 19.20, escortHpMult: 8.2, buildingHpMult: 13.00, enemyDmgMult: 5.85, bossDmgMult: 3.85, bossHp: 112000, bossTier: 4, spawnInterval: 1.30, timeRampRate: 0.0105, maxNonBossEnemies: 32, eliteCode: 'E5', escorts: 'FFAAJJHP', reinforce: 'FCJ', baseDropInterval: 11.4, expectedBossPower: 4500 },
   // D12 (S4 Ω — Capital Finale & Endless Gateway)
-  { targetDestruction: 188, minPreBossSec: 66, enemyHpMult: 13.20, escortHpMult: 8.1, buildingHpMult: 14.00, enemyDmgMult: 6.10, bossDmgMult: 4.00, bossHp: 77200, bossTier: 4, spawnInterval: 1.20, timeRampRate: 0.0110, maxNonBossEnemies: 34, eliteCode: 'E6', escorts: 'SSMMCCMHP', reinforce: 'SMC', baseDropInterval: 11.6, expectedBossPower: 4800 },
+  { targetDestruction: 188, minPreBossSec: 66, enemyHpMult: 21.50, escortHpMult: 8.1, buildingHpMult: 14.00, enemyDmgMult: 6.10, bossDmgMult: 4.00, bossHp: 138000, bossTier: 4, spawnInterval: 1.20, timeRampRate: 0.0110, maxNonBossEnemies: 34, eliteCode: 'E6', escorts: 'SSMMCCMHP', reinforce: 'SMC', baseDropInterval: 11.6, expectedBossPower: 4800 },
 ];
 
 const ENDLESS_ESCORTS: readonly [string, string, string] = ['TTCCSMHP', 'FFAAJJHP', 'SSMMCCMHP'];
@@ -200,12 +200,12 @@ export function getDifficultyConfig(district: number): DifficultyConfig {
     stageInSector,
     targetDestruction: [180, 184, 188][stageInSector],
     minPreBossSec: [60, 63, 66][stageInSector],
-    enemyHpMult: round2(13.2 * Math.pow(1.04, n)),
+    enemyHpMult: round2(21.5 * Math.pow(1.04, n)),
     escortHpMult: round2(Math.max(6.0, 8.1 / Math.pow(1.025, n))),
     buildingHpMult: round2(14.0 * Math.pow(1.025, n)),
-    enemyDmgMult: round2(6.1 * Math.pow(1.055, n) * dmgStage),
-    bossDmgMult: round2(4.0 * Math.pow(1.04, n) * bossDmgStage),
-    bossHp: 100 * Math.round(772 * Math.pow(1.035, n) * hpStage),
+    enemyDmgMult: round2((6.10 + 4.80 * n / (n + 24)) * dmgStage),
+    bossDmgMult: round2((4.00 + 3.00 * n / (n + 24)) * bossDmgStage),
+    bossHp: 100 * Math.round(1380 * Math.pow(1.035, n) * hpStage),
     bossTier: 4,
     spawnInterval: round2(Math.max(1.12, baseInterval - 0.01 * Math.floor((n - 1) / 3))),
     timeRampRate: 0.011,
@@ -258,20 +258,20 @@ export function getEscortHp(kind: NonBossEnemyKind, cfg: DifficultyConfig): numb
   return Math.max(60, Math.round(formationHp * cfg.enemyHpMult * cfg.escortHpMult));
 }
 
-/** Anti-oneshot sliding window damage cap (max 42% single hit, max 70% within any 0.40s window) */
+/** Anti-oneshot sliding window damage cap (max 28% single hit, max 45% within any 0.60s window) */
 export function capIncomingDamage(
   rawDamage: number,
-  maxHp: number,
+  baseHp: number,
   now: number,
   history: DamageWindow[],
 ): number {
-  if (rawDamage <= 0 || maxHp <= 0) return 0;
-  while (history.length > 0 && now - history[0].t >= 0.40) {
+  if (rawDamage <= 0 || baseHp <= 0) return 0;
+  while (history.length > 0 && now - history[0].t >= 0.60 - 1e-9) {
     history.shift();
   }
   let recent = 0;
   for (let i = 0; i < history.length; i += 1) recent += history[i].amount;
-  const applied = Math.max(0, Math.min(rawDamage, maxHp * 0.42, maxHp * 0.70 - recent));
+  const applied = Math.max(0, Math.min(rawDamage, baseHp * 0.28, baseHp * 0.45 - recent));
   if (applied > 0) history.push({ t: now, amount: applied });
   return applied;
 }

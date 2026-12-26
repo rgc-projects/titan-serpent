@@ -106,6 +106,8 @@ export interface SerpentSegment {
   hp: number;
   maxHp: number;
   shieldHp: number;
+  blueShieldCapacity?: number;
+  railShots?: number;
   shieldTimer: number;
   fireCooldown: number;
   recoil: number;
@@ -131,9 +133,15 @@ export interface TraySlot {
   maxCooldown: number;
 }
 
+export type QuickDockPolicy = 'expand' | 'merge' | 'free_mix';
+export type DropSource = 'ambient' | 'starter' | 'elite' | 'vault' | 'spire' | 'boss' | 'rescue' | 'vanguard';
 export interface AirdropCore {
   id: number;
-  color: PrimaryColor;
+  color: CoreColor;
+  source: DropSource;
+  rewardBatchId?: string;
+  escortAngle?: number;
+  escortRadius?: number;
   tier: 1 | 2;
   x: number;
   y: number;
@@ -176,7 +184,8 @@ interface DragPosition {
 }
 
 export type DragState = DragPosition & (
-  | { source: 'tray' | 'airdrop'; color: PrimaryColor }
+  | { source: 'tray'; color: PrimaryColor }
+  | { source: 'airdrop'; color: CoreColor }
   | {
       source: 'segment';
       color: CoreColor;
@@ -200,7 +209,13 @@ export interface MergePreview {
   participantIds?: number[];
 }
 
+export type StrategicPoi = 'core_vault' | 'prism_spire';
+export interface PoiEvent { id: number; poi: StrategicPoi; district: number; x: number; y: number }
+
 export interface Building {
+  poi?: StrategicPoi;
+  poiActivated?: boolean;
+  poiRewarded?: boolean;
   id: number;
   x: number;
   y: number;
@@ -347,6 +362,8 @@ export interface Enemy {
   recoil: number;
   hitFlash: number;
   slowTimer: number;
+  vulnerableTimer?: number;
+  thermiteBurst?: number;
   burnTimer: number;
   burnDps: number;
   bounty: number;
@@ -392,6 +409,10 @@ export interface Enemy {
   gatlingShotDamage?: number;
   /** Lightweight popcorn swarm squadron member (low HP, conserved DPS, sweeping V-formation!) */
   swarm?: boolean;
+  /** Elapsed flight age (s) for swarm air-wing entry DR (0.50s) & active pass lifetime (3.2s) */
+  airAge?: number;
+  /** Remaining firing volleys allowed during a single swarm air-wing strafe pass */
+  swarmShotsLeft?: number;
   /** Remaining straight-pass seconds for synchronized V-wing strafing runs */
   formationPassTimer?: number;
   /** Rooted / locked hover stance timer (Alien Broodmother egg-spawning stance / Cyber Matrix laser lock) */
@@ -412,6 +433,11 @@ export interface Projectile {
   kind: 'shell' | 'bullet' | 'flame' | 'plasma' | 'enemy_shell' | 'enemy_missile';
   /** True for dense 3+ parallel enemy volleys to use eye-comfortable non-glare AP silhouettes */
   denseVolley?: boolean;
+  /** True for swarm air-wing strafe shots (counted against dedicated 12-bullet swarm cap) */
+  swarmAirShot?: boolean;
+  structureMult?: number;
+  arcDamage?: number;
+  burnDps?: number;
   x: number;
   y: number;
   vx: number;
@@ -426,6 +452,8 @@ export interface Projectile {
 }
 
 export interface BeamFx {
+  emp?: boolean;
+  playerLaser?: boolean;
   id: number;
   x1: number;
   y1: number;
@@ -438,6 +466,7 @@ export interface BeamFx {
 }
 
 export interface VfxBurst {
+  effect?: 'acid' | 'poi';
   id: number;
   kind: 'explosion' | 'merge' | 'rubble' | 'heal' | 'shield' | 'shockwave' | 'floating_text';
   x: number;
@@ -506,15 +535,20 @@ export interface CoreEventMap {
   'segment:healed': { id: number; amount: number; hp: number };
   'head:breath': { x: number; y: number; angle: number };
   'weapon:fired': { segmentId: number; color: CoreColor; kind: Projectile['kind']; x: number; y: number };
-  'building:destroyed': { id: number; kind: BuildingKind; bounty: number; x: number; y: number };
+  'building:destroyed': { id: number; kind: BuildingKind | 'core_vault' | 'prism_spire'; bounty: number; x: number; y: number };
   'building:rammed': { id: number; damage: number; bounty: number; x: number; y: number };
   'enemy:killed': { id: number; kind: EnemyKind; bounty: number; x: number; y: number };
-  'airdrop:spawned': { id: number; color: PrimaryColor; tier: 1 | 2; x: number; y: number };
-  'airdrop:caught': { id: number; color: PrimaryColor; tier: 1 | 2 };
+  'poi:activated': PoiEvent;
+  'poi:destroyed': PoiEvent;
+  'airdrop:quick_dock': { count: number };
+  'serpent:overdrive': { duration: number; fireRateMult: number };
+  'airdrop:spawned': Pick<AirdropCore, 'id' | 'color' | 'tier' | 'source' | 'rewardBatchId' | 'x' | 'y'>;
+  'airdrop:caught': Pick<AirdropCore, 'id' | 'color' | 'tier' | 'source' | 'rewardBatchId'>;
   'raid:air_wing': { count: number; source: 'district' | 'carrier'; x: number; y: number };
   'enemy:beam_charge': { enemyId: number; x: number; y: number };
   'enemy:boom_lock': { enemyId: number; x: number; y: number };
-  'segment:shield_break': { id: number; x: number; y: number };
+  'segment:shield_break': { id: number; x: number; y: number; blueCapacity?: number };
+  'serpent:milestone': { length: number };
   'biome:pulse': { theme: ThemeId; kind: 'thermal' | 'boost' | 'bio_shield'; x: number; y: number };
   'control:changed': { mode: ControlMode };
   'theme:changed': { theme: ThemeId; trial: boolean };

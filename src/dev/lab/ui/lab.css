@@ -2,7 +2,7 @@
 .titan-lab-fab {
   position: fixed;
   right: 12px;
-  bottom: 108px;
+  top: 34%;
   z-index: 9990;
   display: inline-flex;
   align-items: center;
@@ -327,3 +327,75 @@
   .tl-inspector { border-left: none; border-top: 1px solid #2a394d; }
   .tl-chain-strip { height: 66px; }
 }
+
+.titan-wave-tools {
+  position: fixed;
+  top: calc(34% + 36px);
+  right: 12px;
+  z-index: 9990;
+  text-align: right;
+  font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.titan-wave-tools button {
+  color: #daefff;
+  background: #112339eb;
+  border: 1px solid #44cbd6;
+  border-radius: 8px;
+  font: 700 12px/1.2 system-ui;
+  padding: 6px 9px;
+  cursor: pointer;
+}
+.titan-wave-tools button:hover { background: #193554f5; border-color: #7dd3fc; color: #fff; }
+.titan-wave-tools button.twt-stage { background: #162e49f2; border-color: #fbbf24; color: #fef08a; }
+.titan-wave-tools button.twt-on { background: #7f1d1df2; border-color: #f87171; color: #fecaca; }
+.titan-wave-tools nav:not([hidden]) {
+  position: fixed;
+  top: 64px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 9px;
+  width: 282px;
+  max-height: calc(100vh - 82px);
+  overflow-y: auto;
+  text-align: left;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(9, 15, 27, 0.95);
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.72);
+}
+.twt-telemetry {
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(125, 211, 252, 0.35);
+  color: #7dd3fc;
+  font: 700 11px/1.35 ui-monospace, Consolas, monospace;
+}
+.twt-sec {
+  font-size: 11px;
+  font-weight: 800;
+  color: #94a3b8;
+  letter-spacing: 0.4px;
+  margin-top: 2px;
+}
+.twt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+@media (max-width: 740px) {
+  .titan-lab-fab { top: 126px; right: 8px; left: auto; padding: 3px 7px; }
+  .titan-wave-tools { top: 158px; right: 8px; left: auto; text-align: right; }
+  .titan-wave-tools button { padding: 4px 7px; }
+}
+
+@media (max-width: 740px) {
+  body.titan-in-battle .titan-wave-tools { left: 5px; right: auto; top: auto; bottom: 56px; display: flex; flex-direction: column-reverse; }
+  body.titan-in-battle .titan-lab-fab { left: 5px; right: auto; top: auto; bottom: 88px; }
+}
+body:has(#titan-dev-lab-root) .titan-wave-tools,
+body:has(.titan-wave-tools nav:not([hidden])) .titan-lab-fab,
+body.titan-modal-open .titan-lab-fab,
+body.titan-modal-open .titan-wave-tools { visibility: hidden; pointer-events: none; }

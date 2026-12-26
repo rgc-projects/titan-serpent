@@ -1,25 +1,22 @@
+import { START_CHAIN } from '../data/armory';
 import type { TypedEventBus } from '@rgc/game-kit/core';
 import { CYBER_BOOST_MULTIPLIER, isOnBoostLane } from '../data/biomes';
 import { capIncomingDamage, computeShieldDamage } from '../data/difficulty';
-import { getWeaponSpec, mixPrimaryColors, TIER_SEGMENT_HP } from '../data/weapons';
-import type { CoreColor, CoreEventMap, CoreTier, MergePreview, PrimaryColor, SerpentSegment, SteeringInput, ThemeId } from '../types';
+import { SERPENTS, type SerpentId } from '../data/serpents';
+import { computeHeadBaseHp, tickTimer } from '../data/survival';
+import { MergeHintCache } from './MergeHintCache';
+import { findNextMerge, type SegmentSeed } from './MergeResolver';
+import { SpineTrail } from './SpineTrail';
+import { getWeaponSpec, TIER_SEGMENT_HP } from '../data/weapons';
+import type { CoreColor, CoreEventMap, CoreTier, MergePreview, QuickDockPolicy, SerpentSegment, SteeringInput, ThemeId } from '../types';
 import { CITY_BOUNDS, WORLD_HEIGHT, WORLD_WIDTH } from '../types';
 
-export interface SegmentSeed { color: CoreColor; tier: CoreTier; }
+export type { SegmentSeed } from './MergeResolver';
 export interface InsertResult { index: number; merged: number; mixed: number; chainDepth: number; }
-interface MergeStep { index: number; count: number; color: CoreColor; tier: CoreTier; sources?: [PrimaryColor, PrimaryColor]; }
-interface TrailSample { x: number; y: number; dist: number; }
 
 export const TIER_RADIUS: Record<CoreTier, number> = { 1: 21, 2: 26, 3: 32 };
 const JOINT_GAP = -3;
-const TRAIL_STEP = 4;
-// Safe opening formation with zero auto-mix conflicts + instant red triple-merge invitation!
-const START_CHAIN: SegmentSeed[] = [
-  { color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'orange', tier: 1 },
-  { color: 'green', tier: 1 }, { color: 'blue', tier: 1 },
-];
-const MIN_TRAIL_DIST = 2400;
-export const MAX_SEGMENTS = 60;
+export const MAX_SEGMENTS = 200;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -43,7 +40,15 @@ export class SerpentSystem {
   boostTimer = 0;
   boostCooldown = 0;
   readonly boostDuration = 2.4;
-  readonly boostMaxCooldown = 10;
+  get boostMaxCooldown(): number { return 10 + SERPENTS[this.activeSerpent].boostCooldownDelta; }
+  private serpentId: SerpentId = 'industrial';
+  get activeSerpent(): SerpentId { return this.serpentId; }
+  set activeSerpent(id: SerpentId) {
+    this.serpentId = id;
+    this.syncHeadHealth();
+  }
+  headBaseHp = 180;
+  reviveGrace = 0;
   colorMixUnlocked = true;
   armorHpMult = 1;
   forgeTechEnabled = false;
@@ -51,10 +56,22 @@ export class SerpentSystem {
   segments: SerpentSegment[] = [];
 
   private nextId = 1;
-  private elapsed = 0;
+  combatTime = 0;
+  overdriveTimer = 0;
+  get offenseFireRate(): number { return this.overdriveTimer > 0 ? 1.35 : 1; }
+
+  activateOverdrive(): void {
+    this.overdriveTimer = 8;
+    this.events?.emit('serpent:overdrive', { duration: this.overdriveTimer, fireRateMult: this.offenseFireRate });
+  }
+
   private forgeShieldCooldown = 0;
-  private totalDist = 0;
-  private trail: TrailSample[] = [];
+  private readonly trail = new SpineTrail();
+  private readonly ahead = { x: 0, y: 0 };
+  private readonly behind = { x: 0, y: 0 };
+  private readonly hints = new MergeHintCache(MAX_SEGMENTS);
+  get chainRevision(): number { return this.hints.chainRevision; }
+  get damageRevision(): number { return this.hints.damageRevision; }
   private detached: { segment: SerpentSegment; originalIndex: number } | null = null;
   private baseDistances: number[] = [];
   private currentDistances: number[] = [];
@@ -75,13 +92,13 @@ export class SerpentSystem {
 
   reset(initial: SegmentSeed[] = START_CHAIN): void {
     this.nextId = 1;
-    this.elapsed = 0;
+    this.combatTime = 0;
+    this.overdriveTimer = 0;
     this.forgeShieldCooldown = 0;
     this.headX = WORLD_WIDTH * 0.5;
     this.headY = WORLD_HEIGHT * 0.54;
     this.headAngle = -Math.PI / 2;
-    this.headCoreHp = 180;
-    this.headCoreMaxHp = 180;
+    this.reviveGrace = 0;
     this.headShieldHp = 0;
     this.headShieldTimer = 0;
     this.headRepairLock = 0;
@@ -98,25 +115,25 @@ export class SerpentSystem {
     this.partingVel = 0;
     this.partingTargetPx = 0;
 
-    // Seed a curved, distance-parametrized spine sized dynamically to fit the initial chain (up to 60 ★3 pods).
+    this.trail.reset(this.headX, this.headY, this.headAngle);
     const initChain = initial.slice(0, MAX_SEGMENTS);
-    let initChainLen = this.headRadius + 320;
-    for (let i = 0; i < initChain.length; i += 1) {
-      initChainLen += TIER_RADIUS[initChain[i].tier] * 2 + JOINT_GAP;
-    }
-    const maxLength = Math.max(MIN_TRAIL_DIST, initChainLen);
-    this.totalDist = Math.ceil(maxLength / TRAIL_STEP) * TRAIL_STEP;
-    this.trail = [{ x: this.headX, y: this.headY, dist: this.totalDist }];
-    let x = this.headX, y = this.headY;
-    for (let d = TRAIL_STEP; d <= this.totalDist; d += TRAIL_STEP) {
-      const angle = this.headAngle - 0.81 * (1 - Math.cos(d / 79));
-      x -= Math.cos(angle) * TRAIL_STEP;
-      y -= Math.sin(angle) * TRAIL_STEP;
-      this.trail.push({ x, y, dist: this.totalDist - d });
-    }
-    this.trail.reverse();
     this.segments = initChain.map((seed, idx) => this.createSegment(seed.color, seed.tier, idx));
+    this.chainChanged();
     this.positionSegmentsAlongTrail();
+  }
+
+  private syncHeadHealth(): void {
+    this.headBaseHp = computeHeadBaseHp(this.segments, this.detached?.segment);
+    const next = Math.round(this.headBaseHp * this.armorHpMult * SERPENTS[this.activeSerpent].headHpMult);
+    if (next !== this.headCoreMaxHp) {
+      this.headCoreHp = (this.headCoreHp / this.headCoreMaxHp) * next;
+      this.headCoreMaxHp = next;
+    }
+  }
+
+  private chainChanged(): void {
+    this.hints.chainChanged();
+    this.syncHeadHealth();
   }
 
   activateBoost(): boolean {
@@ -128,19 +145,22 @@ export class SerpentSystem {
 
   update(dt: number, input?: SteeringInput, theme: ThemeId = 'industrial'): void {
     if (dt <= 0) return;
-    this.elapsed += dt;
+    this.combatTime += dt;
+    this.overdriveTimer = tickTimer(this.overdriveTimer, dt);
+    this.reviveGrace = tickTimer(this.reviveGrace, dt);
+    const profile = SERPENTS[this.activeSerpent];
     if (this.forgeShieldCooldown > 0) this.forgeShieldCooldown = Math.max(0, this.forgeShieldCooldown - dt);
     if (this.boostTimer > 0) this.boostTimer = Math.max(0, this.boostTimer - dt);
     if (this.boostCooldown > 0) this.boostCooldown = Math.max(0, this.boostCooldown - dt);
     if (this.headBiteTimer > 0) this.headBiteTimer = Math.max(0, this.headBiteTimer - dt);
-    if (this.headRepairLock > 0) this.headRepairLock = Math.max(0, this.headRepairLock - dt);
+    if (this.headRepairLock > 0) this.headRepairLock = tickTimer(this.headRepairLock, dt);
     if (this.headShieldTimer > 0) {
       this.headShieldTimer = Math.max(0, this.headShieldTimer - dt);
       if (this.headShieldTimer === 0) this.headShieldHp = 0;
     }
 
     const laneMult = isOnBoostLane(theme, this.headX, this.headY) ? CYBER_BOOST_MULTIPLIER : 1;
-    const speed = (this.isBoosting ? 290 : 178) * laneMult;
+    const speed = (this.isBoosting ? 290 : 178) * laneMult * profile.speedMult;
     let desiredAngle = this.headAngle;
     if (input?.steerTarget) {
       const dx = input.steerTarget.x - this.headX;
@@ -150,9 +170,9 @@ export class SerpentSystem {
       desiredAngle = Math.atan2(input.steerDir.y, input.steerDir.x);
     } else if (input?.autoTarget) {
       const base = Math.atan2(input.autoTarget.y - this.headY, input.autoTarget.x - this.headX);
-      desiredAngle = base + Math.sin(this.elapsed * 2.1) * 0.24;
+      desiredAngle = base + Math.sin(this.combatTime * 2.1) * 0.24;
     } else {
-      desiredAngle = this.headAngle + Math.sin(this.elapsed * 1.4) * 0.35 * dt;
+      desiredAngle = this.headAngle + Math.sin(this.combatTime * 1.4) * 0.35 * dt;
     }
 
     // Gentle wall steering near city perimeter
@@ -162,35 +182,23 @@ export class SerpentSystem {
       desiredAngle = Math.atan2(WORLD_HEIGHT * 0.5 - this.headY, WORLD_WIDTH * 0.5 - this.headX);
     }
 
-    const turnRate = this.isBoosting ? 4.8 : 4.1;
+    const turnRate = (this.isBoosting ? 4.8 : 4.1) * profile.turnRateMult;
     const diff = this.shortestAngle(this.headAngle, desiredAngle);
     this.headAngle += clamp(diff, -turnRate * dt, turnRate * dt);
 
-    const prevX = this.headX;
-    const prevY = this.headY;
     this.headX = clamp(this.headX + Math.cos(this.headAngle) * speed * dt, CITY_BOUNDS.left + 32, CITY_BOUNDS.right - 32);
     this.headY = clamp(this.headY + Math.sin(this.headAngle) * speed * dt, CITY_BOUNDS.top + 32, CITY_BOUNDS.bottom - 32);
-    const stepDist = Math.hypot(this.headX - prevX, this.headY - prevY);
 
     const targetJaw = this.headBreathActive > 0
-      ? 0.96 + Math.sin(this.elapsed * 38) * 0.08
+      ? 0.96 + Math.sin(this.combatTime * 38) * 0.08
       : this.headBreathCharge > 0
         ? 0.82
         : this.headBiteTimer > 0
           ? (this.headBiteTimer > 0.09 ? 0.72 : 0.0)
-          : 0.1 + Math.sin(this.elapsed * 4.5) * 0.05;
+          : 0.1 + Math.sin(this.combatTime * 4.5) * 0.05;
     this.headJawOpen += (targetJaw - this.headJawOpen) * Math.min(1, dt * 20);
 
-    // Distance-sampled smooth articulated trail!
-    if (stepDist > 0.01) {
-      this.totalDist += stepDist;
-      const last = this.trail[this.trail.length - 1];
-      if (!last || this.totalDist - last.dist >= TRAIL_STEP) {
-        this.trail.push({ x: this.headX, y: this.headY, dist: this.totalDist });
-        const minDist = this.totalDist - this.getRequiredTrailDist();
-        while (this.trail.length > 2 && this.trail[1].dist < minDist) this.trail.shift();
-      }
-    }
+    this.trail.advance(this.headX, this.headY);
     this.positionSegmentsAlongTrail();
 
     for (let i = 0; i < this.segments.length; i += 1) {
@@ -199,7 +207,7 @@ export class SerpentSystem {
       seg.mergeFlash = Math.max(0, seg.mergeFlash - dt);
       seg.spawnAnim = Math.max(0, seg.spawnAnim - dt * 2.5);
       seg.hurtFlash = Math.max(0, seg.hurtFlash - dt);
-      if (seg.repairLock && seg.repairLock > 0) seg.repairLock = Math.max(0, seg.repairLock - dt);
+      if (seg.repairLock && seg.repairLock > 0) seg.repairLock = tickTimer(seg.repairLock, dt);
       if (seg.markedTimer && seg.markedTimer > 0) {
         seg.markedTimer = Math.max(0, seg.markedTimer - dt);
         if (seg.markedTimer === 0) seg.markedByEnemyId = undefined;
@@ -207,11 +215,13 @@ export class SerpentSystem {
       if (seg.markImmunity && seg.markImmunity > 0) seg.markImmunity = Math.max(0, seg.markImmunity - dt);
       if (seg.shieldTimer > 0) {
         seg.shieldTimer = Math.max(0, seg.shieldTimer - dt);
-        if (seg.shieldTimer === 0) seg.shieldHp = 0;
+        if (seg.shieldTimer === 0) { seg.shieldHp = 0; seg.blueShieldCapacity = undefined; }
       }
-      seg.fireCooldown = Math.max(0, seg.fireCooldown - dt);
+      // Carry sub-frame overshoot into the next salvo without banking idle time.
+      seg.fireCooldown = seg.fireCooldown > 0 ? seg.fireCooldown - dt : 0;
+      if (Math.abs(seg.fireCooldown) < 1e-9) seg.fireCooldown = 0;
       if (seg.fireCooldown > 0.35) {
-        const patrol = seg.angle + Math.sin(this.elapsed * 1.8 + i * 1.3) * 0.55;
+        const patrol = seg.angle + Math.sin(this.combatTime * 1.8 + i * 1.3) * 0.55;
         seg.turretAngle += this.shortestAngle(seg.turretAngle, patrol) * Math.min(1, dt * 3);
       }
     }
@@ -219,15 +229,19 @@ export class SerpentSystem {
 
   setArmorMultiplier(mult: number): void {
     this.armorHpMult = Math.max(1, mult);
+    this.syncHeadHealth();
   }
 
   /** Samples world coordinates & forward tangent along the serpent's curved spine at `distance` behind the head. */
   sampleSpine(distance: number): { x: number; y: number; angle: number; distance: number } {
-    const d = this.totalDist - Math.max(0, distance);
-    const p = this.sampleTrail(d);
-    const a = this.sampleTrail(d + 7);
-    const b = this.sampleTrail(d - 7);
-    return { x: p.x, y: p.y, angle: Math.atan2(a.y - b.y, a.x - b.x), distance };
+    const p = this.trail.sample(distance);
+    return { x: p.x, y: p.y, angle: this.spineAngle(distance), distance };
+  }
+
+  private spineAngle(distance: number): number {
+    const a = this.trail.sample(distance - 7, this.ahead);
+    const b = this.trail.sample(distance + 7, this.behind);
+    return Math.atan2(a.y - b.y, a.x - b.x);
   }
 
   getSegmentSpineDistance(segmentId: number): number | undefined {
@@ -247,7 +261,7 @@ export class SerpentSystem {
 
   /** Advances critically damped physical spine parting using UNSCALED real dt (~120ms snappy even in slow-mo!). */
   updateParting(realDt: number): void {
-    if (realDt <= 0) return;
+    if (realDt <= 0 || (this.partingTargetPx === 0 && this.partingOpenPx === 0)) return;
     const dt = Math.min(0.05, realDt);
     const omega = this.partingTargetPx > this.partingOpenPx ? 40 : 34;
     const y = this.partingOpenPx - this.partingTargetPx;
@@ -282,17 +296,25 @@ export class SerpentSystem {
 
   private lastTailDist = 0;
 
-  private getRequiredTrailDist(): number {
-    let chainLen = this.headRadius + 240;
-    for (let i = 0; i < this.segments.length; i += 1) {
-      chainLen += this.segments[i].radius * 2 + JOINT_GAP;
+  /** Feed the live joints a travelling wave contained between the title and launch controls. */
+  poseShowcase(time: number): void {
+    this.combatTime = time;
+    this.headX = WORLD_WIDTH / 2 + 272;
+    const phase = time * 1.65;
+    for (let d = 672; d >= 0; d -= 8) {
+      this.headY = WORLD_HEIGHT / 2 + 51 * Math.sin(phase - d / 88);
+      this.trail.advance(this.headX - d, this.headY);
     }
-    return Math.max(MIN_TRAIL_DIST, chainLen + 650);
+    this.headAngle = Math.atan(51 / 88 * Math.cos(phase));
+    this.positionSegmentsAlongTrail();
+    for (const s of this.segments) {
+      s.spawnAnim = 0;
+      s.turretAngle = s.angle + 0.85 * Math.sin(phase + s.id);
+    }
   }
 
   private positionSegmentsAlongTrail(): void {
-    this.baseDistances = [];
-    this.currentDistances = [];
+    this.baseDistances.length = this.currentDistances.length = 0;
     let accDist = 0;
     let prevR = this.headRadius;
     for (let i = 0; i < this.segments.length; i += 1) {
@@ -317,10 +339,8 @@ export class SerpentSystem {
         }
       }
       this.currentDistances.push(d);
-      const pose = this.sampleSpine(d);
-      seg.x = pose.x;
-      seg.y = pose.y;
-      seg.angle = pose.angle;
+      this.trail.sample(d, seg);
+      seg.angle = this.spineAngle(d);
     }
     const lastD = this.currentDistances[this.currentDistances.length - 1] ?? 0;
     this.lastTailDist = lastD + prevR;
@@ -338,39 +358,21 @@ export class SerpentSystem {
     const out: Array<{ x: number; y: number; angle: number; radius: number }> = [];
     for (let i = 0; i < offsets.length; i += 1) {
       const o = offsets[i];
-      const d = this.totalDist - (this.lastTailDist + o.extra);
-      const pos = this.sampleTrail(d);
-      const ahead = this.sampleTrail(d + 14);
+      const d = this.lastTailDist + o.extra;
+      const pos = this.trail.sample(d);
+      const ahead = this.trail.sample(d - 14);
       const baseAngle = Math.atan2(ahead.y - pos.y, ahead.x - pos.x);
-      const sway = Math.sin(this.elapsed * wagFreq - i * 1.1) * o.sway * wagAmp;
+      const sway = Math.sin(this.combatTime * wagFreq - i * 1.1) * o.sway * wagAmp;
       const nx = -Math.sin(baseAngle);
       const ny = Math.cos(baseAngle);
       out.push({
         x: pos.x + nx * sway,
         y: pos.y + ny * sway,
-        angle: baseAngle + Math.cos(this.elapsed * wagFreq - i * 1.1) * 0.1 * wagAmp,
+        angle: baseAngle + Math.cos(this.combatTime * wagFreq - i * 1.1) * 0.1 * wagAmp,
         radius: o.radius,
       });
     }
     return out;
-  }
-
-  private sampleTrail(targetDist: number): { x: number; y: number } {
-    const t = this.trail;
-    if (t.length === 0) return { x: this.headX, y: this.headY };
-    if (targetDist >= t[t.length - 1].dist) return { x: this.headX, y: this.headY };
-    if (targetDist <= t[0].dist) return { x: t[0].x, y: t[0].y };
-    let lo = 0;
-    let hi = t.length - 1;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >> 1;
-      if (t[mid].dist <= targetDist) lo = mid;
-      else hi = mid;
-    }
-    const a = t[lo];
-    const b = t[hi];
-    const r = (targetDist - a.dist) / Math.max(0.001, b.dist - a.dist);
-    return { x: a.x + (b.x - a.x) * r, y: a.y + (b.y - a.y) * r };
   }
 
   findSegmentAt(worldX: number, worldY: number, hitRadius = 46): { segment: SerpentSegment; index: number } | null {
@@ -387,34 +389,38 @@ export class SerpentSystem {
   }
 
   getGapPose(index: number, useParted = false): { x: number; y: number; angle: number; distance: number } {
+    return this.sampleSpine(this.gapDistance(index, useParted));
+  }
+
+  private gapDistance(index: number, useParted = false): number {
     const clamped = clamp(index, 0, this.segments.length);
     const dists = useParted ? this.currentDistances : this.baseDistances;
     if (this.segments.length === 0) {
-      return this.sampleSpine(this.headRadius + TIER_RADIUS[1] + JOINT_GAP);
+      return this.headRadius + TIER_RADIUS[1] + JOINT_GAP;
     }
     if (clamped === 0) {
       const firstD = dists[0] ?? (this.headRadius + this.segments[0].radius + JOINT_GAP);
-      return this.sampleSpine((this.headRadius * 0.5 + firstD) * 0.5);
+      return (this.headRadius * 0.5 + firstD) * 0.5;
     }
     if (clamped >= this.segments.length) {
       const lastIdx = this.segments.length - 1;
       const lastD = dists[lastIdx] ?? (this.headRadius + TIER_RADIUS[1]);
-      return this.sampleSpine(lastD + this.segments[lastIdx].radius * 1.65);
+      return lastD + this.segments[lastIdx].radius * 1.65;
     }
     const prevD = dists[clamped - 1] ?? 0;
     const nextD = dists[clamped] ?? prevD + 38;
-    return this.sampleSpine((prevD + nextD) * 0.5);
+    return (prevD + nextD) * 0.5;
   }
 
   getGapPoint(index: number): { x: number; y: number } {
-    const p = this.getGapPose(index, false);
-    return { x: p.x, y: p.y };
+    return this.trail.sample(this.gapDistance(index));
   }
 
   detachSegment(index: number): SerpentSegment | null {
     if (this.detached || !Number.isInteger(index) || index < 0 || index >= this.segments.length) return null;
     const [seg] = this.segments.splice(index, 1);
     this.detached = { segment: seg, originalIndex: index };
+    this.chainChanged();
     this.positionSegmentsAlongTrail();
     return seg;
   }
@@ -424,6 +430,7 @@ export class SerpentSystem {
     const { segment, originalIndex } = this.detached;
     this.segments.splice(clamp(originalIndex, 0, this.segments.length), 0, segment);
     this.detached = null;
+    this.chainChanged();
     this.positionSegmentsAlongTrail();
   }
 
@@ -462,7 +469,7 @@ export class SerpentSystem {
     let best: number | null = null;
     let bestScore = magnetRadius;
     for (let i = 0; i <= this.segments.length; i += 1) {
-      const a = this.getGapPose(i, false);
+      const a = this.trail.sample(this.gapDistance(i), this.ahead);
       const d = Math.hypot(worldX - a.x, worldY - a.y);
       if (d > magnetRadius) continue;
       // 12px hysteresis keeps the active parted gap rock-solid without flickering between neighbors!
@@ -476,64 +483,8 @@ export class SerpentSystem {
   evaluateGapPreview(gap: number, color: CoreColor, tier: CoreTier, excludeSegmentId?: number): MergePreview | null {
     const useParted = this.partingGapIndex === gap && this.partingOpenPx > 1;
     const pt = this.getGapPose(gap, useParted);
-    const excluded = this.segments.findIndex((s) => s.id === excludeSegmentId);
-    const insertIndex = excluded >= 0 && excluded < gap ? gap - 1 : gap;
-    const sim: Array<SegmentSeed & { id?: number }> = this.segments
-      .filter((_, i) => i !== excluded)
-      .map((s) => ({ color: s.color, tier: s.tier, id: s.id }));
-    sim.splice(insertIndex, 0, { color, tier, id: undefined });
-
-    let depth = 0;
-    let result: SegmentSeed = { color, tier };
-    let kind: MergePreview['kind'] = 'insert';
-    let firstStepParticipantIds: number[] = [];
-    const baseSpec = getWeaponSpec(color, tier);
-    let label = excludeSegmentId === undefined
-      ? `接入 · ${baseSpec.name}`
-      : `移位 · ${baseSpec.name}`;
-    let detail = excludeSegmentId === undefined ? baseSpec.tagline : '调整蛇身火力站位';
-    // Clarify immediately if placed beside same-color core of different star tier or max ★3!
-    const leftNbr = sim[insertIndex - 1];
-    const rightNbr = sim[insertIndex + 1];
-    const diffTierSameColor = [leftNbr, rightNbr].find((n) => n && n.color === color && n.tier !== tier);
-    if (tier === 3 && ((leftNbr?.color === color && leftNbr.tier === 3) || (rightNbr?.color === color && rightNbr.tier === 3))) {
-      detail = '已达最高星级 ★3，无法继续升星';
-    } else if (diffTierSameColor) {
-      detail = `同色需同星级才可三合一（当前 ★${tier} vs 相邻 ★${diffTierSameColor.tier}）`;
-    }
-    for (let step = this.nextMerge(sim); step; step = this.nextMerge(sim)) {
-      if (depth === 0) {
-        firstStepParticipantIds = sim
-          .slice(step.index, step.index + step.count)
-          .map((item) => item.id)
-          .filter((id): id is number => typeof id === 'number');
-      }
-      sim.splice(step.index, step.count, step);
-      result = step;
-      depth += 1;
-      const spec = getWeaponSpec(step.color, step.tier);
-      if (step.count === 3) {
-        kind = 'upgrade';
-        label = `${spec.colorLabel}×3 → ★${step.tier} ${spec.name}!`;
-        detail = step.tier === 3 ? '火力 ×10.7 · 终极重甲' : '火力 ×3.2 · 装甲翻倍';
-      } else {
-        kind = 'mix';
-        label = `${spec.recipeText} → ${spec.colorLabel}·${spec.name}!`;
-        detail = spec.tagline;
-      }
-    }
-    if (sim.length > MAX_SEGMENTS) return null;
-    if (depth > 1) {
-      const finalSpec = getWeaponSpec(result.color, result.tier);
-      kind = 'chain';
-      label = `连锁 ×${depth} → ★${result.tier} ${finalSpec.name}!`;
-      detail = `多段进化 · ${finalSpec.tagline}`;
-    }
-    return {
-      insertIndex, kind, resultColor: result.color, resultTier: result.tier,
-      label, detail, worldX: pt.x, worldY: pt.y, spineAngle: pt.angle,
-      participantIds: firstStepParticipantIds,
-    };
+    const hint = this.hints.preview(this.segments, gap, color, tier, this.colorMixUnlocked, excludeSegmentId, this.activeSerpent);
+    return hint ? { ...hint, worldX: pt.x, worldY: pt.y, spineAngle: pt.angle } : null;
   }
 
   previewInsertion(
@@ -546,46 +497,69 @@ export class SerpentSystem {
     preferredGap?: number | null,
   ): MergePreview | null {
     // Rank all in-range gaps with strong magnetic affinity toward triple-upgrade / chain slots!
-    const candidates: Array<{ preview: MergePreview; score: number }> = [];
+    let bestGap = -1;
+    let bestScore = Infinity;
     for (let i = 0; i <= this.segments.length; i += 1) {
-      const a = this.getGapPose(i, false);
+      const a = this.trail.sample(this.gapDistance(i), this.ahead);
       const d = Math.hypot(worldX - a.x, worldY - a.y);
       if (d > magnetRadius) continue;
-      const preview = this.evaluateGapPreview(i, color, tier, excludeSegmentId);
+      const preview = this.hints.preview(this.segments, i, color, tier, this.colorMixUnlocked, excludeSegmentId, this.activeSerpent);
       if (!preview) continue;
       const priorityBonus = preview.kind === 'chain' ? 75 : preview.kind === 'upgrade' ? 62 : 0;
       const hystBonus = i === preferredGap ? 14 : 0;
-      candidates.push({ preview, score: d - priorityBonus - hystBonus });
+      const score = d - priorityBonus - hystBonus;
+      if (score < bestScore) { bestGap = i; bestScore = score; }
     }
-    candidates.sort((a, b) => a.score - b.score);
-    return candidates[0]?.preview ?? null;
+    return bestGap < 0 ? null : this.evaluateGapPreview(bestGap, color, tier, excludeSegmentId);
   }
 
   /** Finds the best far-range recommended target slot (prioritizes chain/upgrade/mix over plain insert). */
   findRecommendedGuide(worldX: number, worldY: number, color: CoreColor, tier: CoreTier, maxRadius: number): MergePreview | null {
-    let best: MergePreview | null = null;
+    let bestGap = -1;
     let bestScore = -Infinity;
     const priority: Record<MergePreview['kind'], number> = { chain: 4000, upgrade: 3000, mix: 2000, insert: 1000 };
     for (let i = 0; i <= this.segments.length; i += 1) {
-      const pt = this.getGapPoint(i);
+      const pt = this.trail.sample(this.gapDistance(i), this.ahead);
       const dist = Math.hypot(worldX - pt.x, worldY - pt.y);
       if (dist > maxRadius) continue;
-      const preview = this.evaluateGapPreview(i, color, tier);
+      const preview = this.hints.preview(this.segments, i, color, tier, this.colorMixUnlocked, undefined, this.activeSerpent);
       if (!preview) continue;
       const score = priority[preview.kind] - dist;
       if (score > bestScore) {
         bestScore = score;
-        best = preview;
+        bestGap = i;
       }
+    }
+    return bestGap < 0 ? null : this.evaluateGapPreview(bestGap, color, tier);
+  }
+
+  /** Scan from the tail so ties preserve the existing frontline. Never trade rank for proximity. */
+  findBestAutoDockSlot(color: CoreColor, tier: CoreTier, policy: QuickDockPolicy = 'expand'): number | null {
+    let best: number | null = null;
+    let bestRank = 0;
+    for (let i = this.segments.length; i >= 0; i--) {
+      const hint = this.hints.preview(this.segments, i, color, tier, this.colorMixUnlocked, undefined, this.activeSerpent);
+      if (!hint || (hint.hasMix && policy !== 'free_mix')) continue;
+      if (hint.reachesThree) return i;
+      let rank = 1;
+      if (hint.hasTriple && hint.kind === 'chain') rank = 6;
+      else if (hint.hasTriple) {
+        const rescue = this.segments.some(s => s.hp < s.maxHp * 0.4 && hint.participantIds?.includes(s.id));
+        rank = rescue ? 5 : 4;
+      } else if (hint.hasMix) rank = 3;
+      else if (policy === 'merge') {
+        // On an otherwise safe insert, build a pair for the next upgrade.
+        const matches = (seg?: SerpentSegment) => seg?.color === color && seg.tier === tier;
+        if (matches(this.segments[i - 1]) || matches(this.segments[i])) rank = 2;
+      } else if (color === 'orange' || color === 'green' || color === 'purple') rank = 2;
+      if (rank > bestRank) { bestRank = rank; best = i; }
     }
     return best;
   }
 
   insertCore(index: number, color: CoreColor, tier: CoreTier, worldX = this.headX, worldY = this.headY): InsertResult {
-    if (this.segments.length >= MAX_SEGMENTS) {
-      const sim = this.segments.map((s) => ({ color: s.color, tier: s.tier }));
-      sim.splice(clamp(index, 0, sim.length), 0, { color, tier });
-      if (!this.nextMerge(sim)) return { index: -1, merged: 0, mixed: 0, chainDepth: 0 };
+    if (this.segments.length >= MAX_SEGMENTS && !this.evaluateGapPreview(clamp(index, 0, MAX_SEGMENTS), color, tier)) {
+      return { index: -1, merged: 0, mixed: 0, chainDepth: 0 };
     }
     const idx = clamp(index, 0, this.segments.length);
     const seg = this.createSegment(color, tier, idx);
@@ -615,7 +589,7 @@ export class SerpentSystem {
     let chainDepth = 0;
     let lastIndex = -1;
     let forgeShieldApplied = false;
-    for (let step = this.nextMerge(this.segments); step; step = this.nextMerge(this.segments)) {
+    for (let step = findNextMerge(this.segments, this.colorMixUnlocked); step; step = findNextMerge(this.segments, this.colorMixUnlocked)) {
       const consumed = this.segments.slice(step.index, step.index + step.count);
       const participants = consumed.map((s, offset) => {
         const d = this.currentDistances[step.index + offset] ?? (this.headRadius + (step.index + offset + 1) * 39);
@@ -661,50 +635,22 @@ export class SerpentSystem {
         });
       }
     }
+    this.chainChanged();
     return { index: lastIndex, merged, mixed, chainDepth };
   }
 
-  /** Returns primary colors that can form a legal adjacent triple/chain merge at the given tier (prioritizing damaged cores!). */
-  findLegalTripleColors(tier: 1 | 2): { damagedTriples: PrimaryColor[]; triples: PrimaryColor[]; mixes: PrimaryColor[] } {
-    const primaries: PrimaryColor[] = ['red', 'yellow', 'blue'];
-    const damagedTriples: PrimaryColor[] = [];
-    const triples: PrimaryColor[] = [];
-    const mixes: PrimaryColor[] = [];
-
-    for (const color of primaries) {
-      let hasDamagedTriple = false;
-      let hasTriple = false;
-      let hasMix = false;
-      for (let gap = 0; gap <= this.segments.length; gap += 1) {
-        const preview = this.evaluateGapPreview(gap, color, tier);
-        if (!preview) continue;
-        if (preview.kind === 'upgrade' || preview.kind === 'chain') {
-          hasTriple = true;
-          const partIds = preview.participantIds ?? [];
-          if (partIds.some((id) => {
-            const seg = this.segments.find((s) => s.id === id);
-            return seg ? seg.hp / Math.max(1, seg.maxHp) < 0.72 : false;
-          })) {
-            hasDamagedTriple = true;
-          }
-        } else if (preview.kind === 'mix') {
-          hasMix = true;
-        }
-      }
-      if (hasDamagedTriple) damagedTriples.push(color);
-      else if (hasTriple) triples.push(color);
-      else if (hasMix) mixes.push(color);
-    }
-    return { damagedTriples, triples, mixes };
+  /** Returns colors that can form a legal adjacent triple/chain merge at the given tier (prioritizing damaged cores!). */
+  findLegalTripleColors(tier: 1 | 2): { damagedTriples: CoreColor[]; triples: CoreColor[]; mixes: CoreColor[] } {
+    return this.hints.legalColors(this.segments, tier, this.colorMixUnlocked);
   }
 
   damageSegment(segmentId: number, amount: number, shieldBreak = 1, shieldPierce = 0): boolean {
-    if (import.meta.env.DEV && this.devInvincible) return false;
+    if (this.reviveGrace > 0 || (import.meta.env.DEV && this.devInvincible)) return false;
     const idx = this.segments.findIndex((s) => s.id === segmentId);
     if (idx < 0 || amount <= 0) return false;
     const seg = this.segments[idx];
     const hist = seg.damageHistory ?? (seg.damageHistory = []);
-    const cappedAmount = capIncomingDamage(amount, seg.maxHp, this.elapsed, hist);
+    const cappedAmount = capIncomingDamage(amount, TIER_SEGMENT_HP[seg.tier], this.combatTime, hist);
     if (cappedAmount <= 0) return false;
     const activeShield = seg.shieldTimer > 0 ? seg.shieldHp : 0;
     const { shieldLoss, hpDamage } = computeShieldDamage(cappedAmount, activeShield, shieldBreak, shieldPierce);
@@ -713,11 +659,14 @@ export class SerpentSystem {
       if (seg.shieldHp <= 0.01) {
         seg.shieldHp = 0;
         seg.shieldTimer = 0;
-        this.events?.emit('segment:shield_break', { id: seg.id, x: seg.x, y: seg.y });
+        const blueCapacity = seg.blueShieldCapacity;
+        seg.blueShieldCapacity = undefined;
+        this.events?.emit('segment:shield_break', { id: seg.id, x: seg.x, y: seg.y, blueCapacity });
       }
     }
     if (hpDamage <= 0) { seg.hurtFlash = 0.08; return false; }
     seg.hp = Math.max(0, seg.hp - hpDamage);
+    this.hints.damageChanged();
     seg.hurtFlash = 0.16;
     if (seg.hp > 0) return false;
     this.segments.splice(idx, 1);
@@ -727,10 +676,10 @@ export class SerpentSystem {
     return true;
   }
 
-  healLowest(amount: number, count: number): Array<{ x: number; y: number }> {
+  healLowest(amount: number, count: number, bioArmor = false): Array<{ x: number; y: number }> {
     const out: Array<{ x: number; y: number }> = [];
     const list: Array<{ ratio: number; apply: () => void; x: number; y: number }> = [];
-    if (this.headCoreHp < this.headCoreMaxHp && this.headRepairLock <= 0) {
+    if (this.headCoreHp > 0 && this.headCoreHp < this.headCoreMaxHp && this.headRepairLock <= 0) {
       list.push({
         ratio: this.headCoreHp / Math.max(1, this.headCoreMaxHp),
         x: this.headX, y: this.headY,
@@ -738,21 +687,39 @@ export class SerpentSystem {
           const actual = Math.min(this.headCoreMaxHp - this.headCoreHp, amount);
           if (actual <= 0) return;
           this.headCoreHp += actual;
-          this.headRepairLock = 0.9;
+          this.headRepairLock = 0.50;
+          if (bioArmor) {
+            const green = SERPENTS.alien.green;
+            const excess = Math.min((amount - actual) * green.conversion, this.headCoreMaxHp * green.maxRatio);
+            if (excess > this.headShieldHp) {
+              this.headShieldHp = excess;
+              this.headShieldTimer = green.seconds;
+            }
+          }
           this.events?.emit('segment:healed', { id: 0, amount: actual, hp: this.headCoreHp });
         },
       });
     }
     for (const seg of this.segments) {
-      if (seg.hp < seg.maxHp && (!seg.repairLock || seg.repairLock <= 0)) {
+      if ((seg.hp < seg.maxHp || bioArmor) && (!seg.repairLock || seg.repairLock <= 0)) {
         list.push({
           ratio: seg.hp / Math.max(1, seg.maxHp),
           x: seg.x, y: seg.y,
           apply: () => {
             const actual = Math.min(seg.maxHp - seg.hp, amount);
+            if (bioArmor) {
+              const green = SERPENTS.alien.green;
+              const excess = Math.min((amount - actual) * green.conversion, seg.maxHp * green.maxRatio);
+              if (excess > seg.shieldHp) {
+                seg.shieldHp = excess;
+                seg.shieldTimer = green.seconds;
+                seg.blueShieldCapacity = undefined;
+              }
+            }
+            seg.repairLock = 0.75;
             if (actual <= 0) return;
             seg.hp += actual;
-            seg.repairLock = 0.9;
+            this.hints.damageChanged();
             this.events?.emit('segment:healed', { id: seg.id, amount: actual, hp: seg.hp });
           },
         });
@@ -766,13 +733,20 @@ export class SerpentSystem {
     return out;
   }
 
-  healAll(amount: number): void {
-    this.headCoreHp = Math.min(this.headCoreMaxHp, this.headCoreHp + amount);
-    for (const seg of this.segments) seg.hp = Math.min(seg.maxHp, seg.hp + amount);
+  healAll(amount: number, ratio = 0): void {
+    if (this.headCoreHp > 0) {
+      this.headCoreHp = Math.min(this.headCoreMaxHp, this.headCoreHp + amount + this.headCoreMaxHp * ratio);
+    }
+    const heal = (seg: SerpentSegment) => {
+      seg.hp = Math.min(seg.maxHp, seg.hp + amount + seg.maxHp * ratio);
+    };
+    for (const seg of this.segments) heal(seg);
+    if (this.detached) heal(this.detached.segment);
+    this.hints.damageChanged();
   }
 
   /** Weak shields CANNOT extend the timer of an existing stronger shield! */
-  applyShieldAround(sourceIdx: number, shieldHp: number, duration: number, maxTargets: number): Array<{ x: number; y: number }> {
+  applyShieldAround(sourceIdx: number, shieldHp: number, duration: number, maxTargets: number, blue = false): Array<{ x: number; y: number }> {
     const out: Array<{ x: number; y: number }> = [];
     for (const idx of [sourceIdx, sourceIdx - 1, sourceIdx + 1, sourceIdx - 2, sourceIdx + 2]) {
       if (out.length >= maxTargets) break;
@@ -791,6 +765,7 @@ export class SerpentSystem {
       if (shieldHp >= cur) {
         seg.shieldHp = shieldHp;
         seg.shieldTimer = duration;
+        seg.blueShieldCapacity = blue ? shieldHp : undefined;
         out.push({ x: seg.x, y: seg.y });
       }
     }
@@ -820,27 +795,6 @@ export class SerpentSystem {
       hurtFlash: 0,
       damageHistory: [],
     };
-  }
-
-  private isPrimary(c: CoreColor): c is PrimaryColor {
-    return c === 'red' || c === 'yellow' || c === 'blue';
-  }
-
-  private nextMerge(items: readonly SegmentSeed[]): MergeStep | null {
-    for (let i = 0; i + 2 < items.length; i += 1) {
-      const a = items[i]; const b = items[i + 1]; const c = items[i + 2];
-      if (a.color === b.color && b.color === c.color && a.tier === b.tier && b.tier === c.tier && a.tier < 3) {
-        return { index: i, count: 3, color: a.color, tier: a.tier === 1 ? 2 : 3 };
-      }
-    }
-    if (!this.colorMixUnlocked) return null;
-    for (let i = 0; i + 1 < items.length; i += 1) {
-      const a = items[i]; const b = items[i + 1];
-      if (!this.isPrimary(a.color) || !this.isPrimary(b.color) || a.tier !== b.tier) continue;
-      const mixed = mixPrimaryColors(a.color, b.color);
-      if (mixed) return { index: i, count: 2, color: mixed, tier: a.tier, sources: [a.color, b.color] };
-    }
-    return null;
   }
 
   private shortestAngle(from: number, to: number): number {

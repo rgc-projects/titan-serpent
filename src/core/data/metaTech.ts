@@ -1,4 +1,7 @@
+import { getTotalInvestedArmoryValue, type ArmorySave } from './armory';
 import type { MetaLevels, TacticalTech, TechKey, UpgradeKey } from '../types';
+
+export { getTotalInvestedArmoryValue };
 
 export const META_MAX_LEVEL = 8;
 
@@ -148,8 +151,8 @@ export function getCheapestAvailableCoreUpgrade(upgrades: MetaLevels): number | 
   return Number.isFinite(best) ? best : null;
 }
 
-export function getTotalInvestedMetaValue(upgrades: MetaLevels, tech: TacticalTech): number {
-  let sum = 0;
+export function getTotalInvestedMetaValue(upgrades: MetaLevels, tech: TacticalTech, armory?: ArmorySave): number {
+  let sum = getTotalInvestedArmoryValue(armory);
   for (const spec of CORE_UPGRADE_LIST) {
     const lv = Math.max(0, Math.min(spec.maxLevel, upgrades[spec.key] ?? 0));
     for (let i = 1; i <= lv; i += 1) sum += spec.cost(i);

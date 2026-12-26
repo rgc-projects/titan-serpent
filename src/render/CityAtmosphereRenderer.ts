@@ -1,3 +1,4 @@
+import { getBiomeLayout, roadPoint } from '../core/data/biomes';
 import type { GameEngine } from '../core/GameEngine';
 import type { DangerZone } from '../core/types';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
@@ -5,8 +6,167 @@ import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 export class CityAtmosphereRenderer {
   constructor(private readonly ctx: CanvasRenderingContext2D) {}
 
-  renderWorldProps(engine: GameEngine, left: number, right: number, top: number, bottom: number, _nowSec: number): void {
+  renderWorldProps(engine: GameEngine, left: number, right: number, top: number, bottom: number, nowSec: number): void {
+    this.drawLivingBiomeAmbience(engine, left, right, top, bottom, nowSec);
     this.drawCarriers(engine, left, right, top, bottom);
+  }
+
+  /**
+   * Viewport-culled 0-KB living environmental animations across all 3 biomes:
+   * - Earth Harbor: flowing canal water glints, central radar sweep, drifting coastal cloud shadows
+   * - Cyber Skyway: racing cyan/magenta neon data packets along magnetic expressways & rings
+   * - Alien Hive: expanding/popping bioluminescent acid-river bubbles + drifting spore motes
+   */
+  private drawLivingBiomeAmbience(
+    engine: GameEngine,
+    left: number,
+    right: number,
+    top: number,
+    bottom: number,
+    nowSec: number,
+  ): void {
+    const ctx = this.ctx;
+    const theme = engine.trialThemeId ?? engine.themeId;
+    const layout = getBiomeLayout(theme);
+    const inView = (x: number, y: number, pad = 48): boolean =>
+      x >= left - pad && x <= right + pad && y >= top - pad && y <= bottom + pad;
+
+    ctx.save();
+    if (theme === 'industrial') {
+      // 1. Flowing sunlit harbor canal currents & animated water glints
+      ctx.lineCap = 'round';
+      for (let ri = 0; ri < layout.channels.length; ri++) {
+        const route = layout.channels[ri];
+        const spacing = 92;
+        const shift = (nowSec * 46 + ri * 31) % spacing;
+        for (let d = shift; d < route.length; d += spacing) {
+          const laneOff = Math.sin(d * 0.025 + ri * 2.1) * (layout.channelHalf * 0.56);
+          const pt = roadPoint(route, d, laneOff);
+          if (!inView(pt.x, pt.y, 40)) continue;
+          const shimmer = 0.28 + 0.24 * Math.sin(nowSec * 3.4 + d * 0.04);
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate(pt.angle);
+          ctx.strokeStyle = `rgba(186, 236, 255, ${shimmer.toFixed(3)})`;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(-18, 0);
+          ctx.lineTo(18, 0);
+          ctx.stroke();
+          ctx.strokeStyle = `rgba(255, 255, 255, ${(shimmer * 0.72).toFixed(3)})`;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(-6, -2.5);
+          ctx.lineTo(10, -2.5);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 2. Central Harbor Power Hub subtle rotating radar sweep
+      if (inView(1200, 1180, 170)) {
+        const sweep = nowSec * 0.9;
+        ctx.save();
+        ctx.translate(1200, 1180);
+        ctx.rotate(sweep);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.11)';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, 148, -0.34, 0.02);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.42)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(148, 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 3. Soft high-altitude drifting coastal cloud shadow bands (subtle sunlight depth)
+      const cloudSpan = 900;
+      const cloudX = left - 300 + ((nowSec * 22) % cloudSpan);
+      ctx.fillStyle = 'rgba(10, 18, 32, 0.065)';
+      for (let c = -1; c <= 2; c++) {
+        const cx = cloudX + c * cloudSpan;
+        ctx.beginPath();
+        ctx.ellipse(cx, (top + bottom) * 0.5 + (c % 2) * 180, 260, 95, -0.32, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (theme === 'cyber') {
+      // Racing neon cyan & magenta data packets along magnetic highways & orbital rings
+      const routes = [...layout.loops, ...layout.roads];
+      ctx.lineCap = 'round';
+      for (let ri = 0; ri < routes.length; ri++) {
+        const route = routes[ri];
+        const isMagenta = route.loop && ri === 1;
+        const col = isMagenta ? '#ff66d9' : '#5ef2ff';
+        const spacing = route.loop ? 190 : 240;
+        const spd = route.loop ? 165 : 220;
+        const dir = ri % 2 === 0 ? 1 : -1;
+        const shift = (((dir * nowSec * spd) % spacing) + spacing) % spacing;
+        for (let d = shift; d < route.length; d += spacing) {
+          const laneOff = (ri % 2 === 0 ? 1 : -1) * (layout.roadHalf * 0.42);
+          const pt = roadPoint(route, d, laneOff);
+          if (!inView(pt.x, pt.y, 44)) continue;
+          ctx.save();
+          ctx.translate(pt.x, pt.y);
+          ctx.rotate(pt.angle);
+          ctx.strokeStyle = col + '44';
+          ctx.lineWidth = 7;
+          ctx.beginPath(); ctx.moveTo(-24, 0); ctx.lineTo(14, 0); ctx.stroke();
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2.6;
+          ctx.beginPath(); ctx.moveTo(-16, 0); ctx.lineTo(14, 0); ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath(); ctx.arc(14, 0, 2.4, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+        }
+      }
+    } else {
+      // Alien Acid Delta: expanding & popping bioluminescent bubbles + floating spore motes
+      for (let ri = 0; ri < layout.channels.length; ri++) {
+        const route = layout.channels[ri];
+        for (let d = 48; d < route.length; d += 112) {
+          const cycle = (nowSec * 0.55 + d * 0.017 + ri * 0.37) % 1;
+          const off = Math.sin(d * 0.09 + ri) * (layout.channelHalf * 0.52);
+          const pt = roadPoint(route, d, off);
+          if (!inView(pt.x, pt.y, 32)) continue;
+          const rad = 3 + cycle * 14;
+          const alpha = cycle < 0.75 ? 0.55 : (1 - cycle) * 2.2;
+          ctx.strokeStyle = `rgba(142, 255, 214, ${(alpha * 0.85).toFixed(3)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          if (cycle < 0.65) {
+            ctx.fillStyle = `rgba(110, 245, 195, ${(alpha * 0.25).toFixed(3)})`;
+            ctx.fill();
+          }
+        }
+      }
+      // Gently drifting glowing spore motes inside viewport
+      const cell = 220;
+      const sx0 = Math.floor(left / cell) * cell;
+      const sy0 = Math.floor(top / cell) * cell;
+      for (let gx = sx0; gx <= right + cell; gx += cell) {
+        for (let gy = sy0; gy <= bottom + cell; gy += cell) {
+          const hash = Math.abs((gx / cell) * 73 + (gy / cell) * 137);
+          const px = gx + ((hash * 37) % cell) + Math.sin(nowSec * 0.9 + hash) * 22;
+          const py = gy + ((hash * 61) % cell) + Math.cos(nowSec * 0.7 + hash) * 18;
+          if (!inView(px, py, 20)) continue;
+          const pulse = 0.22 + 0.28 * Math.abs(Math.sin(nowSec * 1.8 + hash));
+          ctx.fillStyle = hash % 2 === 0
+            ? `rgba(116, 255, 198, ${pulse.toFixed(3)})`
+            : `rgba(216, 148, 255, ${(pulse * 0.85).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(px, py, 2.2 + (hash % 3), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
   }
 
   /** Ground-level telegraph shadows/zones drawn beneath units */

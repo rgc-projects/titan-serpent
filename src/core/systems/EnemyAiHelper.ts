@@ -203,7 +203,7 @@ export function stepUnitBehavior(
     return false;
   }
 
-  const slow = e.slowTimer > 0 ? 0.5 : 1;
+  const slow = e.slowTimer > 0 ? 0.75 : 1;
   const dx = serpent.headX - e.x;
   const dy = serpent.headY - e.y;
   const dist = Math.max(1, Math.hypot(dx, dy));
@@ -215,7 +215,7 @@ export function stepUnitBehavior(
   const { isOnWater, isOnRoad } = ctx.layout;
   const spec = ENEMY_SPECS[e.kind as NonBossEnemyKind];
   const atk = spec.attack;
-  const swarmDmgFactor = e.swarm ? 0.38 : 1;
+  const swarmDmgFactor = e.swarm ? (e.kind === 'fighter_jet' ? 0.30 : 0.38) : 1;
   const dmgScale = getDifficultyConfig(ctx.district).enemyDmgMult * (e.escortBossId !== undefined ? 0.82 : 1) * swarmDmgFactor;
 
   // Handle pending telegraphed energy beam discharge (0.35s telegraph, aim locks in final 0.15s!)
@@ -242,6 +242,13 @@ export function stepUnitBehavior(
   }
 
   if (e.kind === 'fighter_jet') {
+    if (e.swarm) {
+      e.airAge = (e.airAge ?? 0) + dt;
+      if (e.airAge >= 3.2) {
+        e.retreating = true;
+        return false;
+      }
+    }
     const curAng = e.bodyAngle ?? aimToHead;
     const speed = spec.speed * (e.swarm ? 1.06 : 1) * slow;
     const edgeMargin = 160;
@@ -271,23 +278,43 @@ export function stepUnitBehavior(
 
     if (allowEnemyWeapons) {
       e.fireCooldown -= dt * slow;
-      if (e.fireCooldown <= 0 && dist < spec.range) {
+      const canSwarmFire = !e.swarm || (
+        !ctx.burstRespite
+        && (e.swarmShotsLeft ?? 2) > 0
+      );
+      if (canSwarmFire && e.fireCooldown <= 0 && dist < spec.range) {
         const forwardDot = Math.cos(e.angle) * (dx / dist) + Math.sin(e.angle) * (dy / dist);
         if (forwardDot > 0.45) {
-          const shotDmg = atk.perHitDamage * dmgScale;
-          const sides = e.swarm ? [0] : [-10, 10];
-          for (const side of sides) {
-            const nx = -Math.sin(e.angle) * side;
-            const ny = Math.cos(e.angle) * side;
-            ctx.projectiles.push({
-              id: ctx.allocGameplayId(), fromPlayer: false, color: 'orange', kind: 'enemy_shell',
-              x: e.x + nx + Math.cos(e.angle) * 22, y: e.y + ny + Math.sin(e.angle) * 22,
-              vx: Math.cos(e.angle) * atk.projectileSpeed, vy: Math.sin(e.angle) * atk.projectileSpeed,
-              radius: 5, damage: shotDmg, splashRadius: 0, pierceLeft: 0, ttl: 1.5, maxTtl: 1.5,
-            });
+          let blockedByBudget = false;
+          if (e.swarm) {
+            let swarmShots = 0;
+            let enemyShots = 0;
+            for (const p of ctx.projectiles) {
+              if (!p.fromPlayer) {
+                enemyShots += 1;
+                if (p.swarmAirShot) swarmShots += 1;
+              }
+            }
+            blockedByBudget = swarmShots >= 12 || enemyShots >= 32;
           }
-          e.recoil = 0.8;
-          e.fireCooldown = e.swarm ? atk.cooldown * 1.85 : atk.cooldown;
+          if (!blockedByBudget) {
+            const shotDmg = atk.perHitDamage * dmgScale;
+            const sides = e.swarm ? [0] : [-10, 10];
+            for (const side of sides) {
+              const nx = -Math.sin(e.angle) * side;
+              const ny = Math.cos(e.angle) * side;
+              ctx.projectiles.push({
+                id: ctx.allocGameplayId(), fromPlayer: false, color: 'orange', kind: 'enemy_shell',
+                x: e.x + nx + Math.cos(e.angle) * 22, y: e.y + ny + Math.sin(e.angle) * 22,
+                vx: Math.cos(e.angle) * atk.projectileSpeed, vy: Math.sin(e.angle) * atk.projectileSpeed,
+                radius: 5, damage: shotDmg, splashRadius: 0, pierceLeft: 0, ttl: 1.5, maxTtl: 1.5,
+                swarmAirShot: Boolean(e.swarm),
+              });
+            }
+            if (e.swarm) e.swarmShotsLeft = Math.max(0, (e.swarmShotsLeft ?? 2) - 1);
+            e.recoil = 0.8;
+            e.fireCooldown = e.swarm ? 0.75 : atk.cooldown;
+          }
         }
       }
     }

@@ -1,9 +1,10 @@
+import { selectVisuals, type FrameVisuals } from './VisualBudget';
 import { BIOME_FACTIONS, bossRig, type BiomeFactionProfile } from '../core/data/factions';
+import { getSerpentShortLabel } from '../core/data/serpents';
 import { getThemeProfile, type ThemePalette } from '../core/data/themes';
-import { getWeaponSpec } from '../core/data/weapons';
 import type { GameEngine } from '../core/GameEngine';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
-import type { AirdropCore, Building, CoreColor, CoreGrenade, Enemy, Projectile } from '../core/types';
+import type { AirdropCore, Building, CoreColor, CoreGrenade, Enemy, ThemeId } from '../core/types';
 import { TerrainCache } from './TerrainCache';
 import { GlowBatchRenderer, thrusterAngle } from './GlowBatchRenderer';
 import type { SurfaceFactory } from './offscreen';
@@ -11,7 +12,7 @@ import { BossFormationRenderer } from './BossFormationRenderer';
 import { BossRenderer } from './BossRenderer';
 import { CityAtmosphereRenderer } from './CityAtmosphereRenderer';
 import { EnemyRenderer } from './EnemyRenderer';
-import { CORE_PALETTE, SerpentRenderer } from './SerpentRenderer';
+import { CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey, SerpentRenderer } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { VfxRenderer } from './VfxRenderer';
 
@@ -92,15 +93,15 @@ export class CanvasRenderer {
 
     const shakeX = engine.screenShake > 0 ? Math.sin(nowSec * 67) * engine.screenShake : 0;
     const shakeY = engine.screenShake > 0 ? Math.cos(nowSec * 53) * engine.screenShake : 0;
-    const camLeft = engine.cameraX - w / 2;
-    const camTop = engine.cameraY - h / 2;
-    const camRight = camLeft + w;
-    const camBottom = camTop + h;
+    const zoom = engine.cameraZoom;
+    const { left: camLeft, top: camTop, right: camRight, bottom: camBottom, width, height } = engine.visibleWorldRect;
 
     ctx.save();
-    ctx.translate(w / 2 - engine.cameraX + shakeX, h / 2 - engine.cameraY + shakeY);
+    ctx.translate(w / 2 + shakeX, h / 2 + shakeY);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-engine.cameraX, -engine.cameraY);
 
-    this.terrain.draw(ctx, themeId, camLeft - shakeX, camTop - shakeY, w, h);
+    this.terrain.draw(ctx, themeId, camLeft - shakeX / zoom, camTop - shakeY / zoom, width, height);
 
     this.drawGroundDecals(engine, camLeft, camRight, camTop, camBottom);
 
@@ -131,9 +132,10 @@ export class CanvasRenderer {
 
     this.atmosphere.renderActiveHazards(engine.combat.dangerZones, nowSec);
     this.formationRenderer.render(engine, nowSec);
-    this.vfxRenderer.renderBeams(engine);
-    this.drawProjectiles(engine.combat.projectiles, camLeft, camRight, camTop, camBottom);
-    this.drawCoreGrenades(engine.combat.grenades);
+    const visuals = selectVisuals(engine);
+    this.vfxRenderer.renderBeams(visuals.beams, engine.activeSerpent);
+    this.drawProjectiles(visuals, engine.activeSerpent, camLeft, camRight, camTop, camBottom);
+    this.drawCoreGrenades(engine.combat.grenades, engine.activeSerpent);
 
     // VTOLs, Supersonic Fighter Jets & Sky Helicarrier fly above the armored chain!
     this.enemyRenderer.renderAirUnits(engine.combat.enemies, engine.combat.focusTargetId, camLeft, camRight, camTop, camBottom, nowSec);
@@ -150,7 +152,7 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    this.vfxRenderer.renderBursts(engine, camLeft, camRight, camTop, camBottom);
+    this.vfxRenderer.renderBursts(engine, camLeft, camRight, camTop, camBottom, visuals.dense);
     this.vfxRenderer.renderLoot(engine, nowSec);
 
     // Subtle battlefield micro-dim during upgrade/mix impact so the forged mech pops like a jewel!
@@ -168,22 +170,74 @@ export class CanvasRenderer {
     }
     if (impactDim > 0.01) {
       ctx.fillStyle = `rgba(7, 19, 41, ${impactDim.toFixed(3)})`;
-      ctx.fillRect(camLeft - 32, camTop - 32, w + 64, h + 64);
+      ctx.fillRect(camLeft - 32, camTop - 32, width + 64, height + 64);
     }
 
     this.vfxRenderer.renderRituals(engine, nowSec);
 
-    this.glow.render(engine, nowSec);
+    this.glow.render(engine, nowSec, visuals);
     // Draw battlefield supply pods ABOVE additive battle glow so explosions & shields never swallow them!
-    this.drawAirdrops(engine.airdrops, engine, nowSec);
     this.vfxRenderer.renderLabels(engine);
+    this.drawAirdrops(engine.airdrops, engine, nowSec);
     this.drawTarget(engine, nowSec);
     this.drawDragPreview(engine, nowSec);
 
     ctx.restore();
     // Minimal edge-pinned radar dots ONLY when a supply pod is momentarily off-screen catching up
     this.drawOffscreenAirdropPointers(engine.airdrops, engine, nowSec);
+    if (engine.phase === 'playing') this.drawPoiBeacons(engine, nowSec);
     ctx.restore();
+  }
+
+  private prismRing(radius: number, time: number): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.rotate(time * 1.8);
+    ctx.lineCap = 'round';
+    for (const color of ['#ffb440', '#55ffbe', '#df83ff']) {
+      ctx.rotate(Math.PI * 2 / 3);
+      ctx.beginPath(); ctx.arc(0, 0, radius, 0, 1.89);
+      ctx.lineWidth = 10; ctx.strokeStyle = color + '40'; ctx.stroke();
+      ctx.lineWidth = 3; ctx.strokeStyle = color; ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawPoiBeacons(engine: GameEngine, time: number): void {
+    const { ctx } = this;
+    const cx = engine.viewWidth / 2;
+    const top = engine.viewHeight > engine.viewWidth ? 190 : 118;
+    const cy = (engine.viewHeight + top - 120) / 2;
+    for (const b of engine.combat.buildings) {
+      if (!b.poi || b.destroyed) continue;
+      const p = engine.worldToScreen(b.x, b.y);
+      const dx = p.x - cx, dy = p.y - cy;
+      const ratio = Math.max(Math.abs(dx) / (cx - 34), Math.abs(dy) / (cy - top));
+      if (ratio <= 1) continue;
+      const icon = spriteRegistry.get(`hd_poi_${b.poi}`);
+      if (!icon) continue;
+      const accent = b.poi === 'core_vault' ? '#fde047' : '#dbabff';
+      ctx.save();
+      ctx.translate(cx + dx / ratio, cy + dy / ratio);
+      ctx.beginPath();
+      if (b.poi === 'prism_spire') {
+        ctx.moveTo(0, -24); ctx.lineTo(22, 0); ctx.lineTo(0, 24); ctx.lineTo(-22, 0); ctx.closePath();
+      } else ctx.arc(0, 0, 19 + Math.sin(time * 4 + b.id), 0, Math.PI * 2);
+      ctx.fillStyle = INK;
+      ctx.fill();
+      const prism = ctx.createLinearGradient(-18, -18, 18, 18);
+      prism.addColorStop(0, '#61ffff'); prism.addColorStop(0.5, '#f9a8ff'); prism.addColorStop(1, '#ffcb54');
+      ctx.strokeStyle = b.poi === 'prism_spire' ? prism : accent;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.drawImage(icon, -16, -16, 32, 32);
+      ctx.rotate(Math.atan2(dy, dx));
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.moveTo(31, 0); ctx.lineTo(23, 6); ctx.lineTo(23, -6); ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   private drawGroundDecals(engine: GameEngine, left: number, right: number, top: number, bottom: number): void {
@@ -244,15 +298,15 @@ export class CanvasRenderer {
         spriteKey = 'hd_bldg_reactor';
       }
 
-      const candidate = this.faction.buildingSprites[b.kind];
+      const candidate: `hd_${string}` = b.poi ? `hd_poi_${b.poi}` : this.faction.buildingSprites[b.kind];
       const sp = candidate === 'hd_bldg_skyscraper'
         ? spriteRegistry.get(spriteKey)
         : (spriteRegistry.get(candidate) ?? spriteRegistry.get(spriteKey));
       if (sp) {
         const aspect = sp.width / Math.max(1, sp.height);
-        const drawH = b.h * 1.08;
+        const drawH = (b.poi ? Math.max(b.w, b.h) : b.h) * 1.08;
         const drawW = drawH * aspect;
-        const drawY = -drawH * 0.52;
+        const drawY = -drawH * (b.poi ? 0.5 : 0.52);
         const isCyber = this.faction.projectile.shell === '#28bde7';
         const isAlien = this.faction.projectile.shell === '#b46adf';
 
@@ -276,7 +330,32 @@ export class CanvasRenderer {
         }
 
         // Biome-native living architectural micro-animations (0 extra textures, zero shadowBlur!)
-        if (!isCyber && !isAlien) {
+        if (b.poi) {
+          if (b.poi === 'prism_spire') {
+            this.prismRing(drawH * 0.62, nowSec);
+
+            const gems = ['hd_pod_orange', 'hd_pod_green_repair', 'hd_pod_purple'] as const;
+            gems.forEach((key, i) => {
+              const sprite = spriteRegistry.get(key);
+              const angle = nowSec * 2.3 + i * Math.PI * 2 / 3;
+              if (sprite) ctx.drawImage(sprite, Math.cos(angle) * 21 - 8, drawY + 4 + Math.sin(angle) * 10, 16, 16);
+            });
+          } else if (!b.poiActivated) {
+            const pulse = 0.5 + Math.sin(nowSec * 4) * 0.5;
+            ctx.save();
+            ctx.strokeStyle = '#ffda54'; ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.arc(0, 0, drawH * (0.63 + 0.05 * pulse), 0, Math.PI * 2); ctx.stroke();
+            const x = (((nowSec * 0.6) % 1) - 0.5) * drawW * 1.8;
+            const shine = ctx.createLinearGradient(x - 17, -6, x + 17, 6);
+            shine.addColorStop(0, '#fff6c000'); shine.addColorStop(0.5, '#fff6c09a'); shine.addColorStop(1, '#fff6c000');
+            ctx.fillStyle = shine;
+            ctx.fillRect(-drawW * 0.47, -drawH * 0.47, drawW * 0.94, drawH * 0.94);
+            ctx.restore();
+            const ring = spriteRegistry.get('shield_ring');
+            const size = drawH * (1.14 + Math.sin(nowSec * 3) * 0.04);
+            if (ring) ctx.drawImage(ring, -size / 2, -size / 2, size, size);
+          }
+        } else if (!isCyber && !isAlien) {
           if (b.kind === 'command') {
             // Rotating harbor radar sweep arc atop Command Hub
             ctx.save();
@@ -426,6 +505,20 @@ export class CanvasRenderer {
       ctx.stroke();
     }
 
+    if (b.poi) {
+      const sprite = spriteRegistry.get(`hd_poi_${b.poi}`);
+      if (sprite) {
+        ctx.globalAlpha = 0.68;
+        for (let i = 0; i < 6; i++) {
+          ctx.rotate(1.0472);
+          ctx.drawImage(sprite, (i % 3) * sprite.width / 3, i < 3 ? 0 : sprite.height * 2 / 3,
+            sprite.width / 3, sprite.height / 3, rad * (0.22 + 0.05 * i), -rad * 0.24, rad * 0.43, rad * 0.41);
+        }
+      }
+      ctx.restore();
+      return;
+    }
+
     // 3. Biome-native shattered structural debris (chitin shards / cyber server plates / steel-concrete rubble)
     if (isAlien) {
       // Glowing emerald acid crater pool + shattered obsidian-violet chitin shards
@@ -561,9 +654,9 @@ export class CanvasRenderer {
     ctx.save();
     const hudTopClear = engine.viewHeight > engine.viewWidth ? 186 : 132;
     const headOffset = target.elite ? 58 : target.kind === 'boss' ? 48 : 28;
-    const y = Math.max(engine.cameraY - engine.viewHeight / 2 + hudTopClear, target.y - target.radius - headOffset);
+    const y = Math.max(engine.visibleWorldRect.top + hudTopClear / engine.cameraZoom, target.y - target.radius - headOffset);
     ctx.translate(target.x, y + Math.sin(time * 6) * 5);
-    ctx.textAlign = 'center'; ctx.font = '1000 29px system-ui';
+    ctx.textAlign = 'center'; ctx.font = '900 29px system-ui';
     ctx.lineJoin = 'round'; ctx.strokeStyle = '#fff6df'; ctx.lineWidth = 6; ctx.strokeText('目标', 0, -35);
     ctx.fillStyle = '#df0921'; ctx.fillText('目标', 0, -35);
     ctx.beginPath(); ctx.moveTo(-17, -26); ctx.lineTo(17, -26); ctx.lineTo(0, 1); ctx.closePath();
@@ -580,11 +673,12 @@ export class CanvasRenderer {
     const t2Hints = engine.serpent.findLegalTripleColors(2);
     const tripleT1 = new Set([...t1Hints.damagedTriples, ...t1Hints.triples]);
     const tripleT2 = new Set([...t2Hints.damagedTriples, ...t2Hints.triples]);
+    const badges: { x: number; y: number; w: number }[] = [];
 
+    const skin = engine.activeSerpent;
     for (const d of drops) {
       if (engine.drag?.active && engine.drag.source === 'airdrop' && engine.drag.sourceIndexOrId === d.id) continue;
       const pal = CORE_PALETTE[d.color];
-      const spec = getWeaponSpec(d.color, d.tier);
       const r = d.tier === 2 ? 25 : 22;
       const lifeRatio = Math.max(0, Math.min(1, d.ttl / Math.max(1, d.maxTtl)));
       const age = Math.max(0, d.maxTtl - d.ttl);
@@ -642,38 +736,83 @@ export class CanvasRenderer {
         ctx.restore();
       }
 
-      // Subtle remaining-lifetime progress arc around the supply pod
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.68)';
-      ctx.lineWidth = 4.8;
+      if (d.source === 'spire' || d.color === 'orange' || d.color === 'purple' || d.color === 'green') {
+        this.prismRing(r + 14, nowSec);
+      }
+
+      // 4. Separate outer remaining-lifetime progress arc (never recolors the inner primary color ring!)
+      ctx.strokeStyle = 'rgba(10, 16, 30, 0.72)';
+      ctx.lineWidth = 4.2;
       ctx.beginPath();
-      ctx.arc(0, 0, r + 9, 0, Math.PI * 2);
+      ctx.arc(0, 0, r + 10.5, 0, Math.PI * 2);
       ctx.stroke();
       ctx.strokeStyle = d.phase === 'expiring' ? '#ff5555' : d.golden ? '#ffd84c' : pal.light;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      ctx.arc(0, 0, r + 9, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * lifeRatio);
+      ctx.arc(0, 0, r + 10.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * lifeRatio);
+      ctx.stroke();
+
+      // 5. High-contrast opaque dark disc + permanent saturated primary-color ring (0.1s recognition on any biome!)
+      ctx.fillStyle = 'rgba(8, 13, 25, 0.94)';
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 5.4;
+      ctx.stroke();
+      ctx.strokeStyle = pal.main;
+      ctx.lineWidth = 3.2;
       ctx.stroke();
 
       ctx.save();
       ctx.rotate(thrusterAngle(d, nowSec));
       if (d.phase === 'expiring') ctx.globalAlpha = 0.72 + 0.27 * Math.sin(nowSec * 16);
       for (const x of [-14, 14]) {
-        const length = 20 + Math.sin(nowSec * 35 + x) * 5;
-        ctx.fillStyle = INK; ctx.fillRect(x - 7, 6, 14, 20);
-        ctx.fillStyle = '#abbfda'; ctx.fillRect(x - 5, 13, 10, 10);
+        const length = 18 + Math.sin(nowSec * 35 + x) * 4.5;
+        ctx.fillStyle = INK; ctx.fillRect(x - 6, 8, 12, 16);
+        ctx.fillStyle = skin === 'alien' ? '#6b21a8' : skin === 'cyber' ? '#334155' : '#abbfda';
+        ctx.fillRect(x - 4.5, 13, 9, 9);
         ctx.fillStyle = pal.main;
-        ctx.beginPath(); ctx.moveTo(x - 6, 26); ctx.lineTo(x, 26 + length); ctx.lineTo(x + 6, 26); ctx.fill();
-        ctx.fillStyle = '#fff5bf'; ctx.fillRect(x - 3, 26, 6, 10);
+        ctx.beginPath(); ctx.moveTo(x - 5, 24); ctx.lineTo(x, 24 + length); ctx.lineTo(x + 5, 24); ctx.fill();
+        ctx.fillStyle = '#fff5bf'; ctx.fillRect(x - 2.5, 24, 5, 9);
       }
-      this.drawFloatingCoreOrb(0, 0, r, d.color, d.tier, d.golden);
+      this.drawFloatingCoreOrb(0, 0, r, d.color, d.tier, d.golden, false, skin);
       ctx.restore();
 
-      // Always-upright crisp role badge directly below the supply pod (Missile / Gatling / Shield)
-      const badgeText = d.golden ? `★${d.tier} ${spec.shortLabel}` : spec.shortLabel;
+      // 6. Redundant micro shape tick at top of color ring (triangle=red, twin-bar=yellow, shield-diamond=blue)
+      ctx.save();
+      ctx.translate(0, -(r + 5.5));
+      ctx.fillStyle = pal.light;
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1.6;
+      if (d.color === 'red' || d.color === 'orange') {
+        ctx.beginPath(); ctx.moveTo(0, -5); ctx.lineTo(4.5, 2.5); ctx.lineTo(-4.5, 2.5); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+      } else if (d.color === 'yellow' || d.color === 'green') {
+        ctx.fillRect(-4.5, -2.5, 3, 5.5); ctx.strokeRect(-4.5, -2.5, 3, 5.5);
+        ctx.fillRect(1.5, -2.5, 3, 5.5); ctx.strokeRect(1.5, -2.5, 3, 5.5);
+      } else {
+        ctx.beginPath(); ctx.moveTo(0, -4.5); ctx.lineTo(4.2, 0); ctx.lineTo(0, 4.5); ctx.lineTo(-4.2, 0); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+      }
+      ctx.restore();
+
+      // Always-upright crisp 2-char faction role badge directly below the supply pod!
+      const tag = d.source === 'boss' ? 'BOSS ' : d.source === 'vault' ? '金库 ' : d.source === 'spire' ? '尖塔 ' : '';
+      const shortLabel = getSerpentShortLabel(skin, d.color);
+      const role = tag && drops.length > 4 ? '' : shortLabel;
+      const badgeText = (tag + (d.golden ? `★${d.tier} ` : '') + role).trim();
       ctx.font = '900 13px system-ui, sans-serif';
       const bw = Math.max(44, ctx.measureText(badgeText).width + 14);
       const bx = -bw / 2;
-      const by = r + 14;
+      const offset = [r + 21, -r - 21, r + 7, -r - 7].find(dy => {
+        const y = d.y + dy;
+        return !badges.some(b => Math.abs(b.y - y) < 24 && Math.abs(b.x - d.x) < (b.w + bw) / 2 + 3)
+          && !drops.some(other => d !== other && Math.abs(other.y - y) < 42 && Math.abs(other.x - d.x) < bw / 2 + 26);
+      });
+      if (offset === undefined) { ctx.restore(); continue; }
+      badges.push({ x: d.x, y: d.y + offset, w: bw });
+      const by = offset - 10;
       ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
       ctx.strokeStyle = d.golden || isTripleReady ? '#ffd84c' : pal.light;
       ctx.lineWidth = 2;
@@ -756,25 +895,25 @@ export class CanvasRenderer {
     }
   }
 
-  private drawFloatingCoreOrb(x: number, y: number, r: number, color: CoreColor, tier: 1 | 2 | 3, golden = false): void {
+  private drawFloatingCoreOrb(x: number, y: number, r: number, color: CoreColor, tier: 1 | 2 | 3, golden = false, showStars = true, skin: ThemeId = 'industrial'): void {
     const ctx = this.ctx;
     const pal = CORE_PALETTE[color];
-    const podSp = spriteRegistry.get(POD_SPRITE[color]);
-    const turretKey = TURRET_SPRITE[color];
-    const turretSp = turretKey ? spriteRegistry.get(turretKey) : null;
+    const podSp = spriteRegistry.get(getPodSpriteKey(skin, color)) ?? spriteRegistry.get(POD_SPRITE[color]);
+    const turretKey = getTurretSpriteKey(skin, color);
+    const turretSp = turretKey ? (spriteRegistry.get(turretKey) ?? spriteRegistry.get(TURRET_SPRITE[color]!)) : null;
 
     ctx.save();
     ctx.translate(x, y);
 
-    // Golden or riveted metallic backing frame
-    ctx.fillStyle = golden ? '#facc15' : '#334155';
+    // Golden or faction-matched dark backing frame
+    ctx.fillStyle = golden ? '#facc15' : skin === 'alien' ? '#2e1065' : skin === 'cyber' ? '#0f172a' : '#334155';
     ctx.strokeStyle = INK;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
     for (let i = 0; i < 6; i += 1) {
       const a = (i * Math.PI) / 3 - Math.PI / 6;
-      const px = Math.cos(a) * (r + 5);
-      const py = Math.sin(a) * (r + 5);
+      const px = Math.cos(a) * (r + 3.5);
+      const py = Math.sin(a) * (r + 3.5);
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.closePath();
@@ -782,12 +921,12 @@ export class CanvasRenderer {
     ctx.stroke();
 
     if (podSp) {
-      const podSize = r * 2.25;
+      const podSize = r * (skin === 'industrial' ? 2.25 : 2.32);
       ctx.drawImage(podSp, -podSize / 2, -podSize / 2, podSize, podSize);
       if (turretSp) {
         ctx.save();
         ctx.rotate(-0.62);
-        const ts = r * 2.35;
+        const ts = r * (skin === 'industrial' ? 2.35 : 2.02);
         ctx.drawImage(turretSp, -ts * 0.44, -ts / 2, ts, ts);
         ctx.restore();
       }
@@ -804,7 +943,7 @@ export class CanvasRenderer {
       ctx.stroke();
     }
 
-    if (tier > 1) {
+    if (showStars && tier > 1) {
       ctx.fillStyle = '#ffd84c';
       ctx.strokeStyle = INK;
       ctx.lineWidth = 3.5;
@@ -816,7 +955,7 @@ export class CanvasRenderer {
     ctx.restore();
   }
 
-  private drawProjectiles(projectiles: readonly Projectile[], left: number, right: number, top: number, bottom: number): void {
+  private drawProjectiles({ projectiles, tracers }: FrameVisuals, skin: ThemeId, left: number, right: number, top: number, bottom: number): void {
     const ctx = this.ctx;
     for (const p of projectiles) {
       if (p.x < left - 50 || p.x > right + 50 || p.y < top - 50 || p.y > bottom + 50) continue;
@@ -825,6 +964,16 @@ export class CanvasRenderer {
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(ang + Math.PI / 2);
+
+      const count = tracers.get(p);
+      if (count) {
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, Math.min(92, 42 + count * 9));
+        ctx.strokeStyle = skin === 'cyber' ? '#38e8ff88' : skin === 'alien' ? '#84cc1688' : '#ffa91688';
+        ctx.lineWidth = Math.min(12, 5 + count); ctx.stroke();
+        ctx.strokeStyle = skin === 'cyber' ? '#e0faff' : skin === 'alien' ? '#ecfccb' : '#fff8af';
+        ctx.lineWidth = 3; ctx.stroke();
+      }
 
       // Dense 3+ parallel enemy volleys: crisp dark-outlined AP shells tinted per biome (zero glaring stack!)
       if (!p.fromPlayer && p.denseVolley) {
@@ -862,7 +1011,125 @@ export class CanvasRenderer {
         continue;
       }
 
-      // Luminous glowing trails preserved for ALL player projectiles + enemy single/2-shot ordnance & missiles!
+      // Per-Serpent Procedural 6-Color Player Ordnance (0 KB extra textures, zero shadowBlur!)
+      if (p.fromPlayer && skin !== 'industrial') {
+        if (skin === 'cyber') {
+          if (p.kind === 'shell') {
+            // Cyber Red Twin-Rail Ion Micro-Missile (parallel cyan-crimson energy rails + angular warhead)
+            for (const sx of [-4.2, 4.2]) {
+              const rg = ctx.createLinearGradient(sx, 2, sx, 34);
+              rg.addColorStop(0, 'rgba(56, 232, 255, 0.88)');
+              rg.addColorStop(0.5, 'rgba(239, 68, 68, 0.55)');
+              rg.addColorStop(1, 'rgba(56, 232, 255, 0)');
+              ctx.strokeStyle = rg;
+              ctx.lineWidth = 2.2;
+              ctx.beginPath(); ctx.moveTo(sx, 2); ctx.lineTo(sx, 34); ctx.stroke();
+            }
+            ctx.fillStyle = '#0f172a';
+            ctx.strokeStyle = INK;
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(0, -16); ctx.lineTo(6.5, -2); ctx.lineTo(4.5, 11); ctx.lineTo(0, 8); ctx.lineTo(-4.5, 11); ctx.lineTo(-6.5, -2);
+            ctx.closePath(); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#f87171';
+            ctx.beginPath(); ctx.moveTo(0, -13); ctx.lineTo(3.2, -1); ctx.lineTo(0, 6); ctx.lineTo(-3.2, -1); ctx.closePath(); ctx.fill();
+            ctx.fillStyle = '#e0faff';
+            ctx.beginPath(); ctx.ellipse(0, -5, 1.5, 5, 0, 0, Math.PI * 2); ctx.fill();
+          } else if (p.kind === 'flame') {
+            // Cyber Orange Twin-Layered Plasma Arc Bolt (crisp inner cyan-gold plasma core)
+            const pg = ctx.createLinearGradient(0, -10, 0, 26);
+            pg.addColorStop(0, '#fff7ed'); pg.addColorStop(0.35, '#fb923c'); pg.addColorStop(1, 'rgba(249, 115, 22, 0)');
+            ctx.fillStyle = pg;
+            ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(8, 2); ctx.lineTo(0, 26); ctx.lineTo(-8, 2); ctx.closePath(); ctx.fill();
+            ctx.strokeStyle = '#67e8f9';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(0, -11); ctx.lineTo(3.5, -2); ctx.lineTo(-3.5, 6); ctx.lineTo(0, 15);
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath(); ctx.ellipse(0, -4, 2.6, 5.5, 0, 0, Math.PI * 2); ctx.fill();
+          } else {
+            // Cyber Yellow Razor-Thin Twin-Rail Railgun Needle (parallel precision light tracks!)
+            const lg = ctx.createLinearGradient(0, -14, 0, 26);
+            lg.addColorStop(0, '#ffffff'); lg.addColorStop(0.35, '#fde047'); lg.addColorStop(1, 'rgba(56, 232, 255, 0)');
+            ctx.strokeStyle = 'rgba(56, 232, 255, 0.72)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(-3.2, -4); ctx.lineTo(-3.2, 20);
+            ctx.moveTo(3.2, -4); ctx.lineTo(3.2, 20);
+            ctx.stroke();
+            ctx.fillStyle = lg;
+            ctx.beginPath(); ctx.moveTo(0, -16); ctx.lineTo(2.8, 0); ctx.lineTo(0, 24); ctx.lineTo(-2.8, 0); ctx.closePath(); ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(-1, -13, 2, 13);
+          }
+          ctx.restore();
+          continue;
+        }
+
+        // Alien Leviathan Organic Bio-Ordnance (chitin spore pods, barbed venom needles, caustic acid globs!)
+        if (p.kind === 'shell') {
+          const isGreenSpore = p.color === 'green';
+          const mainCol = isGreenSpore ? '#22c55e' : '#ef4444';
+          const rimCol = isGreenSpore ? '#d9f99d' : '#fca5a5';
+          const darkCol = isGreenSpore ? '#14532d' : '#581c87';
+          // Sinuous mucous filament tail
+          ctx.strokeStyle = isGreenSpore ? 'rgba(74, 222, 128, 0.72)' : 'rgba(248, 113, 113, 0.70)';
+          ctx.lineWidth = 2.6;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(0, 6);
+          ctx.quadraticCurveTo(Math.sin(p.id * 3 + p.ttl * 28) * 6, 17, 0, 30);
+          ctx.stroke();
+          // Pointed chitin bio-egg pod
+          ctx.fillStyle = darkCol;
+          ctx.strokeStyle = INK;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(0, -16);
+          ctx.bezierCurveTo(8, -7, 7, 7, 0, 11);
+          ctx.bezierCurveTo(-7, 7, -8, -7, 0, -16);
+          ctx.closePath(); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = mainCol;
+          ctx.beginPath(); ctx.ellipse(0, -2, 4.2, 7.2, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = rimCol;
+          ctx.beginPath(); ctx.ellipse(-1, -5, 1.8, 3.6, 0, 0, Math.PI * 2); ctx.fill();
+        } else if (p.kind === 'flame') {
+          // Alien Orange Caustic Acid Glob + trailing droplets (no soap bubbles!)
+          const ag = ctx.createLinearGradient(0, -12, 0, 24);
+          ag.addColorStop(0, '#fef08a'); ag.addColorStop(0.4, '#f97316'); ag.addColorStop(1, 'rgba(132, 204, 22, 0)');
+          ctx.fillStyle = ag;
+          ctx.beginPath();
+          ctx.moveTo(0, -14); ctx.quadraticCurveTo(8, -2, 3, 16); ctx.lineTo(0, 24); ctx.lineTo(-3, 16); ctx.quadraticCurveTo(-8, -2, 0, -14);
+          ctx.closePath(); ctx.fill();
+          ctx.strokeStyle = '#4c1d95';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = '#bef264';
+          ctx.beginPath(); ctx.ellipse(0, -5, 2.4, 4.8, 0, 0, Math.PI * 2); ctx.fill();
+        } else {
+          // Alien Yellow Barbed Venom Needle + slim glowing organic tail
+          ctx.strokeStyle = 'rgba(163, 230, 53, 0.70)';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(0, 4);
+          ctx.quadraticCurveTo(Math.sin(p.id * 5 + p.ttl * 30) * 3.5, 12, 0, 21);
+          ctx.stroke();
+          ctx.fillStyle = '#facc15';
+          ctx.strokeStyle = '#3b0764';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(0, -15); ctx.lineTo(3.8, -1); ctx.lineTo(1.4, 1); ctx.lineTo(2.8, 7);
+          ctx.lineTo(0, 5); ctx.lineTo(-2.8, 7); ctx.lineTo(-1.4, 1); ctx.lineTo(-3.8, -1);
+          ctx.closePath(); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = '#fef9c3';
+          ctx.fillRect(-0.9, -11, 1.8, 8);
+        }
+        ctx.restore();
+        continue;
+      }
+
+      // Luminous glowing trails preserved for Industrial player projectiles + enemy single/2-shot ordnance & missiles!
       if (!p.fromPlayer) {
         const isMissile = p.kind === 'enemy_missile';
         const tailLen = isMissile ? 38 : 26;
@@ -929,7 +1196,7 @@ export class CanvasRenderer {
     }
   }
 
-  private drawCoreGrenades(grenades: readonly CoreGrenade[]): void {
+  private drawCoreGrenades(grenades: readonly CoreGrenade[], skin: ThemeId): void {
     const ctx = this.ctx;
     for (const g of grenades) {
       const t = Math.min(1, g.elapsed / Math.max(0.05, g.duration));
@@ -950,7 +1217,7 @@ export class CanvasRenderer {
       ctx.ellipse(groundX, groundY, 18, 10, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      this.drawFloatingCoreOrb(g.x, g.y, 18 + g.tier * 3, g.color, g.tier, true);
+      this.drawFloatingCoreOrb(g.x, g.y, 18 + g.tier * 3, g.color, g.tier, true, true, skin);
       ctx.restore();
     }
   }
@@ -1000,15 +1267,16 @@ export class CanvasRenderer {
         isLocked,
         isLocked ? parting.progress : 0,
         sourceDist,
+        engine.activeSerpent,
       );
     }
 
-    // 3. Elevated Dragged Core (lifted shadow + crisp HD pod under finger)
+    // 3. Elevated Dragged Core (lifted shadow + crisp bespoke HD pod under finger)
     ctx.fillStyle = 'rgba(10, 15, 28, 0.36)';
     ctx.beginPath();
     ctx.ellipse(drag.worldX + 10, drag.worldY + 20, 26, 14, 0, 0, Math.PI * 2);
     ctx.fill();
-    this.drawFloatingCoreOrb(drag.worldX, drag.worldY, 26, drag.color, drag.tier, drag.tier > 1);
+    this.drawFloatingCoreOrb(drag.worldX, drag.worldY, 26, drag.color, drag.tier, drag.tier > 1, true, engine.activeSerpent);
 
     // 4. Compact Mecha Telemetry Pill (or explicit MAX_SEGMENTS Full Capacity notice!)
     if (activeTarget) {
@@ -1122,14 +1390,14 @@ export class CanvasRenderer {
   /** Renders clean dual-arc docking clamps & cleanly separated incoming pod preview inside the parted gap. */
   private drawHolographicTargetSocket(
     x: number, y: number, accent: string, incomingColor: CoreColor, spineAngle: number,
-    nowSec: number, locked: boolean, openProgress: number, sourceDist: number,
+    nowSec: number, locked: boolean, openProgress: number, sourceDist: number, skin: ThemeId,
   ): void {
     const ctx = this.ctx;
     ctx.save();
     ctx.translate(x, y);
 
     // Show the cleanly separated incoming pod ONLY once the physical gap opens enough & finger isn't right on top!
-    const podSp = spriteRegistry.get(POD_SPRITE[incomingColor]);
+    const podSp = spriteRegistry.get(getPodSpriteKey(skin, incomingColor)) ?? spriteRegistry.get(POD_SPRITE[incomingColor]);
     const distFade = Math.max(0, Math.min(1, (sourceDist - 28) / 28));
     const openFade = Math.max(0, Math.min(1, (openProgress - 0.35) / 0.45));
     const ghostAlpha = locked ? distFade * openFade * 0.72 : 0;
@@ -1145,8 +1413,8 @@ export class CanvasRenderer {
       ctx.fill();
       const gs = 36;
       ctx.drawImage(podSp, -gs / 2, -gs / 2, gs, gs);
-      const tk = TURRET_SPRITE[incomingColor];
-      const turSp = tk ? spriteRegistry.get(tk) : null;
+      const tk = getTurretSpriteKey(skin, incomingColor);
+      const turSp = tk ? (spriteRegistry.get(tk) ?? spriteRegistry.get(TURRET_SPRITE[incomingColor]!)) : null;
       if (turSp) {
         ctx.rotate(spineAngle);
         ctx.drawImage(turSp, -gs * 0.44, -gs * 0.5, gs, gs);
@@ -1259,9 +1527,8 @@ export class CanvasRenderer {
     const cut = 8;
 
     const portrait = engine.viewHeight > engine.viewWidth;
-    const left = engine.cameraX - engine.viewWidth / 2;
-    const top = engine.cameraY - engine.viewHeight / 2;
-    const x = Math.max(left + 10, Math.min(left + engine.viewWidth - tw - 10, anchorX - tw / 2));
+    const { left, top, right } = engine.visibleWorldRect;
+    const x = Math.max(left + 10, Math.min(right - tw - 10, anchorX - tw / 2));
     const aboveOffset = portrait ? 92 : 84;
     const placeBelow = anchorY - aboveOffset < top + 72;
     const y = placeBelow ? anchorY + 42 : anchorY - aboveOffset;
@@ -1293,15 +1560,16 @@ export class CanvasRenderer {
     traceChamfer(0, 0);
     ctx.stroke();
 
-    // Mini real HD weapon icon preview on left
+    // Mini real bespoke HD weapon icon preview on left
     const icx = x + 22;
     const icy = y + th / 2;
-    const podSp = spriteRegistry.get(POD_SPRITE[target.resultColor]);
+    const skin = engine.activeSerpent;
+    const podSp = spriteRegistry.get(getPodSpriteKey(skin, target.resultColor)) ?? spriteRegistry.get(POD_SPRITE[target.resultColor]);
     if (podSp) {
-      const sz = 26;
+      const sz = 27;
       ctx.drawImage(podSp, icx - sz / 2, icy - sz / 2, sz, sz);
-      const tk = TURRET_SPRITE[target.resultColor];
-      const turSp = tk ? spriteRegistry.get(tk) : null;
+      const tk = getTurretSpriteKey(skin, target.resultColor);
+      const turSp = tk ? (spriteRegistry.get(tk) ?? spriteRegistry.get(TURRET_SPRITE[target.resultColor]!)) : null;
       if (turSp) {
         ctx.save();
         ctx.translate(icx, icy);

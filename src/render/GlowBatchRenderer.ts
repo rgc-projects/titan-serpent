@@ -1,5 +1,6 @@
+import type { FrameVisuals } from './VisualBudget';
 import type { GameEngine } from '../core/GameEngine';
-import type { AirdropCore, CoreColor } from '../core/types';
+import type { AirdropCore, CoreColor, ThemeId } from '../core/types';
 import { makeSurface, type SurfaceFactory } from './offscreen';
 
 const COLORS = {
@@ -55,6 +56,7 @@ function bake(color: string, factory?: SurfaceFactory, glass = false): HTMLCanva
 }
 
 export class GlowBatchRenderer {
+  private brightness = 1;
   private readonly stamps = new Map<Tint, HTMLCanvasElement | null>();
   private readonly shockFilms = new Map<Tint, HTMLCanvasElement | null>();
   private readonly sphere: HTMLCanvasElement | null;
@@ -72,7 +74,7 @@ export class GlowBatchRenderer {
   private stamp(color: Tint, x: number, y: number, rx: number, alpha: number, ry = rx) {
     if (alpha <= 0 || rx <= 0 || ry <= 0) return;
     const ctx = this.ctx, image = this.stamps.get(color);
-    ctx.globalAlpha = Math.min(1, alpha);
+    ctx.globalAlpha = Math.min(1, alpha) * this.brightness;
     if (image) ctx.drawImage(image, x - rx, y - ry, rx * 2, ry * 2);
     else {
       ctx.globalAlpha *= 0.48;
@@ -81,27 +83,78 @@ export class GlowBatchRenderer {
     }
   }
 
-  private shield(x: number, y: number, r: number, time: number) {
+  private shield(x: number, y: number, r: number, time: number, densityScale = 1, lite = false, skin: ThemeId = 'industrial') {
     const ctx = this.ctx;
-    ctx.globalAlpha = 0.86 + 0.1 * Math.sin(time * 5);
+    // Keep resting shield transparency airy so stacked shields never wash out the serpent body!
+    const calm = densityScale * 0.72;
+    ctx.globalAlpha = (0.76 + 0.08 * Math.sin(time * 5)) * calm;
     const size = r / 0.96;
     if (this.sphere) ctx.drawImage(this.sphere, x - size, y - size, size * 2, size * 2);
     else {
-      ctx.fillStyle = 'rgba(0,110,255,.14)';
+      ctx.fillStyle = 'rgba(0,110,255,.07)';
       ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
-      ctx.strokeStyle = '#36afff'; ctx.lineWidth = 4; ctx.stroke();
+      ctx.strokeStyle = '#36afff'; ctx.lineWidth = 3.2; ctx.stroke();
     }
-    ctx.strokeStyle = '#8bf5ff';
-    ctx.lineWidth = 2.4; ctx.globalAlpha = 0.64;
-    for (let i = 0; i < 3; i++) {
-      const a = time * 0.48 + i * TAU / 3;
-      ctx.beginPath(); ctx.arc(x, y, r - 2, a, a + 0.43); ctx.stroke();
-      this.stamp('blue', x + Math.cos(a) * r, y + Math.sin(a) * r, 29, 0.58);
+    if (lite) return;
+
+    if (skin === 'cyber') {
+      // Cyber Phase Shield: crisp hexagonal holographic lattice + rotating cyan scan arc!
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 1.8;
+      ctx.globalAlpha = 0.56 * calm;
+      ctx.beginPath();
+      for (let i = 0; i < 6; i += 1) {
+        const a = time * 0.32 + (i * TAU) / 6;
+        const px = x + Math.cos(a) * (r - 2);
+        const py = y + Math.sin(a) * (r - 2);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+      ctx.lineWidth = 2.6;
+      ctx.globalAlpha = 0.78 * calm;
+      const scanA = time * 1.35;
+      ctx.beginPath(); ctx.arc(x, y, r - 1, scanA, scanA + 0.75); ctx.stroke();
+    } else if (skin === 'alien') {
+      // Alien Spore Shield: undulating bio-cellular membrane with outer chitin thorn pips!
+      ctx.strokeStyle = '#5eead4';
+      ctx.lineWidth = 2.1;
+      ctx.globalAlpha = 0.62 * calm;
+      ctx.beginPath();
+      const pts = 18;
+      for (let i = 0; i <= pts; i += 1) {
+        const a = (i / pts) * TAU;
+        const wobble = Math.sin(a * 6 + time * 4.2) * 2.6;
+        const px = x + Math.cos(a) * (r - 2 + wobble);
+        const py = y + Math.sin(a) * (r - 2 + wobble);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.stroke();
+      ctx.fillStyle = '#a3e635';
+      ctx.globalAlpha = 0.72 * calm;
+      for (let i = 0; i < 6; i += 1) {
+        const a = time * 0.25 + (i * TAU) / 6;
+        const bx = x + Math.cos(a) * (r - 1);
+        const by = y + Math.sin(a) * (r - 1);
+        ctx.beginPath();
+        ctx.moveTo(bx + Math.cos(a) * 6.5, by + Math.sin(a) * 6.5);
+        ctx.lineTo(bx - Math.sin(a) * 2.5, by + Math.cos(a) * 2.5);
+        ctx.lineTo(bx + Math.sin(a) * 2.5, by - Math.cos(a) * 2.5);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else {
+      // Industrial Reactive Armor Shield: segmented heavy barrier arcs + bright anchor nodes
+      ctx.strokeStyle = '#8bf5ff';
+      ctx.lineWidth = 2.4; ctx.globalAlpha = 0.62 * calm;
+      for (let i = 0; i < 3; i++) {
+        const a = time * 0.48 + i * TAU / 3;
+        ctx.beginPath(); ctx.arc(x, y, r - 2, a, a + 0.48); ctx.stroke();
+        this.stamp('blue', x + Math.cos(a) * r, y + Math.sin(a) * r, 22, 0.44 * calm);
+      }
     }
-    this.stamp('white', x - r * 0.42, y - r * 0.78, 25, 0.45, 9);
-    // Keep center bloom subtle so ★2/★3 star badges on Blue Shield pods stay 100% crisp and legible!
-    this.stamp('blue', x, y, 28, 0.42);
-    this.stamp('white', x, y, 8, 0.36);
+    this.stamp('blue', x, y, 22, 0.28 * calm);
   }
 
   /** Renders a lighter, thinner energy barrier for Blue-mixed cores (Green neighbor shield / Purple self-shield). */
@@ -160,13 +213,14 @@ export class GlowBatchRenderer {
     ctx.closePath(); ctx.fill(); ctx.restore();
   }
 
-  render(engine: GameEngine, time: number): void {
+  render(engine: GameEngine, time: number, visuals: FrameVisuals): void {
     const ctx = this.ctx;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
+    this.brightness = visuals.dense ? 0.46 : engine.phase === 'title' ? 0.7 : 1;
     // Head opening-jaw furnace glow & staggered volumetric flame bloom (never washes out the head face!)
     const sp = engine.serpent;
-    const theme = engine.trialThemeId ?? engine.themeId;
+    const theme = engine.activeSerpent;
     const breathTint: Tint = theme === 'cyber' ? 'blue' : theme === 'alien' ? 'green' : 'orange';
     if (sp.headBreathCharge > 0 || sp.headBreathActive > 0) {
       const mx = sp.headX + Math.cos(sp.headAngle) * (sp.headRadius * 1.18);
@@ -178,9 +232,22 @@ export class GlowBatchRenderer {
         ctx.save();
         ctx.translate(mx, my);
         ctx.rotate(sp.headAngle);
-        this.stamp(breathTint, 68, 0, 74, 0.44, 42);
-        this.stamp(breathTint, 152, 0, 96, 0.42, 62);
-        this.stamp('red', 218, 0, 88, 0.34, 68);
+        if (theme === 'cyber') {
+          // Long electric cyan-violet sustained orbital ion laser glow
+          this.stamp('blue', 110, 0, 120, 0.46, 36);
+          this.stamp('blue', 260, 0, 160, 0.44, 34);
+          this.stamp('purple', 410, 0, 140, 0.40, 38);
+          this.stamp('white', 190, 0, 180, 0.32, 16);
+        } else if (theme === 'alien') {
+          // Toxic bio-emerald + void-violet tendril lash glow
+          this.stamp('green', 86, 0, 82, 0.46, 48);
+          this.stamp('green', 185, 0, 108, 0.44, 64);
+          this.stamp('purple', 255, 0, 96, 0.36, 72);
+        } else {
+          this.stamp(breathTint, 68, 0, 74, 0.44, 42);
+          this.stamp(breathTint, 152, 0, 96, 0.42, 62);
+          this.stamp('red', 218, 0, 88, 0.34, 68);
+        }
         ctx.restore();
       }
     } else if (sp.headBiteTimer > 0.08) {
@@ -201,23 +268,50 @@ export class GlowBatchRenderer {
       }
     }
 
+    const { left, right, top, bottom } = engine.visibleWorldRect;
+    const totalSegs = engine.serpent.segments.length;
+    const dense = engine.phase === 'playing' && totalSegs >= 24;
+    const ultraDense = engine.phase === 'playing' && totalSegs >= 60;
+    const dragDim = engine.drag?.active ? 0.58 : 1;
+    const shieldDensity = (ultraDense ? 0.44 : dense ? 0.62 : 1) * dragDim;
+    let drawnBlueShields = 0;
+    let drawnLightShields = 0;
     for (const s of engine.serpent.segments) {
+      if (s.x < left - 90 || s.x > right + 90 || s.y < top - 90 || s.y > bottom + 90) continue;
       const hasShield = s.shieldHp > 0 && s.shieldTimer > 0;
       if (s.color === 'blue' && (engine.phase === 'title' || hasShield)) {
-        this.shield(s.x, s.y, 92 + s.tier * 20, time);
+        if (!ultraDense || drawnBlueShields < 8) {
+          const sr = engine.phase === 'title'
+            ? 61
+            : ultraDense
+              ? 48 + s.tier * 8
+              : dense
+                ? 62 + s.tier * 12
+                : 92 + s.tier * 20;
+          this.shield(s.x, s.y, sr, time, shieldDensity, dense, theme);
+          drawnBlueShields += 1;
+        }
       } else if (s.color === 'green' && (engine.phase === 'title' || hasShield)) {
-        this.lightShield(s.x, s.y, 52 + s.tier * 8, 'green', time);
+        if (!ultraDense || drawnLightShields < 10) {
+          this.lightShield(s.x, s.y, (ultraDense ? 38 : dense ? 44 : 52) + s.tier * 6, 'green', time);
+          drawnLightShields += 1;
+        }
       } else if (s.color === 'purple' && (engine.phase === 'title' || hasShield)) {
-        this.lightShield(s.x, s.y, s.radius + 11, 'purple', time);
+        if (!ultraDense || drawnLightShields < 10) {
+          this.lightShield(s.x, s.y, s.radius + (dense ? 7 : 11), 'purple', time);
+          drawnLightShields += 1;
+        }
       }
-      if (s.color === 'purple') {
-        this.stamp('purple', s.x, s.y, 48 + 6 * Math.sin(time * 7), 0.65);
-        this.stamp('white', s.x, s.y, 13, 0.68);
+      if (!ultraDense) {
+        if (s.color === 'purple') {
+          this.stamp('purple', s.x, s.y, 48 + 6 * Math.sin(time * 7), dense ? 0.40 : 0.65);
+          this.stamp('white', s.x, s.y, 13, dense ? 0.42 : 0.68);
+        }
+        if (s.color === 'green') this.stamp('green', s.x, s.y, 30, dense ? 0.35 : 0.55);
       }
-      if (s.color === 'green') this.stamp('green', s.x, s.y, 30, 0.55);
       if (s.recoil > 0.65) this.muzzle(s.x, s.y, s.turretAngle, s.radius * 1.32 - s.recoil * 5, s.color === 'purple' ? 'purple' : 'orange');
     }
-    for (const b of engine.combat.beams) {
+    for (const b of visuals.beams) {
       const length = Math.hypot(b.x2 - b.x1, b.y2 - b.y1);
       const a = b.ttl / Math.max(0.01, b.maxTtl);
       const beamTone: Tint = b.color === 'blue' ? 'cyan' : tint(b.color);
@@ -300,7 +394,7 @@ export class GlowBatchRenderer {
         this.stamp('orange', b.x + Math.sin(time * 7 + b.id) * 6, b.y - 14, 34, 0.32 + 0.1 * Math.sin(time * 13 + b.id));
       }
     }
-    for (const p of engine.combat.projectiles) {
+    for (const p of visuals.projectiles) {
       // Suppress blinding additive glow ONLY on dense 3+ parallel enemy volleys; keep full luminous glow on player & 1-2 enemy shots!
       if (!p.fromPlayer && p.denseVolley) continue;
       ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx));
