@@ -205,8 +205,17 @@ async function bootstrapMiniGame(): Promise<void> {
       }
       return;
     }
+    if (action === 'enter_new_run_prep') {
+      ui.titlePrepMode = true;
+      return;
+    }
+    if (action === 'exit_new_run_prep') {
+      ui.titlePrepMode = false;
+      return;
+    }
     if (action === 'resume_saved_run') {
       if (save.activeRun && engine.resumeRun(save.activeRun)) {
+        ui.titlePrepMode = false;
         modal = 'none';
         checkpointPersist(true);
         showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
@@ -245,13 +254,13 @@ async function bootstrapMiniGame(): Promise<void> {
       return;
     }
     if (action === 'confirm_new_run_overwrite' && engine.phase === 'title') {
-      save.activeRun = null;
-      localStore.save(save);
+      // Do NOT clear save.activeRun yet: preserve old checkpoint if high-diff confirm or vanguard ad is canceled!
       if (engine.armory.selectedStartDistrict >= 7) {
         modal = 'confirm_high_diff';
         return;
       }
       modal = 'none';
+      ui.titlePrepMode = false;
       return armoryAction('start');
     }
     if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
@@ -316,6 +325,7 @@ async function bootstrapMiniGame(): Promise<void> {
         showToast('✓ 战局已自动保存，可从主页继续作战');
       }
       engine.showTitle();
+      ui.titlePrepMode = false;
       modal = 'none';
     }
     else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded && engine.reviveWithAd()) checkpointPersist(true); }

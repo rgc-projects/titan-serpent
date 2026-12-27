@@ -580,4 +580,55 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     engine.phase = 'gameover';
     expect(engine.reviveWithAd()).toBe(false);
   });
+
+  it('separates Home Lobby into Resume Mode (zero exposed Clear button) and Prep Mode with enlarged mobile map arrow hit targets', () => {
+    const engine = new GameEngine();
+    engine.startRun(2030);
+    const snap = engine.captureRunSnapshot();
+    expect(snap).not.toBeNull();
+    engine.showTitle();
+    engine.setViewport(748, 1625, 390, 844);
+
+    const save = createDefaultSave();
+    save.activeRun = snap;
+    const noop = () => {};
+    const fakeGrad = { addColorStop: noop };
+    const fakeCtx = new Proxy(
+      {
+        canvas: { width: 748, height: 1625 },
+        measureText: (t: string) => ({ width: t.length * 14 }),
+        createLinearGradient: () => fakeGrad,
+        createRadialGradient: () => fakeGrad,
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return (target as Record<PropertyKey, unknown>)[prop];
+          return noop;
+        },
+        set() { return true; },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+
+    const ui = new CanvasUiRenderer(fakeCtx);
+    // 1. Default Resume Mode: exposes resume_saved_run & enter_new_run_prep, ZERO discard_saved_run / competing start!
+    ui.titlePrepMode = false;
+    ui.render(engine, save, 'none');
+    const resumeIds = new Set(ui.hitRects.map((r) => r.id));
+    expect(resumeIds.has('resume_saved_run')).toBe(true);
+    expect(resumeIds.has('enter_new_run_prep')).toBe(true);
+    expect(resumeIds.has('discard_saved_run')).toBe(false);
+    expect(resumeIds.has('start')).toBe(false);
+
+    // 2. Prep Mode (after tapping 新开一局): exposes return bar + start + vanguard + enlarged map step hitboxes (>=46px)
+    ui.titlePrepMode = true;
+    ui.render(engine, save, 'none');
+    const prepIds = new Set(ui.hitRects.map((r) => r.id));
+    expect(prepIds.has('exit_new_run_prep')).toBe(true);
+    expect(prepIds.has('start')).toBe(true);
+    expect(prepIds.has('armory:toggle_vanguard')).toBe(true);
+    expect(prepIds.has('discard_saved_run')).toBe(false);
+    const leftMapBtn = ui.hitRects.find((r) => r.id === 'theme_step:-1');
+    expect(leftMapBtn?.w).toBeGreaterThanOrEqual(46);
+    expect(leftMapBtn?.h).toBeGreaterThanOrEqual(44);
+  });
 });

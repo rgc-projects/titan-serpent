@@ -33,6 +33,8 @@ export type UiActionId =
   | 'reset_easy_only'
   | 'resume_saved_run'
   | 'discard_saved_run'
+  | 'enter_new_run_prep'
+  | 'exit_new_run_prep'
   | 'confirm_new_run_overwrite'
   | 'open_difficulty'
   | 'theme_step:-1'
@@ -113,6 +115,7 @@ export class CanvasUiRenderer {
   private readonly armoryHangar = new ArmoryHangarRenderer();
   conflicts: number[] = [];
   vanguard = false;
+  titlePrepMode = false;
   private upgradeTab: UpgradeTab = 'core';
   safeArea: SafeAreaInsets = { top: 0, bottom: 0, left: 0, right: 0 };
   hitRects: HitRect[] = [];
@@ -878,363 +881,475 @@ export class CanvasUiRenderer {
     const biomeName = themeProfile.name.slice(0, 4);
     const themeAccent = engine.themeId === 'cyber' ? '#38bdf8' : engine.themeId === 'alien' ? '#4ade80' : '#fb923c';
     const canStepTheme = engine.unlockedThemes.length > 1;
+    const activeRun = save.activeRun;
+    if (!activeRun && this.titlePrepMode) this.titlePrepMode = false;
+    const inResumeMode = Boolean(activeRun) && !this.titlePrepMode;
 
-    // 4A. High-Difficulty Safety Warning Ribbon (unmistakably floats above Control Bar whenever 困难/地狱 is active!)
-    let topRibbonY = ctrlY;
-    if (isHighDiff) {
-      const warnH = Math.round((portrait ? 26 : 27) * s);
-      const warnY = ctrlY - Math.round(8 * s) - warnH;
-      topRibbonY = warnY;
-      const pulse = 0.72 + 0.28 * Math.sin(nowSec * 6.5);
+    if (inResumeMode && activeRun) {
+      // ==================== 4-RESUME: CLEAN READ-ONLY ACTIVE RUN DOSSIER CARD (ZERO MISCLICK CLEAR BUTTON!) ====================
+      const tierMeta: Record<string, { label: string; color: string; bg: string }> = {
+        easy: { label: '简单难度', color: '#34d399', bg: 'rgba(16, 185, 129, 0.20)' },
+        normal: { label: '普通难度', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.20)' },
+        hard: { label: '困难难度', color: '#c084fc', bg: 'rgba(168, 85, 247, 0.22)' },
+        hell: { label: '地狱难度', color: '#fb7185', bg: 'rgba(244, 63, 94, 0.24)' },
+      };
+      const tm = tierMeta[activeRun.difficultyTier] ?? tierMeta.easy;
+      const runSerpId: ThemeId = activeRun.activeSerpent ?? activeRun.themeId;
+      const runTheme = THEME_PROFILES[activeRun.themeId] ?? themeProfile;
+      const cardH = Math.round((portrait ? 74 : 74) * s);
+      const cardY = ctaY - Math.round(12 * s) - cardH;
+
       ctx.save();
-      this.drawMattePill(
-        rowX, warnY, rowW, warnH, warnH / 2,
-        activeSector >= 10 ? 'rgba(69, 10, 22, 0.94)' : 'rgba(46, 16, 72, 0.94)',
-        sm.accent,
-      );
-      ctx.globalAlpha = pulse;
-      ctx.strokeStyle = sm.accent;
-      ctx.lineWidth = Math.max(1.8, 1.8 * s);
-      this.strokeRounded(rowX, warnY, rowW, warnH, warnH / 2);
-      ctx.globalAlpha = 1;
-
-      const resetW = Math.round((portrait ? 64 : 72) * s);
-      const resetH = warnH - Math.round(6 * s);
-      const resetX = rowX + rowW - resetW - Math.round(4 * s);
-      const resetY = warnY + Math.round(3 * s);
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.26)';
-      this.fillRounded(resetX, resetY, resetW, resetH, resetH / 2);
-      ctx.strokeStyle = '#34d399';
-      ctx.lineWidth = Math.max(1, s * 0.85);
-      this.strokeRounded(resetX, resetY, resetW, resetH, resetH / 2);
-      ctx.fillStyle = '#a7f3d0';
-      ctx.font = `900 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText('切回简单', resetX + resetW / 2, resetY + resetH * 0.72);
-
-      ctx.textAlign = 'left';
-      ctx.fillStyle = activeSector >= 10 ? '#fecdd3' : '#f3e8ff';
-      ctx.font = `900 ${Math.round((portrait ? 10.8 : 11.5) * s)}px system-ui, sans-serif`;
-      const warnTxt = activeSector >= 10
-        ? '☠ 当前：地狱难度（极限生存）'
-        : '⚠ 当前：困难难度（高压挑战）';
-      ctx.fillText(warnTxt, rowX + Math.round(12 * s), warnY + warnH * 0.67, resetX - rowX - Math.round(18 * s));
+      this.drawMattePill(rowX, cardY, rowW, cardH, Math.round(16 * s), 'rgba(8, 34, 34, 0.95)', '#34d399');
+      ctx.save();
+      this.traceRoundedPath(rowX, cardY, rowW, cardH, Math.round(16 * s));
+      ctx.clip();
+      const rGlow = ctx.createRadialGradient(rowX + rowW * 0.5, cardY, 10 * s, rowX + rowW * 0.5, cardY + cardH * 0.5, rowW * 0.62);
+      rGlow.addColorStop(0, 'rgba(52, 211, 153, 0.16)');
+      rGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = rGlow;
+      ctx.fillRect(rowX, cardY, rowW, cardH);
+      ctx.fillStyle = '#34d399';
+      this.fillRounded(rowX + rowW * 0.36, cardY + 1, rowW * 0.28, Math.max(2.5, 2.5 * s), 1.5 * s);
       ctx.restore();
 
-      this.hitRects.push({ id: 'reset_easy_only', x: resetX - 4 * s, y: warnY - 3 * s, w: resetW + 10 * s, h: warnH + 6 * s });
-      this.hitRects.push({ id: 'open_difficulty', x: rowX, y: warnY - 2 * s, w: resetX - rowX - 4 * s, h: warnH + 4 * s });
-    }
+      const headBoxSz = Math.round(44 * s);
+      const headCx = rowX + Math.round(14 * s) + headBoxSz / 2;
+      const headCy = cardY + cardH / 2;
+      ctx.fillStyle = 'rgba(6, 17, 28, 0.88)';
+      this.fillRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
+      ctx.lineWidth = Math.max(1.2, s);
+      this.strokeRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
+      const runHeadSp = spriteRegistry.get(`hd_head_${runSerpId}`);
+      if (runHeadSp) {
+        ctx.save();
+        ctx.translate(headCx, headCy);
+        ctx.rotate(Math.PI / 2);
+        const drawH = headBoxSz * 0.92;
+        const drawW = drawH * (runHeadSp.width / Math.max(1, runHeadSp.height));
+        ctx.drawImage(runHeadSp, -drawW / 2, -drawH / 2, drawW, drawH);
+        ctx.restore();
+      }
 
-    // 4A-2. Seamless Mid-Run Auto-Save Resume Card (appears whenever a saved unfinished run exists!)
-    if (save.activeRun) {
-      const ar = save.activeRun;
-      const resH = Math.round((portrait ? 42 : 44) * s);
-      const resY = topRibbonY - Math.round(9 * s) - resH;
-      const tierLabel: Record<string, string> = { easy: '简单', normal: '普通', hard: '困难', hell: '地狱' };
-      const pulse = 0.78 + 0.22 * Math.sin(nowSec * 4.5);
+      const txtLeft = rowX + Math.round(14 * s) + headBoxSz + Math.round(12 * s);
+      const txtRight = rowX + rowW - Math.round(14 * s);
+      const runSerpName = SERPENTS[runSerpId]?.name ?? '泰坦巨蟒';
 
-      ctx.save();
-      this.drawMattePill(rowX, resY, rowW, resH, Math.round(13 * s), 'rgba(6, 46, 38, 0.95)', '#34d399');
-      ctx.globalAlpha = pulse;
-      ctx.strokeStyle = '#6ee7b7';
-      ctx.lineWidth = Math.max(1.8, 1.8 * s);
-      this.strokeRounded(rowX, resY, rowW, resH, Math.round(13 * s));
-      ctx.globalAlpha = 1;
-
-      const discW = Math.round((portrait ? 60 : 68) * s);
-      const discH = resH - Math.round(10 * s);
-      const discX = rowX + rowW - discW - Math.round(6 * s);
-      const discY = resY + Math.round(5 * s);
-      ctx.fillStyle = 'rgba(30, 41, 59, 0.92)';
-      this.fillRounded(discX, discY, discW, discH, Math.round(9 * s));
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
-      ctx.lineWidth = Math.max(1.1, s * 0.9);
-      this.strokeRounded(discX, discY, discW, discH, Math.round(9 * s));
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText('清除', discX + discW / 2, discY + discH * 0.67);
-
-      const textMax = discX - rowX - Math.round(20 * s);
+      // Row 1: Saved Serpent Name + Difficulty Badge + Right-aligned Biome Name
       ctx.textAlign = 'left';
       ctx.fillStyle = '#ffffff';
-      ctx.font = `900 ${Math.round((portrait ? 13 : 14) * s)}px system-ui, sans-serif`;
-      ctx.fillText(
-        `▶ 继续上次作战 · 第${ar.district}区 · ${ar.segments.length}节`,
-        rowX + Math.round(13 * s),
-        resY + Math.round(18.5 * s),
-        textMax,
-      );
-      ctx.fillStyle = '#a7f3d0';
-      ctx.font = `700 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
-      ctx.fillText(
-        `${tierLabel[ar.difficultyTier] ?? '简单'}难度 · ${THEME_PROFILES[ar.themeId].name} · 能量 ${ar.score.toLocaleString('en-US')}`,
-        rowX + Math.round(13 * s),
-        resY + Math.round(34 * s),
-        textMax,
-      );
-      ctx.restore();
+      ctx.font = `900 ${Math.round((portrait ? 15.5 : 16.5) * s)}px system-ui, sans-serif`;
+      const nameW = Math.min(Math.round(120 * s), ctx.measureText(runSerpName).width);
+      ctx.fillText(runSerpName, txtLeft, cardY + Math.round(29 * s), nameW);
 
-      this.hitRects.push({ id: 'resume_saved_run', x: rowX, y: resY - 2 * s, w: discX - rowX - 4 * s, h: resH + 4 * s });
-      this.hitRects.push({ id: 'discard_saved_run', x: discX - 2 * s, y: resY - 2 * s, w: discW + 8 * s, h: resH + 4 * s });
-    }
+      ctx.font = `800 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+      const badgeW = ctx.measureText(tm.label).width + Math.round(12 * s);
+      const badgeH = Math.round(18 * s);
+      const badgeX = txtLeft + nameW + Math.round(8 * s);
+      const badgeY = cardY + Math.round(14 * s);
+      ctx.fillStyle = tm.bg;
+      this.fillRounded(badgeX, badgeY, badgeW, badgeH, badgeH / 2);
+      ctx.strokeStyle = tm.color + '77';
+      ctx.lineWidth = Math.max(1, s * 0.8);
+      this.strokeRounded(badgeX, badgeY, badgeW, badgeH, badgeH / 2);
+      ctx.fillStyle = tm.color;
+      ctx.textAlign = 'center';
+      ctx.fillText(tm.label, badgeX + badgeW / 2, badgeY + badgeH * 0.72);
 
-    // 4B. Left Pill: Direct Map Switcher (`< [swatch] 苍穹重工港 >`)
-    ctx.save();
-    this.drawMattePill(mapX, ctrlY, mapW, ctrlH, Math.round(11 * s), 'rgba(11, 19, 34, 0.92)', themeAccent + '66');
-    const mStepW = Math.round(30 * s);
-    for (const [dir, cx] of [[-1, mapX + Math.round(15 * s)], [1, mapX + mapW - Math.round(15 * s)]] as const) {
-      ctx.strokeStyle = canStepTheme ? '#e2e8f0' : '#475569';
-      ctx.lineWidth = 2.1 * s;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      const cy = ctrlY + ctrlH / 2;
-      ctx.beginPath();
-      ctx.moveTo(cx + dir * -2.2 * s, cy - 4.5 * s);
-      ctx.lineTo(cx + dir * 2.8 * s, cy);
-      ctx.lineTo(cx + dir * -2.2 * s, cy + 4.5 * s);
-      ctx.stroke();
-    }
-    const mapLabel = themeProfile.name;
-    ctx.font = `900 ${Math.round((portrait ? 12 : 12.8) * s)}px system-ui, sans-serif`;
-    const mapLabelW = Math.min(mapW - mStepW * 2 - 22 * s, ctx.measureText(mapLabel).width);
-    const swSz = Math.round(9 * s);
-    const mapGroupW = swSz + Math.round(7 * s) + mapLabelW;
-    const mapStart = mapX + (mapW - mapGroupW) / 2;
-    ctx.fillStyle = themeAccent;
-    this.fillRounded(mapStart, ctrlY + (ctrlH - swSz) / 2, swSz, swSz, 3 * s);
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillText(mapLabel, mapStart + swSz + Math.round(7 * s), ctrlY + ctrlH * 0.65, mapW - mStepW * 2 - 22 * s);
-    ctx.restore();
-
-    this.hitRects.push({ id: 'theme_step:-1', x: mapX, y: ctrlY - 3 * s, w: mStepW + 6 * s, h: ctrlH + 6 * s });
-    this.hitRects.push({ id: 'theme_step:1', x: mapX + mapW - mStepW - 6 * s, y: ctrlY - 3 * s, w: mStepW + 6 * s, h: ctrlH + 6 * s });
-    this.hitRects.push({ id: 'open_themes', x: mapX + mStepW + 6 * s, y: ctrlY - 3 * s, w: mapW - (mStepW + 6 * s) * 2, h: ctrlH + 6 * s });
-
-    // 4C. Right Pill: Compact Subordinate Difficulty Picker (`● 简单 ▾` / `⚠ 困难 ▾` — opens modal, zero blind misclick!)
-    ctx.save();
-    this.drawMattePill(
-      diffX, ctrlY, diffW, ctrlH, Math.round(11 * s),
-      isHighDiff ? (activeSector >= 10 ? 'rgba(69, 10, 22, 0.94)' : 'rgba(46, 16, 72, 0.94)') : 'rgba(11, 19, 34, 0.90)',
-      isHighDiff ? sm.accent : sm.accent + '55',
-    );
-    const diffIcon = activeSector >= 10 ? '☠' : activeSector >= 7 ? '⚠' : '●';
-    const diffTxt = `${diffIcon} ${sm.short} ▾`;
-    ctx.font = `900 ${Math.round((portrait ? 11.8 : 12.2) * s)}px system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.fillStyle = isHighDiff ? sm.accent : '#e2e8f0';
-    ctx.fillText(diffTxt, diffX + diffW / 2, ctrlY + ctrlH * 0.65, diffW - 10 * s);
-    ctx.restore();
-
-    this.hitRects.push({ id: 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
-
-    // ==================== 5. PROMINENT HERO MONSTER SELECTOR CARD (LOWER COMMAND DECK) ====================
-    const serpentBadge = {
-      industrial: {
-        role: '重装攻城', accent: '#fb923c', tint: 'rgba(251, 146, 60, 0.16)', tagBg: 'rgba(251, 146, 60, 0.20)',
-        tags: [
-          { col: '#ef4444', label: '集束导弹' },
-          { col: '#f97316', label: '铝热熔岩' },
-          { col: '#38bdf8', label: '棱堡重盾' },
-        ],
-      },
-      cyber: {
-        role: '高速破盾', accent: '#38bdf8', tint: 'rgba(56, 189, 248, 0.16)', tagBg: 'rgba(56, 189, 248, 0.20)',
-        tags: [
-          { col: '#ef4444', label: '量子导轨' },
-          { col: '#facc15', label: '磁轨电弧' },
-          { col: '#a855f7', label: '量子折射' },
-        ],
-      },
-      alien: {
-        role: '续航长蛇', accent: '#4ade80', tint: 'rgba(74, 222, 128, 0.16)', tagBg: 'rgba(74, 222, 128, 0.20)',
-        tags: [
-          { col: '#ef4444', label: '孢毒弹幕' },
-          { col: '#22c55e', label: '共生再生' },
-          { col: '#38bdf8', label: '棘刺孢盾' },
-        ],
-      },
-    }[engine.activeSerpent];
-
-    ctx.save();
-    this.drawMattePill(serpX, serpY, serpW, serpH, Math.round(16 * s), 'rgba(13, 22, 40, 0.95)', serpentBadge.accent + '88');
-    ctx.save();
-    this.traceRoundedPath(serpX, serpY, serpW, serpH, Math.round(16 * s));
-    ctx.clip();
-    const sTint = ctx.createRadialGradient(serpX + serpW * 0.5, serpY, 10 * s, serpX + serpW * 0.5, serpY + serpH * 0.5, serpW * 0.58);
-    sTint.addColorStop(0, serpentBadge.tint);
-    sTint.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = sTint;
-    ctx.fillRect(serpX, serpY, serpW, serpH);
-    ctx.fillStyle = serpentBadge.accent;
-    this.fillRounded(serpX + serpW * 0.36, serpY + 1, serpW * 0.28, Math.max(2.5, 2.5 * s), 1.5 * s);
-    ctx.restore();
-
-    const stepBtn = Math.round(38 * s);
-    const stepPad = Math.round(10 * s);
-    const stepY = serpY + (serpH - stepBtn) / 2;
-    for (const [dir, bx] of [[-1, serpX + stepPad], [1, serpX + serpW - stepPad - stepBtn]] as const) {
-      ctx.fillStyle = 'rgba(25, 38, 62, 0.94)';
-      this.fillRounded(bx, stepY, stepBtn, stepBtn, Math.round(11 * s));
-      ctx.strokeStyle = serpentBadge.accent + '66';
-      ctx.lineWidth = Math.max(1.3, s);
-      this.strokeRounded(bx, stepY, stepBtn, stepBtn, Math.round(11 * s));
-
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 2.5 * s;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      const ax = bx + stepBtn / 2;
-      const ay = stepY + stepBtn / 2;
-      ctx.beginPath();
-      ctx.moveTo(ax + dir * -2.8 * s, ay - 5.8 * s);
-      ctx.lineTo(ax + dir * 3.8 * s, ay);
-      ctx.lineTo(ax + dir * -2.8 * s, ay + 5.8 * s);
-      ctx.stroke();
-    }
-
-    // Center content: HD Serpent Head portrait + Name + Role Pill + 3 Mutated Traits + 3-segment indicator!
-    const innerLeft = serpX + stepPad + stepBtn + Math.round(10 * s);
-    const innerRight = serpX + serpW - stepPad - stepBtn - Math.round(10 * s);
-    const innerW = innerRight - innerLeft;
-
-    const headBoxSz = Math.round(40 * s);
-    const headCx = innerLeft + headBoxSz / 2;
-    const headCy = serpY + serpH * 0.45;
-    ctx.fillStyle = 'rgba(7, 13, 26, 0.85)';
-    this.fillRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
-    ctx.strokeStyle = serpentBadge.accent + '55';
-    ctx.lineWidth = Math.max(1.2, s);
-    this.strokeRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
-
-    const activeHeadSp = spriteRegistry.get(`hd_head_${engine.activeSerpent}`);
-    if (activeHeadSp) {
-      ctx.save();
-      ctx.translate(headCx, headCy);
-      ctx.rotate(Math.PI / 2);
-      const drawH = headBoxSz * 0.92;
-      const drawW = drawH * (activeHeadSp.width / Math.max(1, activeHeadSp.height));
-      ctx.drawImage(activeHeadSp, -drawW / 2, -drawH / 2, drawW, drawH);
-      ctx.restore();
-    }
-
-    const txtLeft = innerLeft + headBoxSz + Math.round(10 * s);
-    const txtMaxW = Math.max(80, innerRight - txtLeft);
-
-    // Row 1: Serpent Name + Role Badge
-    const sName = SERPENTS[engine.activeSerpent].name;
-    const nameFontPx = Math.round((portrait ? 16 : 17.5) * s);
-    const roleFontPx = Math.round(10.5 * s);
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `900 ${nameFontPx}px system-ui, sans-serif`;
-    const sNameW = Math.min(txtMaxW * 0.65, ctx.measureText(sName).width);
-    ctx.fillText(sName, txtLeft, serpY + serpH * 0.39, txtMaxW * 0.65);
-
-    ctx.font = `800 ${roleFontPx}px system-ui, sans-serif`;
-    const roleW = ctx.measureText(serpentBadge.role).width + Math.round(13 * s);
-    const roleH = Math.round(17 * s);
-    const roleX = Math.min(innerRight - roleW, txtLeft + sNameW + Math.round(7 * s));
-    const roleY = serpY + serpH * 0.39 - roleH * 0.78;
-    ctx.fillStyle = serpentBadge.tagBg;
-    this.fillRounded(roleX, roleY, roleW, roleH, roleH / 2);
-    ctx.strokeStyle = serpentBadge.accent + '66';
-    ctx.lineWidth = Math.max(1, s * 0.8);
-    this.strokeRounded(roleX, roleY, roleW, roleH, roleH / 2);
-    ctx.fillStyle = serpentBadge.accent;
-    ctx.textAlign = 'center';
-    ctx.fillText(serpentBadge.role, roleX + roleW / 2, roleY + roleH * 0.72);
-
-    // Row 2: 3 Signature Mutated Core Tags
-    const tagFontPx = Math.round((portrait ? 10.2 : 11) * s);
-    ctx.font = `700 ${tagFontPx}px system-ui, sans-serif`;
-    let curTx = txtLeft;
-    const dotY = serpY + serpH * 0.69;
-    for (const tag of serpentBadge.tags) {
-      const tw = ctx.measureText(tag.label).width;
-      if (curTx + tw + 10 * s > innerRight + 4) break;
-      ctx.fillStyle = tag.col;
-      ctx.beginPath();
-      ctx.arc(curTx + 3.2 * s, dotY - 3.2 * s, 3.1 * s, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.textAlign = 'right';
       ctx.fillStyle = '#cbd5e1';
+      ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
+      ctx.fillText(runTheme.name, txtRight, cardY + Math.round(28 * s), Math.max(60, txtRight - (badgeX + badgeW + 6 * s)));
+
+      // Row 2: Active run telemetry (District, Segments, Score)
       ctx.textAlign = 'left';
-      ctx.fillText(tag.label, curTx + 8.5 * s, dotY);
-      curTx += tw + Math.round(15 * s);
+      ctx.fillStyle = '#a7f3d0';
+      ctx.font = `800 ${Math.round((portrait ? 11.8 : 12.5) * s)}px system-ui, sans-serif`;
+      ctx.fillText(
+        `进行中 · 第 ${activeRun.district} 区 · ${activeRun.segments.length} 节 · 能量 ${activeRun.score.toLocaleString('en-US')}`,
+        txtLeft,
+        cardY + Math.round(54 * s),
+        txtRight - txtLeft,
+      );
+      ctx.restore();
+      this.hitRects.push({ id: 'resume_saved_run', x: rowX, y: cardY, w: rowW, h: cardH });
+
+      // ==================== 5-RESUME: PRIMARY CTA ROW (CONTINUE RUN + NEW RUN PREP) ====================
+      const newW = portrait ? Math.round(rowW * 0.31) : 136;
+      const rowGap = Math.round(10 * s);
+      const contW = rowW - newW - rowGap;
+
+      const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
+      const contCx = rowX + contW / 2;
+      const contCy = ctaY + ctaH / 2;
+      const sheenPhase = (nowSec * 0.38) % 2.1;
+      ctx.save();
+      ctx.translate(contCx, contCy);
+      ctx.scale(breathe, breathe);
+      this.drawModernButton(
+        -contW / 2, -ctaH / 2, contW, ctaH, Math.round(14 * s), ctaDepth,
+        '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.80)',
+        sheenPhase,
+      );
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${Math.round(21 * s)}px system-ui, sans-serif`;
+      ctx.strokeStyle = '#064e3b';
+      ctx.lineWidth = 3.8 * s;
+      ctx.lineJoin = 'round';
+      ctx.strokeText('▶  继续作战', 0, Math.round(8 * s), contW - 18 * s);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('▶  继续作战', 0, Math.round(8 * s), contW - 18 * s);
+      ctx.restore();
+      this.hitRects.push({ id: 'resume_saved_run', x: rowX, y: ctaY, w: contW, h: ctaH + ctaDepth });
+
+      const newX = rowX + contW + rowGap;
+      this.drawModernButton(
+        newX, ctaY, newW, ctaH, Math.round(14 * s), ctaDepth,
+        '#334155', '#1e293b', '#0f172a', 'rgba(148, 163, 184, 0.52)',
+      );
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${Math.round(14 * s)}px system-ui, sans-serif`;
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText('新开一局', newX + newW / 2, ctaY + ctaH * 0.44, newW - 10 * s);
+      ctx.font = `700 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+      ctx.fillStyle = '#c4b5fd';
+      ctx.fillText('可选先锋增援', newX + newW / 2, ctaY + ctaH * 0.76, newW - 10 * s);
+      ctx.restore();
+      this.hitRects.push({ id: 'enter_new_run_prep', x: newX, y: ctaY, w: newW, h: ctaH + ctaDepth });
+    } else {
+      // ==================== 4-PREP: FULL LOADOUT SELECTION (MAP + DIFFICULTY + SERPENT + START + VANGUARD) ====================
+      let topRibbonY = ctrlY;
+      if (isHighDiff) {
+        const warnH = Math.round((portrait ? 26 : 27) * s);
+        const warnY = ctrlY - Math.round(8 * s) - warnH;
+        topRibbonY = warnY;
+        const pulse = 0.72 + 0.28 * Math.sin(nowSec * 6.5);
+        ctx.save();
+        this.drawMattePill(
+          rowX, warnY, rowW, warnH, warnH / 2,
+          activeSector >= 10 ? 'rgba(69, 10, 22, 0.94)' : 'rgba(46, 16, 72, 0.94)',
+          sm.accent,
+        );
+        ctx.globalAlpha = pulse;
+        ctx.strokeStyle = sm.accent;
+        ctx.lineWidth = Math.max(1.8, 1.8 * s);
+        this.strokeRounded(rowX, warnY, rowW, warnH, warnH / 2);
+        ctx.globalAlpha = 1;
+
+        const resetW = Math.round((portrait ? 64 : 72) * s);
+        const resetH = warnH - Math.round(6 * s);
+        const resetX = rowX + rowW - resetW - Math.round(4 * s);
+        const resetY = warnY + Math.round(3 * s);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.26)';
+        this.fillRounded(resetX, resetY, resetW, resetH, resetH / 2);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = Math.max(1, s * 0.85);
+        this.strokeRounded(resetX, resetY, resetW, resetH, resetH / 2);
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = `900 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText('切回简单', resetX + resetW / 2, resetY + resetH * 0.72);
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = activeSector >= 10 ? '#fecdd3' : '#f3e8ff';
+        ctx.font = `900 ${Math.round((portrait ? 10.8 : 11.5) * s)}px system-ui, sans-serif`;
+        const warnTxt = activeSector >= 10
+          ? '☠ 当前：地狱难度（极限生存）'
+          : '⚠ 当前：困难难度（高压挑战）';
+        ctx.fillText(warnTxt, rowX + Math.round(12 * s), warnY + warnH * 0.67, resetX - rowX - Math.round(18 * s));
+        ctx.restore();
+
+        this.hitRects.push({ id: 'reset_easy_only', x: resetX - 4 * s, y: warnY - 3 * s, w: resetW + 10 * s, h: warnH + 6 * s });
+        this.hitRects.push({ id: 'open_difficulty', x: rowX, y: warnY - 2 * s, w: resetX - rowX - 4 * s, h: warnH + 4 * s });
+      }
+
+      // 4A-2. Compact "Back to Active Run" return bar when player entered Prep Mode while holding an unfinished run
+      if (activeRun) {
+        const retH = Math.round((portrait ? 30 : 30) * s);
+        const retY = topRibbonY - Math.round(8 * s) - retH;
+        ctx.save();
+        this.drawMattePill(rowX, retY, rowW, retH, retH / 2, 'rgba(6, 38, 34, 0.94)', 'rgba(52, 211, 153, 0.65)');
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#6ee7b7';
+        ctx.font = `900 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
+        ctx.fillText('← 返回续战', rowX + Math.round(14 * s), retY + retH * 0.66);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = `700 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
+        ctx.fillText(
+          `第${activeRun.district}区 · ${activeRun.segments.length}节（旧档已保留）`,
+          rowX + rowW - Math.round(14 * s),
+          retY + retH * 0.66,
+          rowW - Math.round(108 * s),
+        );
+        ctx.restore();
+        this.hitRects.push({ id: 'exit_new_run_prep', x: rowX, y: retY - 4 * s, w: rowW, h: retH + 8 * s });
+      }
+
+      // 4B. Left Pill: Direct Map Switcher (`< [swatch] 苍穹重工港 >`) with enlarged mobile 48px-grade arrow hit zones!
+      ctx.save();
+      this.drawMattePill(mapX, ctrlY, mapW, ctrlH, Math.round(11 * s), 'rgba(11, 19, 34, 0.92)', themeAccent + '66');
+      const mStepW = Math.round(30 * s);
+      const mArrowHitW = Math.max(46, Math.round(42 * s));
+      const mArrowHitPadY = Math.max(6, Math.round((46 - ctrlH) / 2));
+      for (const [dir, cx] of [[-1, mapX + Math.round(15 * s)], [1, mapX + mapW - Math.round(15 * s)]] as const) {
+        ctx.strokeStyle = canStepTheme ? '#e2e8f0' : '#475569';
+        ctx.lineWidth = 2.1 * s;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const cy = ctrlY + ctrlH / 2;
+        ctx.beginPath();
+        ctx.moveTo(cx + dir * -2.2 * s, cy - 4.5 * s);
+        ctx.lineTo(cx + dir * 2.8 * s, cy);
+        ctx.lineTo(cx + dir * -2.2 * s, cy + 4.5 * s);
+        ctx.stroke();
+      }
+      const mapLabel = themeProfile.name;
+      ctx.font = `900 ${Math.round((portrait ? 12 : 12.8) * s)}px system-ui, sans-serif`;
+      const mapLabelW = Math.min(mapW - mStepW * 2 - 22 * s, ctx.measureText(mapLabel).width);
+      const swSz = Math.round(9 * s);
+      const mapGroupW = swSz + Math.round(7 * s) + mapLabelW;
+      const mapStart = mapX + (mapW - mapGroupW) / 2;
+      ctx.fillStyle = themeAccent;
+      this.fillRounded(mapStart, ctrlY + (ctrlH - swSz) / 2, swSz, swSz, 3 * s);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(mapLabel, mapStart + swSz + Math.round(7 * s), ctrlY + ctrlH * 0.65, mapW - mStepW * 2 - 22 * s);
+      ctx.restore();
+
+      this.hitRects.push({ id: 'theme_step:-1', x: mapX - 4, y: ctrlY - mArrowHitPadY, w: mArrowHitW, h: ctrlH + mArrowHitPadY * 2 });
+      this.hitRects.push({ id: 'theme_step:1', x: mapX + mapW - mArrowHitW + 4, y: ctrlY - mArrowHitPadY, w: mArrowHitW, h: ctrlH + mArrowHitPadY * 2 });
+      const centerOpenW = Math.max(0, mapW - mArrowHitW * 2);
+      if (centerOpenW > 12) {
+        this.hitRects.push({ id: 'open_themes', x: mapX + mArrowHitW, y: ctrlY - 3 * s, w: centerOpenW, h: ctrlH + 6 * s });
+      }
+
+      // 4C. Right Pill: Compact Subordinate Difficulty Picker (`● 简单 ▾` / `⚠ 困难 ▾` — opens modal, zero blind misclick!)
+      ctx.save();
+      this.drawMattePill(
+        diffX, ctrlY, diffW, ctrlH, Math.round(11 * s),
+        isHighDiff ? (activeSector >= 10 ? 'rgba(69, 10, 22, 0.94)' : 'rgba(46, 16, 72, 0.94)') : 'rgba(11, 19, 34, 0.90)',
+        isHighDiff ? sm.accent : sm.accent + '55',
+      );
+      const diffIcon = activeSector >= 10 ? '☠' : activeSector >= 7 ? '⚠' : '●';
+      const diffTxt = `${diffIcon} ${sm.short} ▾`;
+      ctx.font = `900 ${Math.round((portrait ? 11.8 : 12.2) * s)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = isHighDiff ? sm.accent : '#e2e8f0';
+      ctx.fillText(diffTxt, diffX + diffW / 2, ctrlY + ctrlH * 0.65, diffW - 10 * s);
+      ctx.restore();
+
+      this.hitRects.push({ id: 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
+
+      // ==================== 5. PROMINENT HERO MONSTER SELECTOR CARD (LOWER COMMAND DECK) ====================
+      const serpentBadge = {
+        industrial: {
+          role: '重装攻城', accent: '#fb923c', tint: 'rgba(251, 146, 60, 0.16)', tagBg: 'rgba(251, 146, 60, 0.20)',
+          tags: [
+            { col: '#ef4444', label: '集束导弹' },
+            { col: '#f97316', label: '铝热熔岩' },
+            { col: '#38bdf8', label: '棱堡重盾' },
+          ],
+        },
+        cyber: {
+          role: '高速破盾', accent: '#38bdf8', tint: 'rgba(56, 189, 248, 0.16)', tagBg: 'rgba(56, 189, 248, 0.20)',
+          tags: [
+            { col: '#ef4444', label: '量子导轨' },
+            { col: '#facc15', label: '磁轨电弧' },
+            { col: '#a855f7', label: '量子折射' },
+          ],
+        },
+        alien: {
+          role: '续航长蛇', accent: '#4ade80', tint: 'rgba(74, 222, 128, 0.16)', tagBg: 'rgba(74, 222, 128, 0.20)',
+          tags: [
+            { col: '#ef4444', label: '孢毒弹幕' },
+            { col: '#22c55e', label: '共生再生' },
+            { col: '#38bdf8', label: '棘刺孢盾' },
+          ],
+        },
+      }[engine.activeSerpent];
+
+      ctx.save();
+      this.drawMattePill(serpX, serpY, serpW, serpH, Math.round(16 * s), 'rgba(13, 22, 40, 0.95)', serpentBadge.accent + '88');
+      ctx.save();
+      this.traceRoundedPath(serpX, serpY, serpW, serpH, Math.round(16 * s));
+      ctx.clip();
+      const sTint = ctx.createRadialGradient(serpX + serpW * 0.5, serpY, 10 * s, serpX + serpW * 0.5, serpY + serpH * 0.5, serpW * 0.58);
+      sTint.addColorStop(0, serpentBadge.tint);
+      sTint.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = sTint;
+      ctx.fillRect(serpX, serpY, serpW, serpH);
+      ctx.fillStyle = serpentBadge.accent;
+      this.fillRounded(serpX + serpW * 0.36, serpY + 1, serpW * 0.28, Math.max(2.5, 2.5 * s), 1.5 * s);
+      ctx.restore();
+
+      const stepBtn = Math.round(38 * s);
+      const stepPad = Math.round(10 * s);
+      const stepY = serpY + (serpH - stepBtn) / 2;
+      for (const [dir, bx] of [[-1, serpX + stepPad], [1, serpX + serpW - stepPad - stepBtn]] as const) {
+        ctx.fillStyle = 'rgba(25, 38, 62, 0.94)';
+        this.fillRounded(bx, stepY, stepBtn, stepBtn, Math.round(11 * s));
+        ctx.strokeStyle = serpentBadge.accent + '66';
+        ctx.lineWidth = Math.max(1.3, s);
+        this.strokeRounded(bx, stepY, stepBtn, stepBtn, Math.round(11 * s));
+
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2.5 * s;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const ax = bx + stepBtn / 2;
+        const ay = stepY + stepBtn / 2;
+        ctx.beginPath();
+        ctx.moveTo(ax + dir * -2.8 * s, ay - 5.8 * s);
+        ctx.lineTo(ax + dir * 3.8 * s, ay);
+        ctx.lineTo(ax + dir * -2.8 * s, ay + 5.8 * s);
+        ctx.stroke();
+      }
+
+      // Center content: HD Serpent Head portrait + Name + Role Pill + 3 Mutated Traits + 3-segment indicator!
+      const innerLeft = serpX + stepPad + stepBtn + Math.round(10 * s);
+      const innerRight = serpX + serpW - stepPad - stepBtn - Math.round(10 * s);
+
+      const headBoxSz = Math.round(40 * s);
+      const headCx = innerLeft + headBoxSz / 2;
+      const headCy = serpY + serpH * 0.45;
+      ctx.fillStyle = 'rgba(7, 13, 26, 0.85)';
+      this.fillRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
+      ctx.strokeStyle = serpentBadge.accent + '55';
+      ctx.lineWidth = Math.max(1.2, s);
+      this.strokeRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
+
+      const activeHeadSp = spriteRegistry.get(`hd_head_${engine.activeSerpent}`);
+      if (activeHeadSp) {
+        ctx.save();
+        ctx.translate(headCx, headCy);
+        ctx.rotate(Math.PI / 2);
+        const drawH = headBoxSz * 0.92;
+        const drawW = drawH * (activeHeadSp.width / Math.max(1, activeHeadSp.height));
+        ctx.drawImage(activeHeadSp, -drawW / 2, -drawH / 2, drawW, drawH);
+        ctx.restore();
+      }
+
+      const txtLeft = innerLeft + headBoxSz + Math.round(10 * s);
+      const txtMaxW = Math.max(80, innerRight - txtLeft);
+
+      // Row 1: Serpent Name + Role Badge
+      const sName = SERPENTS[engine.activeSerpent].name;
+      const nameFontPx = Math.round((portrait ? 16 : 17.5) * s);
+      const roleFontPx = Math.round(10.5 * s);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${nameFontPx}px system-ui, sans-serif`;
+      const sNameW = Math.min(txtMaxW * 0.65, ctx.measureText(sName).width);
+      ctx.fillText(sName, txtLeft, serpY + serpH * 0.39, txtMaxW * 0.65);
+
+      ctx.font = `800 ${roleFontPx}px system-ui, sans-serif`;
+      const roleW = ctx.measureText(serpentBadge.role).width + Math.round(13 * s);
+      const roleH = Math.round(17 * s);
+      const roleX = Math.min(innerRight - roleW, txtLeft + sNameW + Math.round(7 * s));
+      const roleY = serpY + serpH * 0.39 - roleH * 0.78;
+      ctx.fillStyle = serpentBadge.tagBg;
+      this.fillRounded(roleX, roleY, roleW, roleH, roleH / 2);
+      ctx.strokeStyle = serpentBadge.accent + '66';
+      ctx.lineWidth = Math.max(1, s * 0.8);
+      this.strokeRounded(roleX, roleY, roleW, roleH, roleH / 2);
+      ctx.fillStyle = serpentBadge.accent;
+      ctx.textAlign = 'center';
+      ctx.fillText(serpentBadge.role, roleX + roleW / 2, roleY + roleH * 0.72);
+
+      // Row 2: 3 Signature Mutated Core Tags
+      const tagFontPx = Math.round((portrait ? 10.2 : 11) * s);
+      ctx.font = `700 ${tagFontPx}px system-ui, sans-serif`;
+      let curTx = txtLeft;
+      const dotY = serpY + serpH * 0.69;
+      for (const tag of serpentBadge.tags) {
+        const tw = ctx.measureText(tag.label).width;
+        if (curTx + tw + 10 * s > innerRight + 4) break;
+        ctx.fillStyle = tag.col;
+        ctx.beginPath();
+        ctx.arc(curTx + 3.2 * s, dotY - 3.2 * s, 3.1 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#cbd5e1';
+        ctx.textAlign = 'left';
+        ctx.fillText(tag.label, curTx + 8.5 * s, dotY);
+        curTx += tw + Math.round(15 * s);
+      }
+
+      // Bottom 3-segment carousel indicator bar for the 3 playable monsters
+      const serpentOrder: readonly ThemeId[] = ['industrial', 'cyber', 'alien'];
+      const segW = Math.round(24 * s);
+      const segGap = Math.round(6 * s);
+      const segTotalW = segW * 3 + segGap * 2;
+      const segStartX = serpX + (serpW - segTotalW) / 2;
+      const segH = Math.max(3, Math.round(3.2 * s));
+      const segY = serpY + serpH - Math.round(7.5 * s);
+      serpentOrder.forEach((id, idx) => {
+        const sx = segStartX + idx * (segW + segGap);
+        ctx.fillStyle = engine.activeSerpent === id ? serpentBadge.accent : 'rgba(148, 163, 184, 0.34)';
+        this.fillRounded(sx, segY, segW, segH, segH / 2);
+      });
+      ctx.restore();
+
+      const stepHitW = stepBtn + stepPad + Math.round(14 * s);
+      this.hitRects.push({ id: 'armory:serpent_step:-1', x: serpX, y: serpY, w: stepHitW, h: serpH });
+      this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + serpW - stepHitW, y: serpY, w: stepHitW, h: serpH });
+      this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
+
+      // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + VANGUARD) ====================
+      const boostW = portrait ? Math.round(rowW * 0.30) : 132;
+      const rowGap = Math.round(10 * s);
+      const playW = rowW - boostW - rowGap;
+
+      const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
+      const playCx = rowX + playW / 2;
+      const playCy = ctaY + ctaH / 2;
+      const sheenPhase = (nowSec * 0.38) % 2.1;
+      ctx.save();
+      ctx.translate(playCx, playCy);
+      ctx.scale(breathe, breathe);
+      const ctaTop = activeSector >= 10 ? '#f43f5e' : activeSector >= 7 ? '#a855f7' : '#fbbf24';
+      const ctaBot = activeSector >= 10 ? '#be123c' : activeSector >= 7 ? '#7e22ce' : '#ea580c';
+      const ctaLip = activeSector >= 10 ? '#881337' : activeSector >= 7 ? '#581c87' : '#9a3412';
+      const ctaRim = activeSector >= 10 ? 'rgba(254, 205, 211, 0.80)' : activeSector >= 7 ? 'rgba(243, 232, 255, 0.80)' : 'rgba(254, 240, 138, 0.78)';
+      this.drawModernButton(
+        -playW / 2, -ctaH / 2, playW, ctaH, Math.round(14 * s), ctaDepth,
+        ctaTop, ctaBot, ctaLip, ctaRim,
+        sheenPhase,
+      );
+      ctx.textAlign = 'center';
+      const ctaText = activeSector >= 10 ? '☠  挑战地狱' : activeSector >= 7 ? '⚠  挑战困难' : '▶  开始作战';
+      ctx.font = `900 ${Math.round(21.5 * s)}px system-ui, sans-serif`;
+      ctx.strokeStyle = ctaLip;
+      ctx.lineWidth = 3.8 * s;
+      ctx.lineJoin = 'round';
+      ctx.strokeText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
+      ctx.restore();
+      this.hitRects.push({ id: 'start', x: rowX, y: ctaY, w: playW, h: ctaH + ctaDepth });
+
+      const boostX = rowX + playW + rowGap;
+      this.drawModernButton(
+        boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
+        this.vanguard ? '#10b981' : '#7c3aed',
+        this.vanguard ? '#047857' : '#5b21b6',
+        this.vanguard ? '#064e3b' : '#3b0764',
+        this.vanguard ? 'rgba(167, 243, 208, 0.72)' : 'rgba(221, 214, 254, 0.62)',
+      );
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(this.vanguard ? '✓ 已启用' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
+      ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
+      ctx.fillStyle = this.vanguard ? '#d1fae5' : '#fde047';
+      ctx.fillText(this.vanguard ? '开局+5核含★2' : '看视频+5核★2', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
+      ctx.restore();
+      this.hitRects.push({ id: 'armory:toggle_vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
     }
-
-    // Bottom 3-segment carousel indicator bar for the 3 playable monsters
-    const serpentOrder: readonly ThemeId[] = ['industrial', 'cyber', 'alien'];
-    const segW = Math.round(24 * s);
-    const segGap = Math.round(6 * s);
-    const segTotalW = segW * 3 + segGap * 2;
-    const segStartX = serpX + (serpW - segTotalW) / 2;
-    const segH = Math.max(3, Math.round(3.2 * s));
-    const segY = serpY + serpH - Math.round(7.5 * s);
-    serpentOrder.forEach((id, idx) => {
-      const sx = segStartX + idx * (segW + segGap);
-      ctx.fillStyle = engine.activeSerpent === id ? serpentBadge.accent : 'rgba(148, 163, 184, 0.34)';
-      this.fillRounded(sx, segY, segW, segH, segH / 2);
-    });
-    ctx.restore();
-
-    const stepHitW = stepBtn + stepPad + Math.round(14 * s);
-    this.hitRects.push({ id: 'armory:serpent_step:-1', x: serpX, y: serpY, w: stepHitW, h: serpH });
-    this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + serpW - stepHitW, y: serpY, w: stepHitW, h: serpH });
-    this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
-
-    // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + VANGUARD) ====================
-    const boostW = portrait ? Math.round(rowW * 0.30) : 132;
-    const rowGap = Math.round(10 * s);
-    const playW = rowW - boostW - rowGap;
-
-    const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
-    const playCx = rowX + playW / 2;
-    const playCy = ctaY + ctaH / 2;
-    const sheenPhase = (nowSec * 0.38) % 2.1;
-    ctx.save();
-    ctx.translate(playCx, playCy);
-    ctx.scale(breathe, breathe);
-    const ctaTop = activeSector >= 10 ? '#f43f5e' : activeSector >= 7 ? '#a855f7' : '#fbbf24';
-    const ctaBot = activeSector >= 10 ? '#be123c' : activeSector >= 7 ? '#7e22ce' : '#ea580c';
-    const ctaLip = activeSector >= 10 ? '#881337' : activeSector >= 7 ? '#581c87' : '#9a3412';
-    const ctaRim = activeSector >= 10 ? 'rgba(254, 205, 211, 0.80)' : activeSector >= 7 ? 'rgba(243, 232, 255, 0.80)' : 'rgba(254, 240, 138, 0.78)';
-    this.drawModernButton(
-      -playW / 2, -ctaH / 2, playW, ctaH, Math.round(14 * s), ctaDepth,
-      ctaTop, ctaBot, ctaLip, ctaRim,
-      sheenPhase,
-    );
-    ctx.textAlign = 'center';
-    const ctaText = activeSector >= 10 ? '☠  挑战地狱' : activeSector >= 7 ? '⚠  挑战困难' : '▶  开始作战';
-    ctx.font = `900 ${Math.round(21.5 * s)}px system-ui, sans-serif`;
-    ctx.strokeStyle = ctaLip;
-    ctx.lineWidth = 3.8 * s;
-    ctx.lineJoin = 'round';
-    ctx.strokeText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
-    ctx.restore();
-    this.hitRects.push({ id: 'start', x: rowX, y: ctaY, w: playW, h: ctaH + ctaDepth });
-
-    const boostX = rowX + playW + rowGap;
-    this.drawModernButton(
-      boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
-      this.vanguard ? '#10b981' : '#7c3aed',
-      this.vanguard ? '#047857' : '#5b21b6',
-      this.vanguard ? '#064e3b' : '#3b0764',
-      this.vanguard ? 'rgba(167, 243, 208, 0.72)' : 'rgba(221, 214, 254, 0.62)',
-    );
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(this.vanguard ? '✓ 已启用' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
-    ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
-    ctx.fillStyle = this.vanguard ? '#d1fae5' : '#fde047';
-    ctx.fillText('+5核含★2', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
-    ctx.restore();
-    this.hitRects.push({ id: 'armory:toggle_vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
 
     // ==================== 7. SLEEK MODERN FLAT-VECTOR BOTTOM NAVIGATION BAR ====================
     const cheapestUpgrade = getCheapestAvailableCoreUpgrade(save.upgrades);
@@ -3196,13 +3311,13 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
-  /** Prompts the player before overwriting an unfinished mid-run checkpoint from the Title screen. */
+  /** Clean 2-button confirmation modal before overwriting an unfinished mid-run checkpoint (Apple HIG / Material standard). */
   private drawConfirmOverwriteRunModal(save: GameSaveV2, w: number, h: number): void {
     this.drawBackdrop(w, h);
     const portrait = h > w;
     const s = portrait ? Math.max(1, Math.min(1.6, w / 390)) : 1;
-    const mw = portrait ? w - Math.round(36 * s) : Math.min(420, w - 40);
-    const mh = Math.round((portrait ? 268 : 254) * s);
+    const mw = portrait ? w - Math.round(36 * s) : Math.min(410, w - 40);
+    const mh = Math.round((portrait ? 214 : 204) * s);
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const pad = Math.round(20 * s);
@@ -3218,58 +3333,46 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffffff';
     ctx.font = `900 ${Math.round(19 * s)}px system-ui, sans-serif`;
-    ctx.fillText('存在未完成的战局', x + mw / 2, y + Math.round(48 * s));
+    ctx.fillText('放弃旧局并新开？', x + mw / 2, y + Math.round(48 * s));
 
     ctx.fillStyle = '#fde68a';
     ctx.font = `800 ${Math.round(13 * s)}px system-ui, sans-serif`;
     ctx.fillText(
-      ar ? `上次进度：第 ${ar.district} 区 · ${ar.segments.length} 节（${diffName}）` : '上次战局进度将被覆盖',
+      ar ? `进行中战局：第 ${ar.district} 区 · ${ar.segments.length} 节（${diffName}）` : '上次战局进度将被替换',
       x + mw / 2,
       y + Math.round(80 * s),
       mw - pad * 2,
     );
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('新开游戏会覆盖该战局进度（已赚金币自动保留）', x + mw / 2, y + Math.round(103 * s), mw - pad * 2);
+    ctx.fillText('新开后将替换该断点，已赚金币与最高战区全部保留', x + mw / 2, y + Math.round(104 * s), mw - pad * 2);
 
-    // Primary safe action: Resume unfinished run!
+    // Clean 2-button row: Left muted destructive confirm | Right safe neutral cancel
     const fullW = mw - pad * 2;
-    const mainH = Math.round(44 * s);
-    const depth = Math.round(4 * s);
-    const mainY = y + Math.round(124 * s);
-    this.drawModernButton(
-      x + pad, mainY, fullW, mainH, Math.round(11 * s), depth,
-      '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.78)',
-    );
-    ctx.fillStyle = '#ffffff';
-    ctx.font = `900 ${Math.round(14.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('▶ 继续上次作战', x + mw / 2, mainY + mainH * 0.64);
-    this.hitRects.push({ id: 'resume_saved_run', x: x + pad, y: mainY, w: fullW, h: mainH + depth });
-
-    // Bottom secondary row: Left destructive overwrite | Right neutral cancel
     const btnGap = Math.round(10 * s);
     const btnW = (fullW - btnGap) / 2;
-    const btnH = Math.round(40 * s);
-    const btnY = mainY + mainH + depth + Math.round(14 * s);
+    const btnH = Math.round(44 * s);
+    const btnDepth = Math.round(4 * s);
+    const btnY = y + mh - pad - btnH - btnDepth;
 
     this.drawModernButton(
-      x + pad, btnY, btnW, btnH, Math.round(11 * s), Math.round(3 * s),
+      x + pad, btnY, btnW, btnH, Math.round(11 * s), btnDepth,
       '#be123c', '#881337', '#4c0519', 'rgba(254, 205, 211, 0.50)',
     );
     ctx.fillStyle = '#ffe4e6';
     ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('覆盖并新开', x + pad + btnW / 2, btnY + btnH * 0.65);
-    this.hitRects.push({ id: 'confirm_new_run_overwrite', x: x + pad, y: btnY, w: btnW, h: btnH + Math.round(3 * s) });
+    ctx.fillText('放弃旧局并新开', x + pad + btnW / 2, btnY + btnH * 0.65, btnW - 10 * s);
+    this.hitRects.push({ id: 'confirm_new_run_overwrite', x: x + pad, y: btnY, w: btnW, h: btnH + btnDepth });
 
     const rBtnX = x + pad + btnW + btnGap;
     this.drawModernButton(
-      rBtnX, btnY, btnW, btnH, Math.round(11 * s), Math.round(3 * s),
-      '#334155', '#1e293b', '#0f172a', 'rgba(148, 163, 184, 0.45)',
+      rBtnX, btnY, btnW, btnH, Math.round(11 * s), btnDepth,
+      '#334155', '#1e293b', '#0f172a', 'rgba(148, 163, 184, 0.48)',
     );
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = '#f1f5f9';
     ctx.font = `800 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
     ctx.fillText('取消', rBtnX + btnW / 2, btnY + btnH * 0.65);
-    this.hitRects.push({ id: 'close_modal', x: rBtnX, y: btnY, w: btnW, h: btnH + Math.round(3 * s) });
+    this.hitRects.push({ id: 'close_modal', x: rBtnX, y: btnY, w: btnW, h: btnH + btnDepth });
     ctx.restore();
   }
 

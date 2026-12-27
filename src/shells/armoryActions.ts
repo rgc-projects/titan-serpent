@@ -97,8 +97,8 @@ export function createArmoryActions(
       if (action === 'reset_easy_start') {
         armory.selectSector(1);
       }
-      save.activeRun = null;
-      if (!ui.vanguard) { persist(); close(); engine.startRun(); return; }
+      // Delay clearing save.activeRun until the new run ACTUALLY launches (protects old run if vanguard ad fails/cancels!)
+      if (!ui.vanguard) { save.activeRun = null; persist(); close(); engine.startRun(); return; }
       kind = 'vanguard';
     } else if (kind === 'toggle_vanguard') {
       ui.vanguard = !ui.vanguard;
@@ -337,6 +337,7 @@ export function createArmoryActions(
         if (getSave() !== save || engine.phase !== 'title') return;
         if (kind === 'vanguard') {
           ui.vanguard = false;
+          save.activeRun = null;
           persist();
           close();
           engine.startRun({ vanguardAdBoost: true });
