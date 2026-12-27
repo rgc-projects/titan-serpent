@@ -54,8 +54,6 @@ export const CYBER_BOOST_MULTIPLIER = 1.18;
 export const THERMAL_RADIUS = 190;
 export const THERMAL_DAMAGE = 120;
 
-export const BIO_SHIELD_AMOUNT = 14;
-export const BIO_SHIELD_DURATION = 3;
 export const BIO_ENERGY_BONUS = 2400;
 
 /**

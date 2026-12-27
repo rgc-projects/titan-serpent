@@ -52,19 +52,39 @@ async function bootstrap(): Promise<void> {
   };
   applyAudioSettings();
 
-  const persist = (bank = false, reason: 'gameover' | 'exit' = 'gameover'): void => {
+  const persist = (bank = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): void => {
     engine.applyToSave(save, bank, reason);
     if (import.meta.env.DEV && sandbox) return;
     localStore.save(save);
-    void cloudSync.push();
+    if (reason !== 'checkpoint') void cloudSync.push();
+  };
+  let lastAutoSaveAt = performance.now();
+  const checkpointPersist = (force = false): void => {
+    if (import.meta.env.DEV && sandbox) return;
+    if (engine.phase !== 'playing' && engine.phase !== 'paused') return;
+    const nowMs = performance.now();
+    if (!force && nowMs - lastAutoSaveAt < 2000) return;
+    lastAutoSaveAt = nowMs;
+    persist(true, 'checkpoint');
   };
   const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
     if (save.settings.vibration) sdk.platform.vibrate(level);
   };
+  engine.events.on('run:started', () => {
+    checkpointPersist(true);
+  });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
   });
-  engine.events.on('core:merged', () => triggerVibrate('medium'));
+  engine.events.on('district:cleared', () => {
+    checkpointPersist(true);
+    void cloudSync.push();
+  });
+  engine.events.on('core:merged', () => {
+    triggerVibrate('medium');
+    checkpointPersist(false);
+  });
+  engine.events.on('core:mixed', () => checkpointPersist(false));
   engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
 
   const updateViewport = (): void => {
@@ -146,10 +166,24 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    if (action === 'resume_saved_run') {
+      if (save.activeRun && engine.resumeRun(save.activeRun)) {
+        modal = 'none';
+        checkpointPersist(true);
+        showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
+      }
+      return;
+    }
+    if (action === 'discard_saved_run') {
+      save.activeRun = null;
+      if (!(import.meta.env.DEV && sandbox)) localStore.save(save);
+      showToast('已清除断点战局（已赚金币与最高战区已保留）');
+      return;
+    }
     if (action === 'reset_easy_only') {
       engine.armory.selectSector(1);
       persist(false);
-      showToast('✓ 已切回简单难度（第1区起步）');
+      showToast('✓ 已切回简单难度（1.0× 敌军）');
       return;
     }
     if (action.startsWith('select_sector:')) {
@@ -161,17 +195,38 @@ async function bootstrap(): Promise<void> {
       engine.armory.selectSector(sec);
       modal = 'none';
       persist(false);
-      if (sec >= 10) showToast('☠ 已切换至地狱难度（第10区起步），极高危险！');
-      else if (sec >= 7) showToast('⚠ 已切换至困难难度（第7区起步），敌军火力大幅强化！');
-      else if (sec >= 4) showToast('✓ 已切换至普通难度（第4区起步）');
-      else showToast('✓ 已切换至简单难度（第1区起步）');
+      if (sec >= 10) showToast('☠ 已切换：地狱难度');
+      else if (sec >= 7) showToast('⚠ 已切换：困难难度');
+      else if (sec >= 4) showToast('✓ 已切换：普通难度');
+      else showToast('✓ 已切换：简单难度');
       return;
+    }
+    if (action === 'start' && engine.phase === 'title' && save.activeRun) {
+      modal = 'confirm_overwrite_run';
+      return;
+    }
+    if (action === 'confirm_new_run_overwrite' && engine.phase === 'title') {
+      save.activeRun = null;
+      if (!(import.meta.env.DEV && sandbox)) localStore.save(save);
+      if (engine.armory.selectedStartDistrict >= 7) {
+        modal = 'confirm_high_diff';
+        return;
+      }
+      modal = 'none';
+      return armoryAction('start');
     }
     if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
       modal = 'confirm_high_diff';
       return;
     }
     if (((action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') && engine.phase === 'title') || action.startsWith('armory:') || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
+    if (action === 'request_restart') { modal = 'confirm_restart'; return; }
+    if (action === 'confirm_restart_now') {
+      persist(true, 'exit');
+      modal = 'none';
+      engine.startRun();
+      return;
+    }
     if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); return; }
     if (action === 'open_themes') { modal = 'themes'; return; }
     if (action === 'open_upgrades') { modal = 'upgrades'; return; }
@@ -195,9 +250,25 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
-    if (action === 'pause') { engine.phase = engine.phase === 'playing' ? 'paused' : 'playing'; return; }
+    if (action === 'pause') {
+      engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
+      if (engine.phase === 'paused') checkpointPersist(true);
+      return;
+    }
     if (action === 'resume') { engine.phase = 'playing'; return; }
-    if (action === 'home') { persist(true, engine.phase === 'gameover' ? 'gameover' : 'exit'); engine.showTitle(); modal = 'none'; return; }
+    if (action === 'home') {
+      if (engine.phase === 'gameover') {
+        persist(true, 'gameover');
+      } else {
+        // Suspend-save active mid-run battle so the Home Lobby immediately shows `继续上次作战`!
+        persist(true, 'checkpoint');
+        void cloudSync.push();
+        showToast('✓ 战局已自动保存，随时可从主页继续作战');
+      }
+      engine.showTitle();
+      modal = 'none';
+      return;
+    }
     if (action === 'boost') { engine.activateBoost(); return; }
     if (action === 'skip_tutorial') { engine.completeTutorial(); persist(false); showToast('新手引导已完成，可在设置中重看'); return; }
     if (action === 'replay_tutorial') { engine.resetTutorial(); save.tutorialCompleted = false; persist(false); modal = 'none'; showToast('下次进入战斗将重新开启新手引导'); return; }
@@ -356,10 +427,17 @@ async function bootstrap(): Promise<void> {
     if (document.hidden) {
       sound.suspend();
       if (engine.phase === 'playing') { release(); keys.clear(); engine.phase = 'paused'; }
+      checkpointPersist(true);
     } else {
       sound.resume();
     }
   });
+  const flushOnUnload = (): void => {
+    if (labSuspended) return;
+    checkpointPersist(true);
+  };
+  window.addEventListener('pagehide', flushOnUnload);
+  window.addEventListener('beforeunload', flushOnUnload);
   if (import.meta.env.DEV) {
     void import('../../dev/DevLabOverlay').then(({ mountWaveTools }) => mountWaveTools(engine, (temporary) => {
       release();
@@ -416,6 +494,9 @@ async function bootstrap(): Promise<void> {
     }
 
     if (toastTimer > 0) { toastTimer = Math.max(0, toastTimer - dt); if (toastTimer === 0) toast = ''; }
+    if (engine.phase === 'playing' && now - lastAutoSaveAt >= 8000) {
+      checkpointPersist(true);
+    }
     const x = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
     const y = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
     if (engine.phase === 'playing' && (x !== 0 || y !== 0)) {

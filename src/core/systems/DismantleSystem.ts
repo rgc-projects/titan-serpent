@@ -1,3 +1,4 @@
+import { getPodSpriteKey, getTurretSpriteKey } from '../data/coreSprites';
 import { BIOME_FACTIONS, bossRig } from '../data/factions';
 import type { Building, BossPartKey, CoreColor, CoreTier, Enemy, LootPickup, ThemeId, WreckageChunk } from '../types';
 import type { SerpentSystem } from './SerpentSystem';
@@ -27,38 +28,12 @@ const UNIT_PALETTE: Record<string, [string, string]> = {
 const POD_COLORS: Record<CoreColor, [string, string]> = {
   red: ['#dc2626', '#fca5a5'],
   yellow: ['#eab308', '#fef08a'],
+  shield: ['#0891b2', '#a5f3fc'],
   blue: ['#2563eb', '#93c5fd'],
   orange: ['#ea580c', '#fdba74'],
   green: ['#16a34a', '#86efac'],
   purple: ['#9333ea', '#e9d5ff'],
 };
-
-const POD_SPRITE_KEYS: Record<CoreColor, string> = {
-  red: 'hd_pod_red',
-  yellow: 'hd_pod_yellow',
-  blue: 'hd_pod_blue_shield',
-  orange: 'hd_pod_orange',
-  green: 'hd_pod_green_repair',
-  purple: 'hd_pod_purple',
-};
-
-const TURRET_SPRITE_KEYS: Partial<Record<CoreColor, string>> = {
-  red: 'hd_turret_red',
-  yellow: 'hd_turret_yellow',
-  orange: 'hd_turret_orange',
-  purple: 'hd_turret_purple',
-};
-
-function resolveSkinPodKey(skin: ThemeId, color: CoreColor): string {
-  if (skin === 'industrial') return POD_SPRITE_KEYS[color] ?? 'hd_pod_red';
-  return `hd_pod_${skin}_${color}`;
-}
-
-function resolveSkinTurretKey(skin: ThemeId, color: CoreColor): string | undefined {
-  if (!TURRET_SPRITE_KEYS[color]) return undefined;
-  if (skin === 'industrial') return TURRET_SPRITE_KEYS[color];
-  return `hd_turret_${skin}_${color}`;
-}
 
 interface KaijuRigSpec {
   readonly key: string;
@@ -962,7 +937,7 @@ export function spawnFriendlySegmentDismantle(
       baseSpeed: 130, baseVz: 125, baseZ: 8, baseTtl: 1.15,
     });
   }
-  const turretKey = resolveSkinTurretKey(skin, color);
+  const turretKey = getTurretSpriteKey(skin, color);
   if (turretKey) {
     spawnWholeSpritePart(outWreckage, allocId, {
       cx: x, cy: y, localX: 0, localY: 0, rot: angle,
@@ -973,7 +948,7 @@ export function spawnFriendlySegmentDismantle(
   }
   spawnSpriteSlices(outWreckage, allocId, {
     cx: x, cy: y, rot: angle,
-    spriteKey: resolveSkinPodKey(skin, color),
+    spriteKey: getPodSpriteKey(skin, color),
     fullW: podSize, fullH: podSize,
     regions: buildGridRegions(2, 2),
     scale: 'friendly', shape: 'pod_shard', color: primary, trimColor: trim,

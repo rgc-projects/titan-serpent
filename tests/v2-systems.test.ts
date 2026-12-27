@@ -170,7 +170,7 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
     // Forge grants 18 shield on triple-merge + 1.08x snap radius
     const gap = engine.serpent.getGapPoint(1);
     engine.serpent.insertCore(1, 'red', 1, gap.x, gap.y);
-    expect(engine.serpent.segments[0].shieldHp).toBe(18);
+    expect(engine.serpent.segments[1].shieldHp).toBe(18);
 
     // Hunter deals +10% damage to Boss escorts
     const boss = engine.combat.spawnBoss(1, engine.serpent.headX, engine.serpent.headY, 'dreadnought', true);
@@ -187,32 +187,32 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
     expect(maxMeta.bountyMult).toBeCloseTo(1.32, 4);
   });
 
-  it('merges 3 Blue Shields cleanly across drag, reorder, and quick-tap, and spawns scaled dismantle wreckage & Boss loot', () => {
+  it('merges 3 Independent Shields cleanly across drag, reorder, and quick-tap, and spawns scaled dismantle wreckage & Boss loot', () => {
     const engine = new GameEngine();
     engine.startRun(707);
     engine.combat.buildings = [];
     engine.combat.enemies = [];
 
-    // 1. Quick-tapping a Blue★1 airdrop smartly snaps into [Blue★1, Blue★1] instead of tail-dumping!
+    // 1. Quick-tapping a Independent★1 airdrop smartly snaps into [Independent★1, Independent★1] instead of tail-dumping!
     engine.serpent.reset([
       { color: 'orange', tier: 1 },
-      { color: 'blue', tier: 1 },
-      { color: 'blue', tier: 1 },
+      { color: 'shield', tier: 1 },
+      { color: 'shield', tier: 1 },
       { color: 'green', tier: 1 },
     ]);
     engine.airdrops = [];
-    const drop = engine.spawnBattlefieldAirdrop(engine.serpent.headX + 260, engine.serpent.headY, 'blue');
+    const drop = engine.spawnBattlefieldAirdrop(engine.serpent.headX + 260, engine.serpent.headY, 'shield');
     const p = engine.worldToScreen(drop.x, drop.y);
     expect(engine.beginDragFromAirdrop(drop.id, p.x, p.y)).toBe(true);
     expect(engine.endDrag()).toBe(true);
-    expect(engine.serpent.segments.some((s) => s.color === 'blue' && s.tier === 2)).toBe(true);
+    expect(engine.serpent.segments.some((s) => s.color === 'shield' && s.tier === 2)).toBe(true);
 
-    // 2. Three Blue★2 Shields merge cleanly into ★3 Ultimate Shield!
-    engine.serpent.reset([{ color: 'blue', tier: 2 }, { color: 'blue', tier: 2 }]);
-    const res3 = engine.serpent.insertCore(2, 'blue', 2);
+    // 2. Three Independent★2 Shields merge cleanly into ★3 Ultimate Shield!
+    engine.serpent.reset([{ color: 'shield', tier: 2 }, { color: 'shield', tier: 2 }]);
+    const res3 = engine.serpent.insertCore(2, 'shield', 2);
     expect(res3.merged).toBe(1);
     expect(engine.serpent.segments).toHaveLength(1);
-    expect(engine.serpent.segments[0].color).toBe('blue');
+    expect(engine.serpent.segments[0].color).toBe('shield');
     expect(engine.serpent.segments[0].tier).toBe(3);
 
     // 3. Scaled enemy dismantle wreckage uses REAL original HD sprite keys & sub-parts!

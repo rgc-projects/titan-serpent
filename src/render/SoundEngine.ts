@@ -20,6 +20,7 @@ export type SfxKey =
   | 'ui_click'
   | 'ui_upgrade'
   | 'alert_warn'
+  | 'orbital_detect_alarm'
   | 'boss_horn_helicarrier'
   | 'boss_horn_kaiju'
   | 'elite_alert'
@@ -53,6 +54,7 @@ export const SFX_KEYS: readonly SfxKey[] = [
   'ui_click',
   'ui_upgrade',
   'alert_warn',
+  'orbital_detect_alarm',
   'boss_horn_helicarrier',
   'boss_horn_kaiju',
   'elite_alert',
@@ -85,7 +87,7 @@ const KEY_COOLDOWN_MS: Partial<Record<SfxKey, number>> = {
 
 export const VOICE_LIMITS = {
   gatling: [2, 110], missile: [2, 130], flame_laser: [2, 140], head_breath: [1, 320], impact: [4, 80],
-  support: [2, 400], pickup_merge: [2, 90], priority_alert: [4, 0],
+  arc: [2, 180], support: [2, 400], pickup_merge: [2, 90], priority_alert: [4, 0],
 } as const;
 type Category = keyof typeof VOICE_LIMITS;
 const CATEGORY: Record<SfxKey, Category> = {
@@ -95,7 +97,7 @@ const CATEGORY: Record<SfxKey, Category> = {
   core_pickup: 'pickup_merge', core_hover_lock: 'pickup_merge', core_snap: 'pickup_merge',
   core_merge: 'pickup_merge', core_mix: 'pickup_merge', loot_coin: 'pickup_merge',
   ui_click: 'priority_alert', ui_upgrade: 'priority_alert', boost_ignite: 'priority_alert',
-  alert_warn: 'priority_alert', elite_alert: 'priority_alert', explosion_boss: 'priority_alert',
+  alert_warn: 'priority_alert', orbital_detect_alarm: 'priority_alert', elite_alert: 'priority_alert', explosion_boss: 'priority_alert',
   boss_horn_helicarrier: 'priority_alert', boss_horn_kaiju: 'priority_alert',
 };
 
@@ -129,6 +131,7 @@ export class SoundEngine {
   private compressor: DynamicsCompressorNode | null = null;
   private masterGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
+  private orbitalGain: GainNode | null = null;
   private bgmGain: GainNode | null = null;
   private muted = false;
   private bgmVolumeScale = 1;
@@ -145,6 +148,18 @@ export class SoundEngine {
   private bossWasPresent = false;
   private bossIntroEndsAt = 0;
   private currentBgmTargetVol = BGM_PLAY_VOLUME;
+  private readonly orbitalSessions = new Map<number, {
+    alert: Array<{ node: AudioNode; gain?: GainNode }>;
+    suction: Array<{ node: AudioNode; gain?: GainNode }>;
+    impacts: Array<Array<{ node: AudioNode; gain?: GainNode }>>;
+  }>();
+  private lastOrbitalHeadBlockAt = 0;
+  private lastOrbitalBodyBlockAt = 0;
+  private lastOrbitalOverloadAt = 0;
+  private lastOrbitalBreachAt = 0;
+  private lastOrbitalImpactMs = 0;
+  private lastSegmentBreakAudioMs = 0;
+  private sfxDuckUntil = 0;
 
   constructor(private readonly engine: GameEngine) {
     const alert = (key: SfxKey, rate: number, volume: number) =>
@@ -188,10 +203,14 @@ export class SoundEngine {
     this.engine.events.on('weapon:fired', (payload) => {
       // Keep passive periodic Green Repair ticks silent in battle (zero repetitive chime/piano fatigue!)
       if (payload.color === 'green') return;
+      if (payload.color === 'blue') {
+        this.playSfx('shield_pulse', 0.22, 1.18, 0.06, 0, 'arc');
+        return;
+      }
       const pickByColor: Record<string, [SfxKey, number, number, number]> = {
         red: ['laser_retro', 0.40, 0.96, 0.05],
         yellow: ['laser_small', 0.24, 0.98, 0.05],
-        blue: ['shield_pulse', 0.18, 1.0, 0.04],
+        shield: ['shield_pulse', 0.18, 1.0, 0.04],
         orange: ['thruster_fire', 0.34, 1.0, 0.05],
         purple: ['laser_heavy', 0.42, 1.0, 0.04],
       };
@@ -226,8 +245,20 @@ export class SoundEngine {
     });
 
     this.engine.events.on('segment:destroyed', () => {
-      this.playSfx('impact_metal', 0.62, 0.82, 0.05);
-      this.playSfx('explosion_med', 0.52, 0.86, 0.05, 0.03);
+      const nowMs = globalThis.performance?.now?.() ?? Date.now();
+      if (nowMs - this.lastSegmentBreakAudioMs < 80) return;
+      this.lastSegmentBreakAudioMs = nowMs;
+      const fromOrbital = nowMs - this.lastOrbitalImpactMs < 260;
+      this.playSfx('impact_metal', 0.60, 0.78, 0.04);
+      this.playSfx('explosion_med', fromOrbital ? 0.22 : 0.44, 0.86, 0.05, 0.03);
+    });
+
+    this.engine.events.on('segment:magnet_pull', () => {
+      this.playSegmentMagnetPull();
+    });
+
+    this.engine.events.on('segment:reconnected', () => {
+      this.playSegmentReconnect();
     });
 
     this.engine.events.on('serpent:collapsing', () => {
@@ -291,6 +322,419 @@ export class SoundEngine {
     this.engine.events.on('head:breath', () => {
       this.playSerpentBreathSfx();
     });
+
+    // Phase 0 (t = 0.00s, early-warning center flash): high-pitched movie command-center radar detection siren!
+    this.engine.events.on('orbital:lock', ({ isBarrage }) => {
+      this.playOrbitalDetectAlarm(isBarrage === true);
+    });
+
+    // Phase 1 (t = 2.60s, ground reticles drop + full-width crimson hazard tapes): restore original deep red alert + capacitor hum!
+    this.engine.events.on('orbital:acquire', ({ isBarrage, salvoId }) => {
+      this.playOrbitalRedAlert(isBarrage === true, salvoId ?? 0);
+    });
+
+    this.engine.events.on('orbital:calibrate', ({ step, salvoId, salvoIndex }) => {
+      this.playOrbitalCalibrateClick(step, salvoId ?? 0, salvoIndex ?? 0);
+    });
+
+    this.engine.events.on('orbital:implosion', ({ duration, salvoId, salvoIndex }) => {
+      this.playOrbitalImplosion(duration, salvoId ?? 0, salvoIndex ?? 0);
+    });
+
+    this.engine.events.on('orbital:impact', ({ salvoId, salvoIndex, coreDestroyed, headKilled }) => {
+      this.lastOrbitalImpactMs = globalThis.performance?.now?.() ?? Date.now();
+      this.playOrbitalImpact(salvoId ?? 0, salvoIndex ?? 0);
+      if (headKilled || coreDestroyed > 0) this.playOrbitalEventCue('breach');
+    });
+
+    this.engine.events.on('orbital:shield_block', ({ isHead, overloaded }) => {
+      this.playOrbitalEventCue(isHead ? 'head_block' : 'body_block');
+      if (overloaded) this.playOrbitalEventCue('overload');
+    });
+
+    this.engine.events.on('segment:shield_break', () => {
+      this.playSfx('shield_pulse', 0.34, 0.78, 0.03, 0, 'support');
+    });
+
+    this.engine.events.on('run:gameover', () => this.stopOrbitalAudio());
+    this.engine.events.on('run:started', () => this.stopOrbitalAudio());
+  }
+
+  private getOrCreateOrbitalSession(salvoId: number) {
+    let sess = this.orbitalSessions.get(salvoId);
+    if (!sess) {
+      sess = { alert: [], suction: [], impacts: [] };
+      this.orbitalSessions.set(salvoId, sess);
+      if (this.orbitalSessions.size > 4) {
+        const oldest = this.orbitalSessions.keys().next().value;
+        if (oldest !== undefined && oldest !== salvoId) {
+          this.fadeOutOrbitalGroup(this.orbitalSessions.get(oldest)?.alert ?? []);
+          this.orbitalSessions.delete(oldest);
+        }
+      }
+    }
+    return sess;
+  }
+
+  private fadeOutOrbitalGroup(group: Array<{ node: AudioNode; gain?: GainNode }>): void {
+    const now = this.audio?.currentTime ?? 0;
+    for (const item of group) {
+      try {
+        if (item.gain && this.audio) {
+          item.gain.gain.cancelScheduledValues(now);
+          item.gain.gain.setTargetAtTime(0.0001, now, 0.012);
+        }
+        if ('stop' in item.node && typeof (item.node as OscillatorNode).stop === 'function') {
+          (item.node as OscillatorNode).stop(now + 0.035);
+        }
+      } catch {
+        // Ignore already-stopped nodes
+      }
+    }
+    group.length = 0;
+  }
+
+  private stopOrbitalAudio(): void {
+    for (const sess of this.orbitalSessions.values()) {
+      this.fadeOutOrbitalGroup(sess.alert);
+      this.fadeOutOrbitalGroup(sess.suction);
+      for (const imp of sess.impacts) this.fadeOutOrbitalGroup(imp);
+    }
+    this.orbitalSessions.clear();
+  }
+
+  /** Brief ducking on non-priority combat SFX so strategic alerts & 140ms vacuum pause cut cleanly! */
+  private duckCombatSfx(delaySec: number, holdSec = 0.16, recoverSec = 0.32, duckRatio = 0.42): void {
+    if (!this.audio || !this.sfxGain || this.muted) return;
+    const now = this.audio.currentTime;
+    const start = now + Math.max(0, delaySec);
+    if (start + holdSec <= this.sfxDuckUntil && duckRatio > 0.45) return;
+    this.sfxDuckUntil = Math.max(this.sfxDuckUntil, start + holdSec + recoverSec);
+    const base = Math.max(0.0001, 0.92 * this.sfxVolumeScale);
+    const ducked = Math.max(0.0001, base * duckRatio);
+    this.sfxGain.gain.cancelScheduledValues(start);
+    this.sfxGain.gain.setValueAtTime(base, start);
+    this.sfxGain.gain.linearRampToValueAtTime(ducked, start + 0.025);
+    this.sfxGain.gain.setValueAtTime(ducked, start + holdSec);
+    this.sfxGain.gain.linearRampToValueAtTime(base, start + holdSec + recoverSec);
+  }
+
+  /** Helper for clean click-free procedural Web Audio voices routed into a bus node (never bypassing limiter!). */
+  private playSynthTone(
+    type: OscillatorType,
+    fStart: number,
+    fEnd: number,
+    filterFreq: number,
+    filterQ: number,
+    attackSec: number,
+    holdSec: number,
+    decaySec: number,
+    peakGain: number,
+    dest: AudioNode | null,
+    delaySec = 0,
+    filterType: BiquadFilterType = 'lowpass',
+    group?: Array<{ node: AudioNode; gain?: GainNode }>,
+  ): void {
+    if (!this.audio || !dest || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
+    const ctx = this.audio;
+    const t0 = ctx.currentTime + Math.max(0, delaySec);
+    const osc = ctx.createOscillator();
+    const filt = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(20, fStart), t0);
+    if (fEnd !== fStart) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, fEnd), t0 + attackSec + holdSec + decaySec);
+    }
+    filt.type = filterType;
+    filt.frequency.setValueAtTime(filterFreq, t0);
+    filt.Q.setValueAtTime(filterQ, t0);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(Math.max(0.0002, peakGain), t0 + attackSec);
+    if (holdSec > 0.001) gain.gain.setValueAtTime(Math.max(0.0002, peakGain), t0 + attackSec + holdSec);
+    const tEnd = t0 + attackSec + holdSec + decaySec;
+    gain.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+    osc.connect(filt);
+    filt.connect(gain);
+    gain.connect(dest);
+    osc.start(t0);
+    osc.stop(tEnd + 0.015);
+    group?.push({ node: osc, gain });
+  }
+
+  /** Pure sampled magnetic pull sound (zero synthetic beep!) as severed spine pulls back. */
+  playSegmentMagnetPull(): void {
+    this.playSfx('core_hover_lock', 0.38, 1.14, 0.02, 0, 'pickup_merge');
+  }
+
+  /** Pure sampled heavy KA-CHUNK snap when severed spine locks back together. */
+  playSegmentReconnect(): void {
+    this.playSfx('core_snap', 0.68, 0.92, 0.02, 0, 'pickup_merge');
+    this.playSfx('impact_metal', 0.36, 1.15, 0.03, 0.02);
+  }
+
+  /** Lab Soundboard preview helpers for composite cues. */
+  previewOrbitalDetectAlarm(): void {
+    this.unlock();
+    this.playOrbitalDetectAlarm(true);
+  }
+
+  previewOrbitalTripleAlert(): void {
+    this.unlock();
+    this.playOrbitalRedAlert(true, 999);
+  }
+
+  previewSegmentSever(): void {
+    this.unlock();
+    this.lastPlayedAt.delete('impact_metal');
+    this.lastPlayedAt.delete('explosion_med');
+    this.playSfx('impact_metal', 0.60, 0.78, 0.02);
+    this.playSfx('explosion_med', 0.44, 0.86, 0.02, 0.03);
+  }
+
+  previewSegmentReconnect(): void {
+    this.unlock();
+    this.lastPlayedAt.delete('core_hover_lock');
+    this.lastPlayedAt.delete('core_snap');
+    this.playSegmentMagnetPull();
+    this.playSfx('core_snap', 0.68, 0.92, 0.02, 0.24, 'pickup_merge');
+    this.playSfx('impact_metal', 0.36, 1.15, 0.02, 0.26);
+  }
+
+  /** Dedicated split orbital shield/breach SFX so head perfect-block NEVER gets eaten by body cooldowns! */
+  private playOrbitalEventCue(kind: 'head_block' | 'body_block' | 'overload' | 'breach'): void {
+    const nowMs = performance.now();
+    if (kind === 'head_block') {
+      if (nowMs - this.lastOrbitalHeadBlockAt < 250) return;
+      this.lastOrbitalHeadBlockAt = nowMs;
+      this.playSfx('shield_pulse', 0.72, 1.16, 0.015, 0, 'priority_alert');
+    } else if (kind === 'body_block') {
+      if (nowMs - this.lastOrbitalBodyBlockAt < 180) return;
+      this.lastOrbitalBodyBlockAt = nowMs;
+      this.playSfx('shield_pulse', 0.44, 1.04, 0.02, 0, 'priority_alert');
+    } else if (kind === 'overload') {
+      if (nowMs - this.lastOrbitalOverloadAt < 220) return;
+      this.lastOrbitalOverloadAt = nowMs;
+      this.playSfx('core_snap', 0.48, 0.68, 0.02, 0.04, 'priority_alert');
+    } else {
+      if (nowMs - this.lastOrbitalBreachAt < 350) return;
+      this.lastOrbitalBreachAt = nowMs;
+      this.playSfx('explosion_heavy', 0.62, 0.72, 0.02, 0, 'priority_alert');
+    }
+  }
+
+  private lastOrbitalClickAt = 0;
+
+  /** Lead beam plays 3 ascending radar calibration clicks + lock; secondary beams play subtle -6dB lock clicks only! */
+  private playOrbitalCalibrateClick(step: number, _salvoId = 0, salvoIndex = 0): void {
+    if (!this.audio || !this.orbitalGain || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
+    if (salvoIndex > 0 && step < 4) return;
+    const now = this.audio.currentTime;
+    if (now - this.lastOrbitalClickAt < 0.09) return;
+    this.lastOrbitalClickAt = now;
+    const ctx = this.audio;
+    const out = this.orbitalGain;
+
+    const freqs = [440, 523.25, 622.25, 784];
+    const baseFreq = freqs[Math.max(0, Math.min(freqs.length - 1, step - 1))];
+    const pips = step >= 4 && salvoIndex === 0 ? [0, 0.075] : [0];
+    const volScale = salvoIndex > 0 ? 0.50 : 1.0;
+    for (const off of pips) {
+      const osc = ctx.createOscillator();
+      const filt = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(baseFreq, now + off);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.96, now + off + 0.07);
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(1400, now + off);
+      gain.gain.setValueAtTime(0.0001, now + off);
+      gain.gain.linearRampToValueAtTime((step >= 4 ? 0.17 : 0.13) * volScale, now + off + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + off + 0.085);
+      osc.connect(filt);
+      filt.connect(gain);
+      gain.connect(out);
+      osc.start(now + off);
+      osc.stop(now + off + 0.095);
+    }
+  }
+
+  /**
+   * High-pitched cinema military/command-center early-warning alarm played when inbound orbital strike is detected:
+   * - Unified 2 rising siren cycles (~2.05s single / ~1.97s barrage) locked cleanly to the center military plate's
+   *   display & fade-out window so the plate NEVER disappears while the 2nd wail is still playing!
+   */
+  private playOrbitalDetectAlarm(isBarrage = false): void {
+    this.duckBgm(isBarrage ? 2.05 : 2.00);
+    this.duckCombatSfx(0, 1.55, 0.28, isBarrage ? 0.66 : 0.68);
+    this.playSfx(
+      'orbital_detect_alarm',
+      isBarrage ? 0.56 : 0.50,
+      isBarrage ? 1.04 : 1.00,
+      0.004,
+      0,
+      'priority_alert',
+    );
+  }
+
+  /**
+   * Supreme Red Alert (original untouched version): plays iconic real sampled `alert_warn` ONCE cleanly
+   * alongside the original warm 3-pulse low-end swell & orbital capacitor hum!
+   */
+  private playOrbitalRedAlert(isBarrage = false, salvoId = 0): void {
+    const sess = this.getOrCreateOrbitalSession(salvoId);
+    this.fadeOutOrbitalGroup(sess.alert);
+    this.duckBgm(isBarrage ? 5.2 : 4.8);
+    this.duckCombatSfx(0, 1.45, 0.28, 0.60);
+    const baseRate = isBarrage ? 0.80 : 0.84;
+    this.playSfx('alert_warn', isBarrage ? 0.76 : 0.70, baseRate, 0.005, 0.00, 'priority_alert');
+    if (!this.audio || !this.orbitalGain || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
+
+    const ctx = this.audio;
+    const now = ctx.currentTime;
+    const out = this.orbitalGain;
+
+    const offsets = [0.02, 0.78, 1.54];
+    for (const offset of offsets) {
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
+      const filt = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      oscA.type = 'sawtooth';
+      oscB.type = 'triangle';
+      const fHi = isBarrage ? 174.6 : 196;
+      oscA.frequency.setValueAtTime(fHi, now + offset);
+      oscA.frequency.exponentialRampToValueAtTime(fHi * 0.75, now + offset + 0.44);
+      oscB.frequency.setValueAtTime(fHi * 0.5, now + offset);
+      oscB.frequency.exponentialRampToValueAtTime(fHi * 0.375, now + offset + 0.44);
+      filt.type = 'lowpass';
+      filt.frequency.setValueAtTime(740, now + offset);
+      filt.frequency.exponentialRampToValueAtTime(320, now + offset + 0.48);
+      gain.gain.setValueAtTime(0.0001, now + offset);
+      gain.gain.linearRampToValueAtTime(isBarrage ? 0.24 : 0.20, now + offset + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.52);
+      oscA.connect(filt);
+      oscB.connect(filt);
+      filt.connect(gain);
+      gain.connect(out);
+      oscA.start(now + offset);
+      oscB.start(now + offset);
+      oscA.stop(now + offset + 0.56);
+      oscB.stop(now + offset + 0.56);
+      sess.alert.push({ node: oscA, gain }, { node: oscB, gain });
+    }
+
+    // Continuous warm orbital capacitor hum across pre-implosion window
+    const hum = ctx.createOscillator();
+    const humFilt = ctx.createBiquadFilter();
+    const humGain = ctx.createGain();
+    hum.type = 'triangle';
+    hum.frequency.setValueAtTime(98, now + 0.45);
+    hum.frequency.exponentialRampToValueAtTime(280, now + 4.25);
+    humFilt.type = 'lowpass';
+    humFilt.frequency.setValueAtTime(380, now + 0.45);
+    humFilt.frequency.exponentialRampToValueAtTime(1020, now + 4.25);
+    humGain.gain.setValueAtTime(0.0001, now + 0.45);
+    humGain.gain.linearRampToValueAtTime(0.11, now + 3.75);
+    humGain.gain.linearRampToValueAtTime(0.0001, now + 4.28);
+    hum.connect(humFilt);
+    humFilt.connect(humGain);
+    humGain.connect(out);
+    hum.start(now + 0.45);
+    hum.stop(now + 4.32);
+    sess.alert.push({ node: hum, gain: humGain });
+  }
+
+  /** Lead beam plays full vacuum suction + 140ms pre-impact combat bus ducking; secondary beams play subtle chime! */
+  private playOrbitalImplosion(duration = 0.85, salvoId = 0, salvoIndex = 0): void {
+    const sess = this.getOrCreateOrbitalSession(salvoId);
+    if (salvoIndex > 0) {
+      this.playOrbitalCalibrateClick(4, salvoId, salvoIndex);
+      return;
+    }
+    this.fadeOutOrbitalGroup(sess.alert);
+    this.fadeOutOrbitalGroup(sess.suction);
+    this.duckBgm(duration + 1.3);
+    const sweepEnd = Math.max(0.22, duration - 0.14);
+    this.duckCombatSfx(sweepEnd, 0.16, 0.32, 0.42);
+    if (!this.audio || !this.orbitalGain || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
+    const ctx = this.audio;
+    const now = ctx.currentTime;
+    const out = this.orbitalGain;
+
+    const osc = ctx.createOscillator();
+    const filt = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(420, now);
+    osc.frequency.exponentialRampToValueAtTime(64, now + sweepEnd);
+    filt.type = 'lowpass';
+    filt.Q.setValueAtTime(3.0, now);
+    filt.frequency.setValueAtTime(1320, now);
+    filt.frequency.exponentialRampToValueAtTime(180, now + sweepEnd);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.24, now + sweepEnd * 0.72);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + sweepEnd);
+    osc.connect(filt);
+    filt.connect(gain);
+    gain.connect(out);
+    osc.start(now);
+    osc.stop(now + sweepEnd + 0.02);
+    sess.suction.push({ node: osc, gain });
+  }
+
+  /** Independent per-beam orbital impact (max 2 concurrent low-frequency tails — NEVER cuts off sibling impacts!) */
+  private playOrbitalImpact(salvoId = 0, salvoIndex = 0): void {
+    const sess = this.getOrCreateOrbitalSession(salvoId);
+    if (salvoIndex === 0) {
+      this.fadeOutOrbitalGroup(sess.suction);
+    }
+    this.duckBgm(1.6);
+    const punchScale = salvoIndex === 0 ? 1.0 : 0.78;
+    this.playSfx('explosion_boss', 0.88 * punchScale, 0.86 + salvoIndex * 0.04, 0.01, 0, 'priority_alert');
+    if (!this.audio || !this.orbitalGain || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
+
+    while (sess.impacts.length >= 2) {
+      const oldest = sess.impacts.shift();
+      if (oldest) this.fadeOutOrbitalGroup(oldest);
+    }
+
+    const ctx = this.audio;
+    const now = ctx.currentTime;
+    const out = this.orbitalGain;
+
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(96 + salvoIndex * 4, now);
+    sub.frequency.exponentialRampToValueAtTime(26, now + 0.78);
+    subGain.gain.setValueAtTime(0.0001, now);
+    subGain.gain.linearRampToValueAtTime(0.48 * punchScale, now + 0.015);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.88);
+    sub.connect(subGain);
+    subGain.connect(out);
+    sub.start(now);
+    sub.stop(now + 0.92);
+
+    const roar = ctx.createOscillator();
+    const roarFilt = ctx.createBiquadFilter();
+    const roarGain = ctx.createGain();
+    roar.type = 'sawtooth';
+    roar.frequency.setValueAtTime(132 + salvoIndex * 8, now);
+    roar.frequency.exponentialRampToValueAtTime(48, now + 0.68);
+    roarFilt.type = 'lowpass';
+    roarFilt.frequency.setValueAtTime(880, now);
+    roarFilt.frequency.exponentialRampToValueAtTime(220, now + 0.78);
+    roarGain.gain.setValueAtTime(0.0001, now);
+    roarGain.gain.linearRampToValueAtTime(0.20 * punchScale, now + 0.02);
+    roarGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.84);
+    roar.connect(roarFilt);
+    roarFilt.connect(roarGain);
+    roarGain.connect(out);
+    roar.start(now);
+    roar.stop(now + 0.88);
+
+    sess.impacts.push([{ node: sub, gain: subGain }, { node: roar, gain: roarGain }]);
   }
 
   get isMuted(): boolean { return this.muted; }
@@ -309,10 +753,16 @@ export class SoundEngine {
 
   setSfxVolume(vol: number): void {
     this.sfxVolumeScale = Math.max(0, Math.min(1, Math.round(vol * 100) / 100));
-    if (this.sfxGain && this.audio) {
+    if (this.audio) {
       const now = this.audio.currentTime;
-      this.sfxGain.gain.cancelScheduledValues(now);
-      this.sfxGain.gain.setTargetAtTime(0.92 * this.sfxVolumeScale, now, 0.04);
+      if (this.sfxGain) {
+        this.sfxGain.gain.cancelScheduledValues(now);
+        this.sfxGain.gain.setTargetAtTime(0.92 * this.sfxVolumeScale, now, 0.04);
+      }
+      if (this.orbitalGain) {
+        this.orbitalGain.gain.cancelScheduledValues(now);
+        this.orbitalGain.gain.setTargetAtTime(0.90 * this.sfxVolumeScale, now, 0.04);
+      }
     }
   }
 
@@ -422,12 +872,14 @@ export class SoundEngine {
 
   dispose(): void {
     this.muted = true;
+    this.stopOrbitalAudio();
     this.stopBgm(0);
     const ctx = this.audio;
     this.audio = null;
     this.compressor = null;
     this.masterGain = null;
     this.sfxGain = null;
+    this.orbitalGain = null;
     this.bgmGain = null;
     this.samples.clear();
     this.bgmBuffers.clear();
@@ -525,10 +977,14 @@ export class SoundEngine {
     const sfx = audio.createGain();
     sfx.gain.setValueAtTime(0.92 * this.sfxVolumeScale, audio.currentTime);
 
+    const orbital = audio.createGain();
+    orbital.gain.setValueAtTime(0.90 * this.sfxVolumeScale, audio.currentTime);
+
     const bgm = audio.createGain();
     bgm.gain.setValueAtTime(BGM_PLAY_VOLUME * this.bgmVolumeScale, audio.currentTime);
 
     sfx.connect(comp);
+    orbital.connect(comp);
     bgm.connect(comp);
     // Bound transient peaks during compressor attack, including simultaneous alerts.
     if (typeof audio.createWaveShaper === 'function') {
@@ -542,6 +998,7 @@ export class SoundEngine {
     this.compressor = comp;
     this.masterGain = master;
     this.sfxGain = sfx;
+    this.orbitalGain = orbital;
     this.bgmGain = bgm;
   }
 
@@ -739,33 +1196,55 @@ export class SoundEngine {
     src.start(start);
   }
 
-  private playSfx(key: SfxKey, volume = 0.55, baseRate = 1, pitchJitter = 0, delaySec = 0, category = CATEGORY[key]): void {
+  private playSfx(
+    key: SfxKey,
+    volume = 0.55,
+    baseRate = 1,
+    pitchJitter = 0,
+    delaySec = 0,
+    category = CATEGORY[key],
+    maxDurationSec?: number,
+    fadeOutSec = 0,
+  ): void {
     const audio = this.audio;
     if (this.muted || this.sfxVolumeScale <= 0.001 || !audio || audio.state !== 'running') return;
     const start = audio.currentTime + Math.max(0, delaySec);
     const ms = start * 1000;
-    if (ms - (this.lastPlayedAt.get(key) ?? -Infinity) < (KEY_COOLDOWN_MS[key] ?? 0)) return;
+    if (category !== 'arc' && ms - (this.lastPlayedAt.get(key) ?? -Infinity) < (KEY_COOLDOWN_MS[key] ?? 0)) return;
     const release = this.voices.reserve(category, ms);
     if (!release) return;
-    this.lastPlayedAt.set(key, ms);
+    if (category !== 'arc') this.lastPlayedAt.set(key, ms);
     const buffer = this.samples.get(key);
     const gain = audio.createGain();
-    gain.connect(this.sfxGain ?? this.compressor ?? audio.destination);
+    // Priority strategic alerts route to orbitalGain so combat SFX ducking gives them crystal-clear headroom!
+    const dest = category === 'priority_alert'
+      ? (this.orbitalGain ?? this.sfxGain ?? this.compressor ?? audio.destination)
+      : (this.sfxGain ?? this.compressor ?? audio.destination);
+    gain.connect(dest);
     const rate = baseRate * (1 + (Math.random() * 2 - 1) * pitchJitter);
     if (buffer) {
       const source = audio.createBufferSource();
       source.buffer = buffer;
       source.playbackRate.setValueAtTime(Math.max(0.5, Math.min(2, rate)), start);
       gain.gain.setValueAtTime(volume, start);
+      if (category === 'arc') {
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.16);
+      } else if (maxDurationSec && maxDurationSec > 0.05) {
+        const fade = Math.min(maxDurationSec * 0.5, Math.max(0.02, fadeOutSec));
+        gain.gain.setValueAtTime(volume, start + Math.max(0, maxDurationSec - fade));
+        gain.gain.linearRampToValueAtTime(0.0001, start + maxDurationSec);
+      }
       source.connect(gain);
       source.onended = release;
       source.start(start);
+      if (category === 'arc') source.stop(start + 0.17);
+      else if (maxDurationSec && maxDurationSec > 0.05) source.stop(start + maxDurationSec + 0.02);
       return;
     }
     // Loading or missing sample. One enveloped voice consumes the same reservation.
     const osc = audio.createOscillator();
     const freq = { gatling: 210, missile: 120, flame_laser: 320, head_breath: 240, impact: 92,
-      support: 400, pickup_merge: 480, priority_alert: 360 }[category] * rate;
+      arc: 320, support: 400, pickup_merge: 480, priority_alert: 360 }[category] * rate;
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(freq, start);
     osc.frequency.exponentialRampToValueAtTime(freq * 0.63, start + 0.11);

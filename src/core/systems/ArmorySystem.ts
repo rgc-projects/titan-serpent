@@ -135,9 +135,10 @@ export class ArmorySystem {
 
   /**
    * Colossatron-style Blind-Box Core Draw (180 gold or 1 free roll):
-   * - 82% Primary (with gentle +18% pity bias toward any pair waiting for a 3-of-a-kind!)
+   * - 75% Primary (with gentle +18% pity bias toward any pair waiting for a 3-of-a-kind!)
+   * - 7% ★1 shield, guaranteed after 10 misses (11th draw)
    * - 14% Hybrid (orange / green / purple)
-   * - 4% Rare ★2 Gold Core
+   * - 4% Rare ★2 Gold Core (all 7 colors including ★2 shield!)
    */
   rollCore(coins: number, rng: () => number = Math.random): CoreRollResult {
     const hasFree = (this.state.freeRolls ?? 0) > 0;
@@ -151,16 +152,19 @@ export class ArmorySystem {
     let color: CoreColor;
     let tier: CoreTier = 1;
 
-    if (rRarity < 0.04) {
-      // 4% jackpot ★2 Gold Core
+    const misses = this.state.shieldPity ?? 0;
+    if (misses >= 10 || (rRarity >= 0.18 && rRarity < 0.25)) {
+      color = 'shield';
+    } else if (rRarity < 0.04) {
+      // 4% jackpot ★2 Gold Core (7 equal colors including ★2 shield!)
       tier = 2;
-      const pool: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple'];
+      const pool: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield'];
       color = pool[Math.min(pool.length - 1, Math.floor(rng() * pool.length))];
     } else if (rRarity < 0.18) {
       // 14% instant ★1 Hybrid Core
       color = hybrids[Math.min(hybrids.length - 1, Math.floor(rng() * hybrids.length))];
     } else {
-      // 82% Primary Core with gentle pair-completion pity bias!
+      // 75% Primary Core with gentle pair-completion pity bias!
       const pairColors = new Set<PrimaryColor>();
       for (let i = 0; i + 1 < this.state.slots.length; i += 1) {
         const cur = this.state.slots[i];
@@ -180,6 +184,7 @@ export class ArmorySystem {
     }
 
     const core: SegmentSeed = { color, tier };
+    this.state.shieldPity = color === 'shield' ? 0 : misses + 1;
     this.state.pendingCore = core;
     if (hasFree) this.state.freeRolls = Math.max(0, (this.state.freeRolls ?? 1) - 1);
     return { ok: true, coins: coins - cost, core, usedFreeRoll: hasFree };

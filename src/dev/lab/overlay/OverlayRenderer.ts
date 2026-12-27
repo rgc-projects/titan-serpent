@@ -1,18 +1,27 @@
 import { getWeaponSpec } from '../../../core/data/weapons';
 import type { GameEngine } from '../../../core/GameEngine';
+import { createDefaultSave } from '../../../core/save';
 import { MAX_SEGMENTS } from '../../../core/systems/SerpentSystem';
-import { CanvasUiRenderer } from '../../../render/CanvasUiRenderer';
+import { CanvasUiRenderer, type UiModal } from '../../../render/CanvasUiRenderer';
 import type { OverlayFlags } from '../scenarios/types';
 
 export class OverlayRenderer {
   private readonly uiOverlay: CanvasUiRenderer;
+  private readonly labSave = createDefaultSave();
+  modal: UiModal = 'none';
 
   constructor(private readonly ctx: CanvasRenderingContext2D) {
     this.uiOverlay = new CanvasUiRenderer(ctx);
   }
 
-  render(engine: GameEngine, nowSec: number, flags: OverlayFlags, selectedSegId: number | null): void {
-    if (engine.bossEntrance) {
+  hitTest(x: number, y: number): ReturnType<CanvasUiRenderer['hitTest']> {
+    return this.uiOverlay.hitTest(x, y);
+  }
+
+  render(engine: GameEngine, nowSec: number, flags: OverlayFlags, selectedSegId: number | null, isMuted = true): void {
+    if (flags.hud) {
+      this.uiOverlay.render(engine, this.labSave, this.modal, '', isMuted);
+    } else if (engine.bossEntrance) {
       this.uiOverlay.renderBossEntrance(engine);
     }
     if (!flags.spine && !flags.magnet && !flags.combat) return;
@@ -171,12 +180,43 @@ export class OverlayRenderer {
       }
     }
 
-    // Building hitboxes
+    // Building hitboxes (highlight hazardous silos!)
     for (const b of engine.combat.buildings) {
       if (b.destroyed) continue;
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = b.kind === 'silo' ? '#f59e0b' : 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = b.kind === 'silo' ? 1.8 : 1.2;
       ctx.strokeRect(b.x - b.w * 0.5, b.y - b.h * 0.5, b.w, b.h);
+      if (b.kind === 'silo') {
+        this.drawTag(b.x, b.y - b.h * 0.5 - 8, '危化殉爆 155px', '#fbbf24');
+      }
+    }
+
+    // Physical Blue Shield Dome collision boundaries (1:1 outer wall!)
+    for (const d of s.getActiveShieldDomes()) {
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.radius, 0, Math.PI * 2);
+      ctx.strokeStyle = '#38f8ff';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      this.drawTag(d.x, d.y - d.radius - 8, `★${d.tier} 穹顶 ${Math.ceil(d.hp)}/${d.maxHp} (r=${d.radius})`, '#7dd3fc');
+    }
+
+    // Orbital Strike dual-zone hitboxes (82px core / 215px outer)
+    for (const st of engine.combat.orbitalStrikes) {
+      if (st.elapsed < 0) continue;
+      ctx.beginPath();
+      ctx.arc(st.targetX, st.targetY, st.outerRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(st.targetX, st.targetY, st.coreRadius, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ff4d4f';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      this.drawTag(st.targetX, st.targetY + st.coreRadius + 12, `ORBITAL ${st.phase.toUpperCase()} (${st.salvoIndex + 1}/${st.salvoCount})`, '#fecdd3');
     }
 
     // Enemies + Boss 4-part hitboxes

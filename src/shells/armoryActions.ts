@@ -1,3 +1,4 @@
+import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
   ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, START_CHAIN,
@@ -96,6 +97,7 @@ export function createArmoryActions(
       if (action === 'reset_easy_start') {
         armory.selectSector(1);
       }
+      save.activeRun = null;
       if (!ui.vanguard) { persist(); close(); engine.startRun(); return; }
       kind = 'vanguard';
     } else if (kind === 'toggle_vanguard') {
@@ -204,7 +206,7 @@ export function createArmoryActions(
       ui.triggerArmoryRitual?.('roll', -1, res.core.color, res.core.tier);
       persist();
       const name = getSerpentWeaponName(displaySkin, res.core.color);
-      const rareTag = res.core.tier >= 2 ? '✦ 稀有金核！' : isRare ? '✦ 进阶混色！' : '';
+      const rareTag = res.core.color === 'shield' ? '独立盾核 · ' : res.core.tier >= 2 ? '✦ 稀有金核！' : isRare ? '✦ 进阶混色！' : '';
       return toast(`✓ ${rareTag}抽中 ${name} ★${res.core.tier}，拖上蛇身缝隙即可装配`);
     }
 
@@ -212,9 +214,10 @@ export function createArmoryActions(
     if (kind === 'pending') {
       const pendingCore = a.pendingCore;
       if (!pendingCore) return;
-      let bestGap = a.slots.length;
-      let bestPriority = -1;
-      for (let g = 0; g <= a.slots.length; g += 1) {
+      const shieldGap = pendingCore.color === 'shield' ? bestShieldGap(a.slots, pendingCore.tier, a.unlockedSlots) : null;
+      let bestGap = shieldGap ?? a.slots.length;
+      let bestPriority = shieldGap === null ? -1 : 1;
+      for (let g = 0; shieldGap === null && g <= a.slots.length; g += 1) {
         const prev = armory.previewGap(pendingCore, g);
         if (prev.overLimit || prev.noOffense) continue;
         const pri = prev.steps.length > 1 ? 4 : prev.steps[0]?.count === 3 ? 3 : prev.steps.length === 1 ? 2 : 1;

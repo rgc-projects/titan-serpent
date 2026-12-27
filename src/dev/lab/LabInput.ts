@@ -52,6 +52,33 @@ export class LabInput {
     this.session.sound.unlock();
     const e = this.session.engine;
     const pt = this.logicalPoint(event);
+    if (this.session.prefs.overlays.hud) {
+      const uiAct = this.session.overlay.hitTest(pt.x, pt.y);
+      if (uiAct) {
+        if (uiAct === 'quick_dock') {
+          if (!e.startQuickDockAll() && e.airdrops[0]) e.tapAirdrop(e.airdrops[0].id);
+        } else if (uiAct === 'boost') {
+          e.activateBoost();
+        } else if (uiAct === 'toggle_control') {
+          this.session.toggleControlMode();
+        } else if (uiAct === 'toggle_mute') {
+          this.session.setMuted(!this.session.prefs.muted);
+        } else if (uiAct === 'pause') {
+          this.session.togglePause();
+        } else if (uiAct === 'open_recipes') {
+          this.session.overlay.modal = this.session.overlay.modal === 'recipes' ? 'none' : 'recipes';
+        } else if (uiAct === 'close_modal') {
+          this.session.overlay.modal = 'none';
+        }
+        this.session.renderFrame();
+        return;
+      }
+      if (this.session.overlay.modal !== 'none') {
+        this.session.overlay.modal = 'none';
+        this.session.renderFrame();
+        return;
+      }
+    }
     const world = e.screenToWorld(pt.x, pt.y);
 
     const drop = e.findAirdropAt(world.x, world.y);
@@ -168,6 +195,25 @@ export class LabInput {
     if (k === 'h') { this.session.toggleOverlay('combat'); return; }
     if (k === 'g') { this.session.toggleOverlay('magnet'); this.session.toggleOverlay('spine'); return; }
     if (k === 'b') { this.session.spawnBoss(); return; }
+    if (k === 'o') {
+      event.preventDefault();
+      this.session.triggerOrbital(event.shiftKey ? 'barrage' : 'single', 3);
+      return;
+    }
+    if (k === 'q') {
+      event.preventDefault();
+      if (!this.session.engine.startQuickDockAll() && this.session.engine.airdrops[0]) {
+        this.session.engine.tapAirdrop(this.session.engine.airdrops[0].id);
+      }
+      this.session.renderFrame();
+      return;
+    }
+    if (k === 'e') {
+      event.preventDefault();
+      this.session.engine.activateBoost();
+      this.session.renderFrame();
+      return;
+    }
     if (k === 'f') { this.hooks.onToggleZen(); return; }
     if ((event.ctrlKey || event.metaKey) && k === 'z') { event.preventDefault(); this.session.undoChain(); return; }
     if ((event.key === 'Delete' || event.key === 'Backspace') && this.session.selectedSegmentId !== null) {

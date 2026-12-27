@@ -8,6 +8,9 @@ import {
 } from '../data/biomes';
 import { getBossTierSpec } from '../data/bossTiers';
 import {
+  computeLongSerpentAdaptiveScales,
+  computeScaledBossHp,
+  getBossFormationPlan,
   getBossPartWorldPosition,
   getContinuousSpawnRate,
   getDifficultyConfig,
@@ -15,10 +18,13 @@ import {
   pickPriorityBossPart,
   shouldSpawnBoss,
 } from '../data/difficulty';
+import { computePlayerOffensePower } from './DifficultyDirector';
 import { BOSS_BLUEPRINTS, ENEMY_SPECS, getEnemyEnergy } from '../data/enemies';
 import { BIOME_FACTIONS, BOSS_NAMES, bossRig } from '../data/factions';
 import { SERPENTS, type SerpentId } from '../data/serpents';
 import { assignStrategicPois, POI_SPECS, poiGuards } from '../data/strategicPois';
+import { activateDome, firstDomeHit } from './ShieldDomes';
+import { ORBITAL_BALANCE, ORBITAL_SALVO_STAGGER, pickOrbitalTargets } from './OrbitalTargeting';
 import { SpatialGrid } from './SpatialGrid';
 import { getDistrictConfig } from '../data/waves';
 import { getWeaponSpec } from '../data/weapons';
@@ -36,12 +42,14 @@ import type {
   CoreRitualFx,
   CoreTier,
   DangerZone,
+  DifficultyTierId,
   DyingBossState,
   Enemy,
   EnemyKind,
   GroundDecal,
   LootPickup,
   NonBossEnemyKind,
+  OrbitalStrike,
   Projectile,
   RitualParticipant,
   SandboxRules,
@@ -62,13 +70,16 @@ import {
   stepLootPickups,
   stepWreckagePhysics,
 } from './DismantleSystem';
-import { spawnTacticalSquad, stepBossBehavior, stepUnitBehavior, type EnemyAiContext } from './EnemyAiHelper';
+import { enemySpeedFactor, spawnTacticalSquad, stepBossBehavior, stepUnitBehavior, type EnemyAiContext } from './EnemyAiHelper';
 import type { SerpentSystem } from './SerpentSystem';
+
+export type OrbitalOutcome = ReturnType<SerpentSystem['applyOrbitalStrike']>;
 
 export interface CombatCallbacks {
   awardScore?: (amount: number) => void;
   onBossDefeated?: () => void;
-  onHeadDamage?: (amount: number, shieldBreak?: number, shieldPierce?: number) => void;
+  onHeadDamage?: (amount: number, shieldBreak?: number, shieldPierce?: number, suppressesHeal?: boolean) => void;
+  onOrbitalOutcome?: (outcome: OrbitalOutcome, strike: OrbitalStrike) => void;
   onRitualBurst?: (ritual: CoreRitualFx) => void;
   onBuildingDestroyed?: () => void;
   onEnemyKilled?: (enemy: Enemy) => void;
@@ -86,6 +97,10 @@ const BUILDING_SPECS: Record<BuildingKind, { w: number; h: number; hp: number; b
   factory: { w: 128, h: 112, hp: 96, bounty: 6200, progress: 4 },
   command: { w: 124, h: 116, hp: 122, bounty: 8800, progress: 5 },
   reactor: { w: 120, h: 116, hp: 136, bounty: 14500, progress: 6 },
+  silo: { w: 136, h: 108, hp: 92, bounty: 6800, progress: 4 },
+  cargo: { w: 148, h: 110, hp: 76, bounty: 4600, progress: 3 },
+  radar: { w: 112, h: 112, hp: 82, bounty: 5100, progress: 3 },
+  dome: { w: 126, h: 126, hp: 108, bounty: 7400, progress: 4 },
 };
 
 export class CombatSystem {
@@ -96,13 +111,21 @@ export class CombatSystem {
   beams: BeamFx[] = [];
   vfx: VfxBurst[] = [];
   dangerZones: DangerZone[] = [];
+  orbitalStrikes: OrbitalStrike[] = [];
+  orbitalCooldownTimer = 0;
+  orbitalBarrageTimer = 0;
+  private nextOrbitalSalvoId = 1;
+  difficultyTier: DifficultyTierId = 'easy';
   carriers: AmbientCarrier[] = [];
   decals: GroundDecal[] = [];
   grenades: CoreGrenade[] = [];
   rituals: CoreRitualFx[] = [];
   wreckage: WreckageChunk[] = [];
   loot: LootPickup[] = [];
-  dyingBoss: DyingBossState | null = null;
+  dyingBosses: DyingBossState[] = [];
+  get dyingBoss(): DyingBossState | null { return this.dyingBosses[0] ?? null; }
+  set dyingBoss(v: DyingBossState | null) { this.dyingBosses = v ? [v] : []; }
+  bossFleetTotal = 1;
   readonly bossEncounter = new BossEncounterController();
   destruction = 0;
   destructionTarget = 100;
@@ -136,6 +159,10 @@ export class CombatSystem {
   private weaponDamageMult = 1;
   private hunterTechEnabled = false;
   private postSectorQuietTimer = 0;
+  private bossOrbitalHoldTimer = 0;
+  private hasSeenSingleOrbital = false;
+  private hasSeenOrbitalBarrage = false;
+  private salvoBossDamageRatio = new Map<string, number>();
   private headBreathTickTimer = 0;
   private headBreathSporeFired = false;
   private district = 1;
@@ -143,9 +170,15 @@ export class CombatSystem {
   private callbacks: CombatCallbacks = {};
 
   constructor(private readonly events: TypedEventBus<CoreEventMap>) {
-    events.on('segment:shield_break', ({ x, y, blueCapacity }) => {
+    events.on('segment:regenerating', ({ x, y }) => {
+      let active = 0;
+      for (const f of this.vfx) if (f.kind === 'heal' && ++active >= 6) return;
+      this.pushVfx('heal', x, y, 15, '#50f9a7', 0.23);
+    });
+    events.on('segment:shield_break', ({ x, y, blueCapacity, radius: wallRadius }) => {
+      this.pushVfx('shield', x, y, wallRadius ?? 42, '#7dd3fc', 0.34, undefined, 'shield_shatter');
       if (!blueCapacity || this.activeSerpent !== 'alien') return;
-      const { radius, damageRatio } = SERPENTS.alien.blue;
+      const { radius, damageRatio } = SERPENTS.alien.shield;
       this.enemyShockwave(x, y, radius, blueCapacity * damageRatio, this.bountyMult, '#48efaa');
     });
   }
@@ -168,7 +201,16 @@ export class CombatSystem {
     this.hunterTechEnabled = enabled;
   }
 
-  reset(district: number, callbacks?: CombatCallbacks, seed = 1337, theme: ThemeId = this.layout.id, start?: { x: number; y: number }): void {
+  reset(
+    district: number,
+    callbacks?: CombatCallbacks,
+    seed = 1337,
+    theme: ThemeId = this.layout.id,
+    start?: { x: number; y: number },
+    options?: { preserveOrbitals?: boolean },
+  ): void {
+    const keepOrbitals = Boolean(options?.preserveOrbitals && this.orbitalStrikes.length > 0);
+    const carriedOrbitals = keepOrbitals ? this.orbitalStrikes : [];
     this.layout = getBiomeLayout(theme);
     const safeSeed = (Math.floor(seed) >>> 0) || 1337;
     this.district = district;
@@ -176,7 +218,7 @@ export class CombatSystem {
     this.nextFxId = 1;
     this.spawnRng = new SeededRng((safeSeed ^ Math.imul(district, 1597334677)) >>> 0);
     if (callbacks) this.callbacks = callbacks;
-    const diff = getDifficultyConfig(district);
+    const diff = getDifficultyConfig(district, this.difficultyTier);
     this.destruction = 0;
     this.destructionTarget = diff.targetDestruction;
     this.militaryProgress = 0;
@@ -185,6 +227,7 @@ export class CombatSystem {
     this.districtWallSec = 0;
     this.bossSpawned = false;
     this.bossEnraged = false;
+    this.bossFleetTotal = 1;
     this.focusTargetId = null;
     this.focusPartKey = null;
     this.focusTimer = 0;
@@ -193,12 +236,21 @@ export class CombatSystem {
     this.beams = [];
     this.vfx = [];
     this.dangerZones = [];
+    this.orbitalStrikes = carriedOrbitals;
+    this.orbitalCooldownTimer = diff.orbitalEnabled ? Math.max(8, diff.orbitalCooldown * 0.45) : 0;
+    this.orbitalBarrageTimer = diff.orbitalBarrageEnabled ? Math.max(24, diff.orbitalBarrageCooldown * 0.62) : 0;
+    this.bossOrbitalHoldTimer = 0;
+    this.salvoBossDamageRatio.clear();
+    if (district <= 1) {
+      this.hasSeenSingleOrbital = false;
+      this.hasSeenOrbitalBarrage = false;
+    }
     this.decals = [];
     this.grenades = [];
     this.rituals = [];
     this.wreckage = [];
     this.loot = [];
-    this.dyingBoss = null;
+    this.dyingBosses = [];
     this.spawnCredit = 0.0;
     this.batchIndex = 0;
     this.nextAirRaidSec = 20.0;
@@ -214,9 +266,15 @@ export class CombatSystem {
   }
 
   getAutoTarget(headX: number, headY: number): { x: number; y: number } | null {
-    const boss = this.enemies.find((e) => e.kind === 'boss');
+    let boss: Enemy | null = null;
+    let bestBossDist = Infinity;
+    for (const e of this.enemies) {
+      if (e.kind !== 'boss') continue;
+      const d = Math.hypot(e.x - headX, e.y - headY);
+      if (d < bestBossDist) { bestBossDist = d; boss = e; }
+    }
     if (boss) {
-      // Orbit around giant Bosses at ~185px standoff so both the Boss rig and combat projectiles shine clearly!
+      // Orbit around nearest giant Boss at ~185px standoff so both the Boss rig and combat projectiles shine clearly!
       const dx = headX - boss.x;
       const dy = headY - boss.y;
       const dist = Math.hypot(dx, dy);
@@ -292,10 +350,30 @@ export class CombatSystem {
     this.updateGrenades(dt, bountyMult);
     this.updateDangerZones(dt, serpent);
     if (serpent.headCoreHp <= 0) return;
+    const allowAutoOrbital = !(import.meta.env.DEV && devRules?.autoSpawn === false);
+    this.updateOrbitalStrikes(dt, serpent, allowAutoOrbital);
+    if (serpent.headCoreHp <= 0) return;
     this.updateDyingBoss(dt, serpent);
     this.updateFx(dt, serpent);
     if (!(import.meta.env.DEV && devRules?.autoBoss === false)) {
-      this.checkBossSpawn(serpent.headX, serpent.headY);
+      this.checkBossSpawn(serpent.headX, serpent.headY, serpent);
+    }
+  }
+
+  /**
+   * Advances independent unscaled orbital UI & fire visual clocks (even during hitstop or 0.18x drag slow-mo!)
+   * so beam detonation never freezes dark and large warning banners never stretch across slow-motion drags.
+   */
+  advanceOrbitalFireVisuals(dt: number): void {
+    if (dt <= 0) return;
+    for (const s of this.orbitalStrikes) {
+      if (s.phase === 'firing') {
+        s.fireVisualSec = (s.fireVisualSec ?? 0) + dt;
+      } else if (s.elapsed < 0) {
+        s.uiDetectSec = (s.uiDetectSec ?? 0) + dt;
+      } else {
+        s.uiAcquireSec = (s.uiAcquireSec ?? 0) + dt;
+      }
     }
   }
 
@@ -386,11 +464,425 @@ export class CombatSystem {
     return ritual;
   }
 
-  checkBossSpawn(headX: number, headY: number): void {
+  checkBossSpawn(headX: number, headY: number, serpent?: SerpentSystem): void {
     if (this.bossSpawned) return;
-    const diff = getDifficultyConfig(this.district);
+    const diff = getDifficultyConfig(this.district, this.difficultyTier);
     if (shouldSpawnBoss(this.districtElapsedSec, this.destruction, diff)) {
-      this.spawnBoss(this.district, headX, headY);
+      this.spawnBossFormation(this.district, headX, headY, serpent);
+    }
+  }
+
+  private pickRandomOrbitalTargets(
+    serpent: SerpentSystem,
+    count: number,
+    forcedTarget?: { x: number; y: number },
+  ): Array<{ x: number; y: number }> {
+    const profile = SERPENTS[serpent.activeSerpent];
+    const stagger = ORBITAL_SALVO_STAGGER[this.difficultyTier] ?? 0.44;
+    return pickOrbitalTargets(
+      {
+        headX: serpent.headX,
+        headY: serpent.headY,
+        headAngle: serpent.headAngle,
+        speed: 178 * profile.speedMult,
+        turnRate: 4.1 * profile.turnRateMult,
+        segments: serpent.segments,
+        buildings: this.buildings,
+        enemies: this.enemies,
+      },
+      count,
+      stagger,
+      this.spawnRng,
+      forcedTarget,
+    );
+  }
+
+  private buildOrbitalStrike(
+    target: { x: number; y: number },
+    salvoId: number,
+    salvoCount: number,
+    salvoIndex: number,
+    isFirstEncounter: boolean,
+    isForcedTarget = false,
+    detectDurationOverride?: number,
+  ): OrbitalStrike {
+    const sweepAngle = (salvoIndex * 2.25 + this.spawnRng.next() * 1.4) % (Math.PI * 2);
+    const sweepDist = 420 + this.spawnRng.next() * 180;
+    const startX = Math.max(60, Math.min(WORLD_WIDTH - 60, target.x + Math.cos(sweepAngle) * sweepDist));
+    const startY = Math.max(60, Math.min(WORLD_HEIGHT - 60, target.y + Math.sin(sweepAngle) * sweepDist));
+    const stagger = ORBITAL_SALVO_STAGGER[this.difficultyTier] ?? 0.44;
+    const isBarrage = salvoCount > 1;
+    const detectDuration = detectDurationOverride ?? (
+      isBarrage
+        ? (isFirstEncounter ? ORBITAL_BALANCE.detectDurations.firstBarrage : ORBITAL_BALANCE.detectDurations.repeatBarrage)
+        : (isFirstEncounter ? ORBITAL_BALANCE.detectDurations.firstSingle : ORBITAL_BALANCE.detectDurations.repeatSingle)
+    );
+    return {
+      id: this.nextGameplayId++,
+      phase: 'detecting',
+      x: startX,
+      y: startY,
+      startX,
+      startY,
+      targetX: target.x,
+      targetY: target.y,
+      calibrateStep: 0,
+      salvoId,
+      salvoCount,
+      salvoIndex,
+      coreRadius: ORBITAL_BALANCE.coreRadius,
+      outerRadius: ORBITAL_BALANCE.outerRadius,
+      elapsed: -detectDuration - salvoIndex * stagger,
+      detectDuration,
+      trackDuration: ORBITAL_BALANCE.trackDuration,
+      calibrateDuration: ORBITAL_BALANCE.calibrateDuration,
+      lockDuration: ORBITAL_BALANCE.lockDuration,
+      implosionDuration: ORBITAL_BALANCE.implosionDuration,
+      fireDuration: ORBITAL_BALANCE.fireDuration,
+      acquired: isForcedTarget,
+      forcedTarget: isForcedTarget,
+      acquireNotified: false,
+      calibrateNotifiedStep: 0,
+      lockedNotified: false,
+      implosionNotified: false,
+      impacted: false,
+      theme: this.layout.id,
+      trackDriftPx: 0,
+      fireVisualSec: 0,
+      uiDetectSec: 0,
+      uiAcquireSec: 0,
+      isFirstEncounter,
+    };
+  }
+
+  /**
+   * Launches a 6-Phase Strategic Orbital Strike (`天基轨道武器打击`):
+   * early-warning detect (1.90s first / 1.55s repeat) -> 1.45s tracking -> 1.65s 3-click calibration -> 1.15s hard lock -> 0.85s implosion -> 1.05s plasma pillar!
+   */
+  triggerOrbitalStrike(serpent: SerpentSystem, forcedTarget?: { x: number; y: number }): OrbitalStrike {
+    const salvoId = this.nextOrbitalSalvoId++;
+    const isFirst = !this.hasSeenSingleOrbital;
+    this.hasSeenSingleOrbital = true;
+    const [target] = this.pickRandomOrbitalTargets(serpent, 1, forcedTarget);
+    const strike = this.buildOrbitalStrike(target, salvoId, 1, 0, isFirst, Boolean(forcedTarget));
+    this.orbitalStrikes.push(strike);
+    this.events.emit('orbital:lock', {
+      x: strike.targetX,
+      y: strike.targetY,
+      theme: strike.theme,
+      totalTelegraphSec: strike.trackDuration + strike.calibrateDuration + strike.lockDuration + strike.implosionDuration,
+      salvoId,
+      salvoCount: 1,
+      salvoIndex: 0,
+      isBarrage: false,
+    });
+    return strike;
+  }
+
+  /**
+   * Launches a Long-CD Multi-Orbital Saturation Barrage (`天基饱和齐射 ×2~3`) using tactical formations
+   * and 12-trajectory physically validated safe escape corridors (gracefully downgrades near tight corners).
+   */
+  triggerOrbitalBarrage(serpent: SerpentSystem, count = 3): OrbitalStrike[] {
+    const safeCount = Math.max(2, Math.min(4, Math.floor(count)));
+    const salvoId = this.nextOrbitalSalvoId++;
+    const isFirst = !this.hasSeenOrbitalBarrage;
+    this.hasSeenOrbitalBarrage = true;
+    const targets = this.pickRandomOrbitalTargets(serpent, safeCount);
+    const actualCount = targets.length;
+    const created: OrbitalStrike[] = [];
+    for (let i = 0; i < actualCount; i += 1) {
+      const s = this.buildOrbitalStrike(targets[i], salvoId, actualCount, i, isFirst);
+      this.orbitalStrikes.push(s);
+      created.push(s);
+    }
+    const lead = created[0];
+    if (lead) {
+      this.events.emit('orbital:lock', {
+        x: lead.targetX,
+        y: lead.targetY,
+        theme: lead.theme,
+        totalTelegraphSec: lead.trackDuration + lead.calibrateDuration + lead.lockDuration + lead.implosionDuration,
+        salvoId,
+        salvoCount: actualCount,
+        salvoIndex: 0,
+        isBarrage: actualCount > 1,
+      });
+    }
+    return created;
+  }
+
+  private updateOrbitalStrikes(dt: number, serpent: SerpentSystem, allowAutoOrbital: boolean): void {
+    const diff = getDifficultyConfig(this.district, this.difficultyTier);
+    if (this.bossOrbitalHoldTimer > 0) {
+      this.bossOrbitalHoldTimer = Math.max(0, this.bossOrbitalHoldTimer - dt);
+    }
+    const bossEntering = this.enemies.some((e) => e.kind === 'boss' && (e.introTimer ?? 0) > 0);
+    const bossClearing = this.dyingBosses.length > 0 && !this.enemies.some((e) => e.kind === 'boss');
+    if (allowAutoOrbital && !bossClearing && !bossEntering && this.bossOrbitalHoldTimer <= 0 && this.orbitalStrikes.length === 0) {
+      if (diff.orbitalBarrageEnabled) {
+        this.orbitalBarrageTimer -= dt;
+      }
+      if (diff.orbitalEnabled) {
+        this.orbitalCooldownTimer -= dt;
+      }
+      if (diff.orbitalBarrageEnabled && this.orbitalBarrageTimer <= 0) {
+        this.orbitalBarrageTimer = diff.orbitalBarrageCooldown;
+        // Reset single-strike timer briefly after a saturation barrage so players get breathing room
+        this.orbitalCooldownTimer = Math.max(this.orbitalCooldownTimer, Math.min(20, diff.orbitalCooldown * 0.65));
+        this.triggerOrbitalBarrage(serpent, diff.orbitalBarrageCount);
+      } else if (diff.orbitalEnabled && this.orbitalCooldownTimer <= 0) {
+        this.orbitalCooldownTimer = diff.orbitalCooldown;
+        this.triggerOrbitalStrike(serpent);
+      }
+    }
+
+    for (let i = this.orbitalStrikes.length - 1; i >= 0; i -= 1) {
+      const s = this.orbitalStrikes[i];
+      if (!s) break;
+      s.elapsed += dt;
+      if (s.elapsed < 0) {
+        s.phase = 'detecting';
+        continue;
+      }
+
+      // When the early-warning detection & suspense gap finishes (elapsed crosses 0), dynamically acquire live ground coordinates
+      // for the entire salvo using the serpent's real post-warning pose + 12-trajectory safe corridor check!
+      // P0-3 fix: if tight-corner safety downgrades target count, drop excess peers & sync salvoCount (NEVER duplicate target[0]!)
+      if (!s.acquireNotified) {
+        const salvoPeers = this.orbitalStrikes
+          .filter((peer) => peer.salvoId === s.salvoId)
+          .sort((a, b) => a.salvoIndex - b.salvoIndex);
+        let keptPeers = salvoPeers;
+        const shouldReacquire = salvoPeers.some((peer) => !peer.acquired && !peer.forcedTarget);
+        if (shouldReacquire) {
+          const freshTargets = this.pickRandomOrbitalTargets(serpent, salvoPeers.length);
+          const safeKeepCount = Math.max(1, Math.min(salvoPeers.length, freshTargets.length));
+          if (safeKeepCount < salvoPeers.length) {
+            const dropIds = new Set(salvoPeers.slice(safeKeepCount).map((peer) => peer.id));
+            this.orbitalStrikes = this.orbitalStrikes.filter((item) => !dropIds.has(item.id));
+            keptPeers = salvoPeers.slice(0, safeKeepCount);
+            // Keep loop index synchronized after pruning excess peers
+            i = Math.min(i, this.orbitalStrikes.length - 1);
+            if (!this.orbitalStrikes.includes(s)) continue;
+          }
+          for (let k = 0; k < keptPeers.length; k += 1) {
+            const peer = keptPeers[k];
+            const tgt = freshTargets[k];
+            peer.salvoCount = keptPeers.length;
+            peer.salvoIndex = k;
+            if (tgt && !peer.forcedTarget) {
+              const sweepAngle = (k * 2.25 + this.spawnRng.next() * 1.4) % (Math.PI * 2);
+              const sweepDist = 420 + this.spawnRng.next() * 180;
+              peer.targetX = tgt.x;
+              peer.targetY = tgt.y;
+              peer.startX = Math.max(60, Math.min(WORLD_WIDTH - 60, tgt.x + Math.cos(sweepAngle) * sweepDist));
+              peer.startY = Math.max(60, Math.min(WORLD_HEIGHT - 60, tgt.y + Math.sin(sweepAngle) * sweepDist));
+              peer.x = peer.startX;
+              peer.y = peer.startY;
+            }
+            peer.acquired = true;
+          }
+        }
+        for (const peer of keptPeers) {
+          peer.acquireNotified = true;
+        }
+        const leadPeer = keptPeers[0] ?? s;
+        this.events.emit('orbital:acquire', {
+          x: leadPeer.targetX,
+          y: leadPeer.targetY,
+          theme: leadPeer.theme,
+          salvoId: leadPeer.salvoId,
+          salvoCount: keptPeers.length,
+          isBarrage: keptPeers.length > 1,
+        });
+      }
+
+      const calEnd = s.trackDuration + s.calibrateDuration;
+      const lockEnd = calEnd + s.lockDuration;
+      const fireAt = lockEnd + s.implosionDuration;
+      const endAt = fireAt + s.fireDuration;
+
+      if (s.elapsed < s.trackDuration) {
+        s.phase = 'tracking';
+        // Single-strike light acquisition drift (<= 90px/s, <= 100px total) before hard-locking on calibration!
+        if (s.salvoCount === 1 && (s.trackDriftPx ?? 0) < ORBITAL_BALANCE.trackCorrectionMaxPx) {
+          const leadX = serpent.headX + Math.cos(serpent.headAngle) * 260;
+          const leadY = serpent.headY + Math.sin(serpent.headAngle) * 260;
+          const dx = leadX - s.targetX;
+          const dy = leadY - s.targetY;
+          const d = Math.hypot(dx, dy);
+          if (d > 24 && d < 460) {
+            const rem = ORBITAL_BALANCE.trackCorrectionMaxPx - (s.trackDriftPx ?? 0);
+            const step = Math.min(rem, ORBITAL_BALANCE.trackCorrectionSpeed * dt, d * 0.35);
+            const pad = 210;
+            s.targetX = Math.max(pad, Math.min(WORLD_WIDTH - pad, s.targetX + (dx / d) * step));
+            s.targetY = Math.max(pad, Math.min(WORLD_HEIGHT - pad, s.targetY + (dy / d) * step));
+            s.trackDriftPx = (s.trackDriftPx ?? 0) + step;
+          }
+        }
+        // Damped spring acquisition curve onto the target coordinates
+        const u = Math.min(1, s.elapsed / Math.max(0.1, s.trackDuration));
+        const c1 = 1.18;
+        const c3 = c1 + 1;
+        const inv = u - 1;
+        const eased = 1 + c3 * inv * inv * inv + c1 * inv * inv;
+        s.x = s.startX + (s.targetX - s.startX) * eased;
+        s.y = s.startY + (s.targetY - s.startY) * eased;
+        s.calibrateStep = 0;
+      } else if (s.elapsed < calEnd) {
+        s.phase = 'calibrating';
+        s.x = s.targetX;
+        s.y = s.targetY;
+        const calU = (s.elapsed - s.trackDuration) / Math.max(0.1, s.calibrateDuration);
+        const step = Math.min(3, Math.floor(calU * 3) + 1);
+        s.calibrateStep = step;
+        if ((s.calibrateNotifiedStep ?? 0) < step) {
+          s.calibrateNotifiedStep = step;
+          this.events.emit('orbital:calibrate', {
+            x: s.x,
+            y: s.y,
+            theme: s.theme,
+            step,
+            salvoId: s.salvoId,
+            salvoIndex: s.salvoIndex,
+            salvoCount: s.salvoCount,
+          });
+        }
+      } else if (s.elapsed < lockEnd) {
+        s.phase = 'locked';
+        s.x = s.targetX;
+        s.y = s.targetY;
+        s.calibrateStep = 3;
+        if (!s.lockedNotified) {
+          s.lockedNotified = true;
+          this.events.emit('orbital:calibrate', {
+            x: s.x,
+            y: s.y,
+            theme: s.theme,
+            step: 4,
+            salvoId: s.salvoId,
+            salvoIndex: s.salvoIndex,
+            salvoCount: s.salvoCount,
+          });
+        }
+      } else if (s.elapsed < fireAt) {
+        s.phase = 'implosion';
+        s.x = s.targetX;
+        s.y = s.targetY;
+        if (!s.implosionNotified) {
+          s.implosionNotified = true;
+          this.events.emit('orbital:implosion', {
+            x: s.x,
+            y: s.y,
+            theme: s.theme,
+            duration: s.implosionDuration,
+            salvoId: s.salvoId,
+            salvoIndex: s.salvoIndex,
+            salvoCount: s.salvoCount,
+          });
+        }
+      } else {
+        s.phase = 'firing';
+        s.x = s.targetX;
+        s.y = s.targetY;
+        s.fireVisualSec = (s.fireVisualSec ?? 0) + dt;
+        if (!s.impacted) {
+          s.impacted = true;
+          const outcome = serpent.applyOrbitalStrike(s);
+          const beamColor = s.theme === 'cyber' ? '#38f8ff' : s.theme === 'alien' ? '#4ade80' : '#ffcf56';
+          // Persistent scorched orbital crater scar stamped using districtWallSec (keeps cooling during Boss fights!)
+          this.pushDecal(s.x, s.y, 126, 'orbital_crater', s.theme);
+
+          let bldgDestroyed = 0;
+          let enemyKilled = 0;
+          let orbitalBounty = 0;
+          for (const b of [...this.buildings]) {
+            if (b.destroyed) continue;
+            const bd = Math.hypot(b.x - s.x, b.y - s.y);
+            if (bd <= s.coreRadius + 58) {
+              const dmg = b.poi ? b.maxHp * 0.55 : b.maxHp * 2.2;
+              this.damageBuilding(b.id, dmg, 1);
+              if (b.destroyed) { bldgDestroyed += 1; orbitalBounty += b.bounty; }
+            } else if (bd <= s.outerRadius + 24) {
+              this.damageBuilding(b.id, b.maxHp * 0.45, 1);
+              if (b.destroyed) { bldgDestroyed += 1; orbitalBounty += b.bounty; }
+            }
+          }
+          for (const e of [...this.enemies]) {
+            if (e.hp <= 0) continue;
+            const ed = Math.hypot(e.x - s.x, e.y - s.y);
+            if (ed > s.outerRadius + e.radius) continue;
+            if (e.kind === 'boss') {
+              const capKey = `${s.salvoId}:${e.id}`;
+              const used = this.salvoBossDamageRatio.get(capKey) ?? 0;
+              const rawRatio = ed <= s.coreRadius + e.radius * 0.5
+                ? ORBITAL_BALANCE.bossCoreDamageRatio
+                : ORBITAL_BALANCE.bossOuterDamageRatio;
+              const allow = Math.max(0, Math.min(rawRatio, ORBITAL_BALANCE.bossSalvoDamageCap - used));
+              if (allow > 0.001) {
+                this.salvoBossDamageRatio.set(capKey, used + allow);
+                this.damageEnemy(e.id, Math.round(e.maxHp * allow), 1, s.x, s.y);
+              }
+            } else if (ed <= s.coreRadius + 30) {
+              this.damageEnemy(e.id, Math.max(e.maxHp * 1.25, 600), 1, s.x, s.y);
+              if (e.hp <= 0) { enemyKilled += 1; orbitalBounty += e.bounty; }
+            } else {
+              this.damageEnemy(e.id, e.maxHp * 0.45, 1, s.x, s.y);
+              if (e.hp <= 0) { enemyKilled += 1; orbitalBounty += e.bounty; }
+            }
+          }
+          this.pushVfx('explosion', s.x, s.y, s.coreRadius * 1.55, beamColor, 0.78);
+          this.pushVfx('shockwave', s.x, s.y, s.coreRadius, '#ff4d4f', 0.52);
+          this.pushVfx('shockwave', s.x, s.y, s.outerRadius, beamColor, 0.72);
+
+          if (outcome.headBlocked) {
+            this.pushVfx('floating_text', serpent.headX, serpent.headY - 40, 20, '#7dd3fc', 1.35, '完美格挡 · 护盾过载');
+          } else if (outcome.headKilled) {
+            this.pushVfx('floating_text', serpent.headX, serpent.headY - 40, 20, '#ff6b6b', 1.35, '天基击穿头甲!');
+          } else if (outcome.halfSurvived > 0) {
+            this.pushVfx('floating_text', s.x, s.y - 34, 18, '#fbbf24', 1.25, '屏障承压 · 保留半血!');
+          } else if (outcome.coreDestroyed > 0) {
+            this.pushVfx('floating_text', s.x, s.y - 34, 20, '#ff6b6b', 1.35, `核心击穿 · 损失${outcome.coreDestroyed}节!`);
+          } else if (outcome.shieldBlocked > 0) {
+            this.pushVfx('floating_text', s.x, s.y - 34, 18, '#7dd3fc', 1.25, `完美格挡 ×${outcome.shieldBlocked} · 护盾过载`);
+          } else if (outcome.outerDestroyed > 0 || outcome.headOuterHit) {
+            this.pushVfx('floating_text', s.x, s.y - 34, 18, '#fbbf24', 1.25, '天基冲击波擦伤!');
+          }
+
+          // Aggregated "Bait-the-Beam" battlefield kill/demolition report!
+          if (bldgDestroyed > 0 || enemyKilled > 0) {
+            const cleanBait = !outcome.headKilled && !outcome.headOuterHit && outcome.coreDestroyed === 0 && (bldgDestroyed >= 2 || enemyKilled >= 4);
+            const parts: string[] = [];
+            if (bldgDestroyed > 0) parts.push(`建筑×${bldgDestroyed}`);
+            if (enemyKilled > 0) parts.push(`敌军×${enemyKilled}`);
+            const prefix = cleanBait ? '完美诱导 · 借炮拆城' : '借炮拆城';
+            const scoreTag = orbitalBounty > 0 ? ` +${orbitalBounty.toLocaleString('en-US')}` : '';
+            this.pushVfx('floating_text', s.x, s.y - 68, 17, cleanBait ? '#fde047' : '#fbbf24', 1.55, `${prefix} ${parts.join(' ')}${scoreTag}`);
+          }
+
+          const distToHead = Math.hypot(serpent.headX - s.x, serpent.headY - s.y);
+          this.events.emit('orbital:impact', {
+            x: s.x,
+            y: s.y,
+            theme: s.theme,
+            salvoId: s.salvoId,
+            salvoIndex: s.salvoIndex,
+            salvoCount: s.salvoCount,
+            distanceToHead: Math.round(distToHead),
+            coreDestroyed: outcome.coreDestroyed,
+            shieldBlocked: outcome.shieldBlocked,
+            headKilled: outcome.headKilled,
+            headBlocked: outcome.headBlocked,
+          });
+          this.callbacks.onOrbitalOutcome?.(outcome, s);
+          if (serpent.headCoreHp <= 0) return;
+        }
+      }
+
+      if (s.elapsed >= endAt) {
+        this.orbitalStrikes.splice(i, 1);
+      }
     }
   }
 
@@ -410,56 +902,157 @@ export class CombatSystem {
     };
   }
 
+  private computeBossSpawnPoints(
+    headX: number,
+    headY: number,
+    count: number,
+    existing: ReadonlyArray<{ x: number; y: number }>,
+  ): Array<{ x: number; y: number }> {
+    const baseAng = Math.atan2(WORLD_HEIGHT * 0.5 - headY, WORLD_WIDTH * 0.5 - headX);
+    const arcStep = count >= 3 ? 0.78 : 0.92;
+    const radius = count >= 3 ? 540 : 480;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < count; i += 1) {
+      const offset = (i - (count - 1) / 2) * arcStep;
+      let chosen = {
+        x: Math.max(250, Math.min(WORLD_WIDTH - 250, headX + Math.cos(baseAng + offset) * radius)),
+        y: Math.max(250, Math.min(WORLD_HEIGHT - 250, headY + Math.sin(baseAng + offset) * radius)),
+      };
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const clash = [...existing, ...pts].some((p) => Math.hypot(p.x - chosen.x, p.y - chosen.y) < 320);
+        if (!clash) break;
+        const altAng = baseAng + offset + (attempt + 1) * 0.62 * (attempt % 2 === 0 ? 1 : -1);
+        const altR = radius + (attempt % 3) * 65;
+        chosen = {
+          x: Math.max(250, Math.min(WORLD_WIDTH - 250, headX + Math.cos(altAng) * altR)),
+          y: Math.max(250, Math.min(WORLD_HEIGHT - 250, headY + Math.sin(altAng) * altR)),
+        };
+      }
+      pts.push(chosen);
+    }
+    return pts;
+  }
+
+  /** Spawns a 1–3 Boss Fleet Formation with non-overlapping arc placement, staggered specials, and Long-Serpent HP scaling! */
+  spawnBossFormation(
+    district: number,
+    headX: number,
+    headY: number,
+    serpent?: SerpentSystem,
+    forcedArchetypes?: readonly BossArchetype[],
+    deployEscorts?: boolean,
+    hpMultOverride = 1,
+  ): Enemy[] {
+    const cfg = getDistrictConfig(district, this.layout.id, this.difficultyTier);
+    const diff = getDifficultyConfig(district, this.difficultyTier);
+    const tierSpec = getBossTierSpec(diff.bossTier, true);
+    const plan = forcedArchetypes && forcedArchetypes.length > 0
+      ? {
+        archetypes: forcedArchetypes,
+        perBossHpRatio: forcedArchetypes.length >= 3 ? 0.46 : forcedArchetypes.length === 2 ? 0.62 : 1,
+        label: forcedArchetypes.length >= 3 ? `联合旗舰舰队 ×${forcedArchetypes.length}` : forcedArchetypes.length === 2 ? '双旗舰联合舰队' : '',
+      }
+      : getBossFormationPlan(district, this.layout.id, cfg.bossArchetype);
+
+    const adaptive = serpent
+      ? computeLongSerpentAdaptiveScales(district, serpent.segments)
+      : { bossHpScale: 1, enemyHpScale: 1, escortHpScale: 1 };
+    const offensePower = serpent ? computePlayerOffensePower(serpent.segments) : 4800;
+    const perBossHp = Math.round(
+      computeScaledBossHp(cfg.bossHp, plan.archetypes.length, plan.perBossHpRatio, adaptive.bossHpScale, offensePower, district)
+      * hpMultOverride,
+    );
+
+    const existingBosses = this.enemies.filter((e) => e.kind === 'boss');
+    const positions = this.computeBossSpawnPoints(headX, headY, plan.archetypes.length, existingBosses);
+
+    this.bossSpawned = true;
+    this.bossEnraged = false;
+    this.bossElapsedSec = 0;
+    this.bossOrbitalHoldTimer = 3.0;
+    this.bossFleetTotal = existingBosses.length + plan.archetypes.length;
+
+    const created: Enemy[] = [];
+    for (let i = 0; i < plan.archetypes.length; i += 1) {
+      const archetype = plan.archetypes[i];
+      const rig = bossRig(archetype);
+      const bp = BOSS_BLUEPRINTS[rig];
+      const parts = bp.buildParts(perBossHp);
+      const bossName = BOSS_NAMES[archetype];
+      const pos = positions[i];
+      const faceAng = Math.atan2(headY - pos.y, headX - pos.x);
+      const introDur = rig === 'dreadnought' ? 1.5 : 2.1;
+      const boss: Enemy = {
+        id: this.nextGameplayId++,
+        kind: 'boss',
+        x: pos.x,
+        y: pos.y,
+        vx: 0, vy: 0, angle: faceAng, bodyAngle: faceAng, animPhase: i * 1.7,
+        specialCooldown: tierSpec.specialCooldown + i * 2.6,
+        radius: bp.radius,
+        hp: perBossHp, maxHp: perBossHp,
+        fireCooldown: tierSpec.fireCooldown + i * 0.45,
+        recoil: 0, hitFlash: 0, slowTimer: 0, burnTimer: 0, burnDps: 0,
+        bounty: Math.round((260 + district * 90) * (plan.archetypes.length > 1 ? 0.78 : 1)),
+        bossPhase: 1,
+        bossTier: diff.bossTier,
+        bossName,
+        bossArchetype: archetype,
+        bossParts: parts,
+        introTimer: introDur,
+        introDuration: introDur,
+        introLanded: rig === 'dreadnought',
+        attackSequence: i,
+      };
+      this.enemies.push(boss);
+      created.push(boss);
+    }
+
+    const lead = created[0];
+    const shouldDeploy = deployEscorts ?? !(this.callbacks.isAutoSpawnDisabled?.() ?? false);
+    if (existingBosses.length === 0) {
+      this.bossEncounter.beginEncounter(
+        this.buildEncounterHost(),
+        lead,
+        district,
+        headX,
+        headY,
+        shouldDeploy,
+        this.difficultyTier,
+        adaptive.escortHpScale,
+        created.slice(1).map((b) => b.id),
+      );
+    } else {
+      for (const b of created) this.bossEncounter.registerAdditionalBoss(b.id);
+    }
+
+    const sameType = created.length > 1 && created.every((b) => b.bossArchetype === created[0].bossArchetype);
+    const fleetLabel = created.length > 1
+      ? (sameType ? `${lead.bossName} ×${created.length}` : (plan.label || `联合旗舰舰队 ×${created.length}`))
+      : lead.bossName;
+    this.events.emit('boss:spawned', {
+      district,
+      bossId: lead.id,
+      name: lead.bossName ?? BOSS_NAMES[lead.bossArchetype ?? 'dreadnought'],
+      archetype: lead.bossArchetype,
+      tier: diff.bossTier,
+      fleetCount: created.length,
+      fleetLabel,
+    });
+    return created;
+  }
+
   spawnBoss(
     district: number,
     headX: number,
     headY: number,
     forcedArchetype?: BossArchetype,
     deployEscorts?: boolean,
+    serpent?: SerpentSystem,
   ): Enemy {
-    this.bossSpawned = true;
-    this.bossEnraged = false;
-    this.bossElapsedSec = 0;
-    const cfg = getDistrictConfig(district, this.layout.id);
-    const diff = getDifficultyConfig(district);
-    const tierSpec = getBossTierSpec(diff.bossTier, true);
-    const archetype = forcedArchetype ?? cfg.bossArchetype;
-    const rig = bossRig(archetype);
-    const bp = BOSS_BLUEPRINTS[rig];
-    const totalHp = cfg.bossHp;
-    const parts = bp.buildParts(totalHp);
-    const bossName = BOSS_NAMES[archetype];
-    const spawnY = headY > 760 ? headY - 360 : headY + 360;
-    const bossX = Math.max(260, Math.min(WORLD_WIDTH - 260, headX + (headX > 1200 ? -240 : 240)));
-    const bossY = Math.max(260, Math.min(WORLD_HEIGHT - 260, spawnY));
-    const faceAng = Math.atan2(headY - bossY, headX - bossX);
-    const introDur = rig === 'dreadnought' ? 1.5 : 2.1;
-    const boss: Enemy = {
-      id: this.nextGameplayId++,
-      kind: 'boss',
-      x: bossX,
-      y: bossY,
-      vx: 0, vy: 0, angle: faceAng, bodyAngle: faceAng, animPhase: 0,
-      specialCooldown: tierSpec.specialCooldown,
-      radius: bp.radius,
-      hp: totalHp, maxHp: totalHp,
-      fireCooldown: tierSpec.fireCooldown, recoil: 0, hitFlash: 0, slowTimer: 0, burnTimer: 0, burnDps: 0,
-      bounty: 260 + district * 90,
-      bossPhase: 1,
-      bossTier: diff.bossTier,
-      bossName,
-      bossArchetype: archetype,
-      bossParts: parts,
-      introTimer: introDur,
-      introDuration: introDur,
-      introLanded: rig === 'dreadnought',
-      attackSequence: 0,
-    };
-    this.enemies.push(boss);
-    const shouldDeploy = deployEscorts ?? !(this.callbacks.isAutoSpawnDisabled?.() ?? false);
-    this.bossEncounter.beginEncounter(this.buildEncounterHost(), boss, district, headX, headY, shouldDeploy);
-    this.events.emit('boss:spawned', { district, bossId: boss.id, name: bossName, archetype, tier: diff.bossTier });
-    return boss;
+    const cfg = getDistrictConfig(district, this.layout.id, this.difficultyTier);
+    const arch = forcedArchetype ?? cfg.bossArchetype;
+    return this.spawnBossFormation(district, headX, headY, serpent, [arch], deployEscorts)[0];
   }
 
   damageBuilding(buildingId: number, damage: number, bountyMult = 1): void {
@@ -481,7 +1074,22 @@ export class CombatSystem {
       this.destruction = Math.min(this.destructionTarget, this.destruction + gain);
     }
     const rad = Math.max(b.w, b.h);
-    this.pushVfx('explosion', b.x, b.y, rad * 0.72, biome === 'alien' && reactor ? '#48efaa' : '#ff882b', 0.55, undefined, b.poi ? 'poi' : undefined);
+    if (b.kind === 'silo' && !b.poi) {
+      const [color, label] = biome === 'cyber' ? ['#38edff', '超导过载!']
+        : biome === 'alien' ? ['#66ff96', '酸池爆裂!'] : ['#ff982e', '油罐殉爆!'];
+      const radius = 155;
+      const blast = 140 * getDifficultyConfig(this.district, this.difficultyTier).buildingHpMult;
+      this.pushVfx('explosion', b.x, b.y, radius, color, 0.6, undefined, biome === 'alien' ? 'acid' : biome === 'cyber' ? 'overload' : undefined);
+      this.pushVfx('shockwave', b.x, b.y, radius, color, 0.48);
+      this.pushVfx('floating_text', b.x, b.y - 92, 18, color, 1.1, label);
+      for (const enemy of [...this.enemies]) {
+        if (Math.hypot(enemy.x - b.x, enemy.y - b.y) > radius) continue;
+        const damage = enemy.kind === 'boss' ? Math.min(blast, enemy.maxHp * 0.03) : blast;
+        this.damageEnemy(enemy.id, damage, bountyMult, b.x, b.y);
+      }
+    } else {
+      this.pushVfx('explosion', b.x, b.y, rad * 0.72, biome === 'alien' && reactor ? '#48efaa' : '#ff882b', 0.55, undefined, b.poi ? 'poi' : undefined);
+    }
     if (b.poi) spawnPoiDismantle(b, () => this.nextFxId++, this.wreckage);
     this.pushDecal(b.x, b.y, rad * 0.52, 'crater');
     if (reactor && biome === 'industrial') {
@@ -512,7 +1120,8 @@ export class CombatSystem {
     const hunterMult = this.hunterTechEnabled && enemy.escortBossId !== undefined ? 1.10 : 1;
     // High-speed strafe-entry protection: first 0.50s takes 35% damage (65% DR) so V-wings cross into view & strafe cleanly
     const entryMult = enemy.swarm && enemy.kind === 'fighter_jet' && (enemy.airAge ?? Infinity) < 0.50 ? 0.35 : 1;
-    const appliedDamage = damage * entryMult * hunterMult * (enemy.vulnerableTimer ? 1.15 : 1);
+    const appliedDamage = damage * entryMult * hunterMult * (enemy.vulnerableTimer ? 1.15
+      : enemy.arcVulnerableTimer ? 1 + SERPENTS.alien.blue.vulnerableRatio : 1);
 
     if (enemy.kind === 'boss' && enemy.bossParts) {
       const liveParts = enemy.bossParts.filter((p) => !p.destroyed);
@@ -584,23 +1193,38 @@ export class CombatSystem {
     }
     const isBoss = enemy.kind === 'boss';
     if (isBoss) {
-      // Enter 2.15s multi-stage Flagship Meltdown & Dismantle + Boss Loot Piñata sequence!
-      this.projectiles = this.projectiles.filter((p) => p.fromPlayer);
-      this.dangerZones = [];
+      // NEVER wipe in-flight orbitalStrikes when a Boss dies! Keep active salvos completing seamlessly!
+      const remainingBosses = this.enemies.filter((e) => e.kind === 'boss').length;
+      if (remainingBosses === 0) {
+        this.projectiles = this.projectiles.filter((p) => p.fromPlayer);
+        this.dangerZones = [];
+      }
       for (const rem of this.enemies) {
         if (rem.escortBossId === enemy.id) rem.retreating = true;
       }
-      this.dyingBoss = {
+      this.dyingBosses.push({
         boss: { ...enemy, vx: 0, vy: 0 },
         elapsed: 0,
         duration: 2.15,
         nextBlastAt: 0.04,
         shattered: false,
         lootSpawned: false,
-      };
+      });
+      const totalBosses = Math.max(this.bossFleetTotal, remainingBosses + this.dyingBosses.length);
       this.pushVfx('explosion', enemy.x, enemy.y, 115, '#ff882b', 0.65);
       this.pushVfx('shockwave', enemy.x, enemy.y, 160, '#fde047', 0.52);
-      this.events.emit('boss:dying', { district: this.district, bossId: enemy.id, archetype: enemy.bossArchetype, x: enemy.x, y: enemy.y });
+      if (remainingBosses > 0) {
+        this.pushVfx('floating_text', enemy.x, enemy.y - 46, 20, '#6ee7b7', 1.35, `✓ 击沉旗舰 (${totalBosses - remainingBosses}/${totalBosses})!`);
+      }
+      this.events.emit('boss:dying', {
+        district: this.district,
+        bossId: enemy.id,
+        archetype: enemy.bossArchetype,
+        x: enemy.x,
+        y: enemy.y,
+        remainingBosses,
+        totalBosses,
+      });
     } else {
       const scale = spawnEnemyDismantleChunks(enemy, () => this.nextFxId++, this.wreckage, this.loot, this.district, this.layout.id);
       const expRadius = scale === 'medium' ? (enemy.elite ? 92 : 66) : 44;
@@ -618,7 +1242,7 @@ export class CombatSystem {
     }
     // Shooting down a Boom Truck triggers a scaling chain detonation (120 at D1; capped at 1.5% Boss HP)!
     if (enemy.kind === 'boom_truck') {
-      const chainDmg = Math.round(120 * Math.pow(getDifficultyConfig(this.district).enemyHpMult, 0.85));
+      const chainDmg = Math.round(120 * Math.pow(getDifficultyConfig(this.district, this.difficultyTier).enemyHpMult, 0.85));
       this.pushVfx('shockwave', enemy.x, enemy.y, 128, '#ffd84c', 0.42);
       this.applySplash(enemy.x, enemy.y, 128, chainDmg, bountyMult, { capBossChain: true });
     }
@@ -640,37 +1264,44 @@ export class CombatSystem {
   }
 
   private updateDyingBoss(dt: number, serpent: SerpentSystem): void {
-    const db = this.dyingBoss;
-    if (!db) return;
-    db.elapsed += dt;
-    const b = db.boss;
+    if (this.dyingBosses.length === 0) return;
+    let completedAny = false;
+    for (let i = this.dyingBosses.length - 1; i >= 0; i -= 1) {
+      const db = this.dyingBosses[i];
+      db.elapsed += dt;
+      const b = db.boss;
 
-    // Phase 1 (0.0 -> 1.05s): Staggered hull chain explosions!
-    if (!db.shattered && db.elapsed >= db.nextBlastAt) {
-      db.nextBlastAt += 0.16;
-      const ang = (db.elapsed * 19.7) % (Math.PI * 2);
-      const rad = b.radius * (0.25 + ((Math.floor(db.elapsed * 10) % 4) * 0.22));
-      const bx = b.x + Math.cos(ang) * rad;
-      const by = b.y + Math.sin(ang) * rad;
-      this.pushVfx('explosion', bx, by, 58 + (Math.floor(db.elapsed * 8) % 3) * 18, '#ff9f1c', 0.46);
+      // Phase 1 (0.0 -> 1.05s): Staggered hull chain explosions!
+      if (!db.shattered && db.elapsed >= db.nextBlastAt) {
+        db.nextBlastAt += 0.16;
+        const ang = (db.elapsed * 19.7 + i * 1.4) % (Math.PI * 2);
+        const rad = b.radius * (0.25 + ((Math.floor(db.elapsed * 10) % 4) * 0.22));
+        const bx = b.x + Math.cos(ang) * rad;
+        const by = b.y + Math.sin(ang) * rad;
+        this.pushVfx('explosion', bx, by, 58 + (Math.floor(db.elapsed * 8) % 3) * 18, '#ff9f1c', 0.46);
+      }
+
+      // Phase 2 (1.05s): Catastrophic flagship breakup + 18 tumbling giant wreckage pieces + Boss Loot Piñata!
+      if (!db.shattered && db.elapsed >= 1.05) {
+        db.shattered = true;
+        db.lootSpawned = true;
+        spawnEnemyDismantleChunks(b, () => this.nextFxId++, this.wreckage, this.loot, this.district, this.layout.id);
+        spawnBossLootPinata(b.x, b.y, this.district, () => this.nextFxId++, this.loot);
+        this.pushVfx('explosion', b.x, b.y, 175, '#ff882b', 0.88);
+        this.pushVfx('shockwave', b.x, b.y, 240, '#fde047', 0.65);
+        this.pushVfx('floating_text', b.x, b.y - 44, 22, '#fde047', 1.25, '旗舰击沉 · 战利品爆发!');
+        this.pushDecal(b.x, b.y, 68, 'crater');
+        this.events.emit('enemy:dismantled', { kind: 'boss', scale: 'boss', x: b.x, y: b.y });
+      }
+
+      // Phase 3 (2.15s): Remove dismantled Boss; advance district ONLY when entire fleet is defeated!
+      if (db.elapsed >= db.duration) {
+        this.dyingBosses.splice(i, 1);
+        completedAny = true;
+      }
     }
 
-    // Phase 2 (1.05s): Catastrophic flagship breakup + 18 tumbling giant wreckage pieces + Boss Loot Piñata!
-    if (!db.shattered && db.elapsed >= 1.05) {
-      db.shattered = true;
-      db.lootSpawned = true;
-      spawnEnemyDismantleChunks(b, () => this.nextFxId++, this.wreckage, this.loot, this.district, this.layout.id);
-      spawnBossLootPinata(b.x, b.y, this.district, () => this.nextFxId++, this.loot);
-      this.pushVfx('explosion', b.x, b.y, 175, '#ff882b', 0.88);
-      this.pushVfx('shockwave', b.x, b.y, 240, '#fde047', 0.65);
-      this.pushVfx('floating_text', b.x, b.y - 44, 22, '#fde047', 1.25, '旗舰击沉 · 战利品爆发!');
-      this.pushDecal(b.x, b.y, 68, 'crater');
-      this.events.emit('enemy:dismantled', { kind: 'boss', scale: 'boss', x: b.x, y: b.y });
-    }
-
-    // Phase 3 (2.15s): Complete loot sweep & advance district cleanly!
-    if (db.elapsed >= db.duration) {
-      // Auto-collect any remaining Boss loot orbs before resetting the map so zero spoils are lost!
+    if (completedAny && this.dyingBosses.length === 0 && !this.enemies.some((e) => e.kind === 'boss')) {
       for (const item of this.loot) {
         if (!item.collected) {
           item.collected = true;
@@ -678,7 +1309,6 @@ export class CombatSystem {
         }
       }
       this.loot = [];
-      this.dyingBoss = null;
       this.callbacks.onBossDefeated?.();
     }
   }
@@ -688,20 +1318,58 @@ export class CombatSystem {
     this.vfx.push({ id: this.nextFxId++, kind, x, y, radius, color, ttl: duration, maxTtl: duration, text, effect });
   }
 
-  private pushDecal(x: number, y: number, radius: number, kind: GroundDecal['kind']): void {
-    if (this.decals.length >= 44) this.decals.shift();
+  private pushDecal(x: number, y: number, radius: number, kind: GroundDecal['kind'], theme?: ThemeId): void {
+    if (this.decals.length >= 64) {
+      const evictIdx = this.decals.findIndex((d) => d.kind !== 'orbital_crater');
+      this.decals.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+    }
     const id = this.nextFxId++;
-    this.decals.push({ id, x, y, radius, angle: (id * 1.1) % (Math.PI * 2), kind });
+    this.decals.push({
+      id,
+      x,
+      y,
+      radius,
+      angle: (id * 1.1) % (Math.PI * 2),
+      kind,
+      createdAtSec: kind === 'orbital_crater' ? this.districtWallSec : undefined,
+      theme,
+    });
   }
 
   private generateCityBlocks(district: number, seed: number): void {
     this.buildings = [];
     const rng = new SeededRng((seed ^ (district * 9187)) >>> 0);
-    const hpMult = getDistrictConfig(district).hpMultiplier;
+    const hpMult = getDistrictConfig(district, this.layout.id, this.difficultyTier).hpMultiplier;
+    // Only roll unique sprites. Cooling towers and pools must always signal a hazard.
+    const pool = (Object.keys(BUILDING_SPECS) as BuildingKind[]).filter(kind =>
+      (kind !== 'dome' || this.layout.id === 'industrial') && (kind !== 'radar' || this.layout.id !== 'alien'));
+    const lots = this.layout.lots;
+    const neighbors = lots.map(p => lots.flatMap((q, i) =>
+      p !== q && (q.x - p.x) ** 2 + (q.y - p.y) ** 2 <= 320 ** 2 ? [i] : []));
+    // Color the most constrained lots first. Preserve lot order for gameplay IDs and POIs.
+    const kinds: BuildingKind[] = [];
+    const used = lots.map(() => new Set<BuildingKind>());
+    const counts = new Map<BuildingKind, number>();
+    const pending = new Set(lots.keys());
+    while (pending.size) {
+      let index = -1;
+      for (const i of pending) {
+        if (index < 0 || used[i].size > used[index].size ||
+            (used[i].size === used[index].size && neighbors[i].length > neighbors[index].length)) index = i;
+      }
+      let best = Infinity;
+      for (const kind of pool) {
+        const score = (used[index].has(kind) ? 100 : 0) + (counts.get(kind) ?? 0) + rng.next() * 2;
+        if (score < best) { kinds[index] = kind; best = score; }
+      }
+      const kind = kinds[index];
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+      for (const i of neighbors[index]) used[i].add(kind);
+      pending.delete(index);
+    }
     let rawProgressSum = 0;
-    for (const { x, y } of this.layout.lots) {
-      const roll = rng.next();
-      const kind: BuildingKind = roll < 0.5 ? 'tower' : roll < 0.7 ? 'factory' : roll < 0.84 ? 'command' : 'reactor';
+    for (const [i, { x, y }] of lots.entries()) {
+      const kind = kinds[i];
       const sp = BUILDING_SPECS[kind];
       rawProgressSum += sp.progress;
       const hp = Math.round(sp.hp * hpMult);
@@ -762,7 +1430,7 @@ export class CombatSystem {
     if (!b.poi || b.poiActivated) return;
     b.poiActivated = true;
     const count = this.enemies.filter(e => e.kind !== 'boss' && !e.retreating).length;
-    const capacity = Math.max(0, getDifficultyConfig(this.district).maxNonBossEnemies - count);
+    const capacity = Math.max(0, getDifficultyConfig(this.district, this.difficultyTier).maxNonBossEnemies - count);
     const away = Math.atan2(b.y - serpent.headY, b.x - serpent.headX);
     const guards = poiGuards(this.district).slice(0, capacity);
     guards.forEach((kind, i) => {
@@ -800,9 +1468,11 @@ export class CombatSystem {
   }
 
   private buildAiContext(serpent: SerpentSystem, director?: DifficultyDirector): EnemyAiContext {
+    const sbMult = getDifficultyConfig(this.district, this.difficultyTier).shieldBreakMult;
     return {
       layout: this.layout,
       district: this.district,
+      difficultyTier: this.difficultyTier,
       bossEnraged: this.bossEnraged,
       burstRespite: director?.isInBurstRespite() ?? false,
       allowEscortReinforce: !(this.callbacks.isAutoSpawnDisabled?.() ?? false),
@@ -816,14 +1486,15 @@ export class CombatSystem {
       pushBeam: (x1, y1, x2, y2, color, width, ttl) => {
         this.beams.push({ id: this.nextFxId++, x1, y1, x2, y2, color, width, ttl, maxTtl: ttl });
       },
-      damageSerpentArea: (x, y, radius, damage, shieldBreak = 1, shieldPierce = 0) => {
+      damageSerpentArea: (x, y, radius, damage, shieldBreak = 1, shieldPierce = 0, suppressesHeal = false) => {
+        const effSb = shieldBreak * sbMult;
         for (const seg of [...serpent.segments]) {
           if (Math.hypot(seg.x - x, seg.y - y) <= radius + seg.radius) {
-            serpent.damageSegment(seg.id, damage, shieldBreak, shieldPierce);
+            serpent.damageSegment(seg.id, damage, effSb, shieldPierce, suppressesHeal);
           }
         }
         if (Math.hypot(serpent.headX - x, serpent.headY - y) <= radius + serpent.headRadius) {
-          this.callbacks.onHeadDamage?.(damage, shieldBreak, shieldPierce);
+          this.callbacks.onHeadDamage?.(damage, effSb, shieldPierce, suppressesHeal);
         }
       },
       onBeamCharge: (enemyId, x, y) => this.events.emit('enemy:beam_charge', { enemyId, x, y }),
@@ -832,7 +1503,7 @@ export class CombatSystem {
   }
 
   private updateWaveSpawner(dt: number, serpent: SerpentSystem, director?: DifficultyDirector): void {
-    const diff = getDifficultyConfig(this.district);
+    const diff = getDifficultyConfig(this.district, this.difficultyTier);
     const inRespite = director?.isInBurstRespite() ?? false;
 
     // Boss phase: pause regular spawner & delegate strictly to unified BossEncounterController!
@@ -845,6 +1516,7 @@ export class CombatSystem {
         serpent.headY,
         !(this.callbacks.isAutoSpawnDisabled?.() ?? false),
         inRespite,
+        this.difficultyTier,
       );
       return;
     }
@@ -901,7 +1573,7 @@ export class CombatSystem {
         // Slight ±0.18 rad flank offset prevents head-on suicide straight into serpent breath!
         const heading = Math.atan2(serpent.headY - oy, serpent.headX - ox) + sideSign * 0.18;
         const wingCount = this.district >= 6 ? 8 : 6;
-        spawnVFormationAirWing(this.buildEncounterHost(), this.district, ox, oy, heading, wingCount, 'district');
+        spawnVFormationAirWing(this.buildEncounterHost(), this.district, ox, oy, heading, wingCount, 'district', undefined, this.difficultyTier);
       }
     }
 
@@ -928,8 +1600,9 @@ export class CombatSystem {
 
   spawnEnemy(kind: NonBossEnemyKind, x: number, y: number, serpent: SerpentSystem): Enemy {
     const spec = ENEMY_SPECS[kind];
-    const mult = getDistrictConfig(this.district).enemyMultiplier;
-    const hp = Math.round(spec.baseHp * mult);
+    const mult = getDistrictConfig(this.district, this.layout.id, this.difficultyTier).enemyMultiplier;
+    const adaptive = computeLongSerpentAdaptiveScales(this.district, serpent.segments);
+    const hp = Math.round(spec.baseHp * mult * adaptive.enemyHpScale);
     const angle = Math.atan2(serpent.headY - y, serpent.headX - x);
     const enemy: Enemy = {
       id: this.nextGameplayId++,
@@ -972,6 +1645,8 @@ export class CombatSystem {
       if (e.hp <= 0) continue;
       if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - dt);
       if (e.recoil > 0) e.recoil = Math.max(0, e.recoil - dt * 5);
+      if (e.arcVulnerableTimer) e.arcVulnerableTimer = Math.max(0, e.arcVulnerableTimer - dt);
+      if (e.arcSlowTimer) e.arcSlowTimer = Math.max(0, e.arcSlowTimer - dt);
       if (e.vulnerableTimer) e.vulnerableTimer = Math.max(0, e.vulnerableTimer - dt);
       if (e.slowTimer > 0) e.slowTimer = Math.max(0, e.slowTimer - dt);
       if (e.chargeTimer && e.chargeTimer > 0) e.chargeTimer = Math.max(0, e.chargeTimer - dt);
@@ -1088,7 +1763,7 @@ export class CombatSystem {
           const staggerScale = (e.bossStaggerTimer && e.bossStaggerTimer > 0)
             ? (rig === 'alien_colossus' ? 0.18 : 0.30)
             : 1;
-          const effSpeed = speed * introMoveScale * staggerScale * (e.slowTimer > 0 ? 0.75 : 1);
+          const effSpeed = speed * introMoveScale * staggerScale * enemySpeedFactor(e);
           if (rig === 'cyber_matrix') {
             // Implacable heavy 4-legged hydraulic Scarab march along patrol heading (does NOT chase player!)
             const stepCadence = 0.70 + 0.38 * Math.sin(phaseT * 2.4);
@@ -1158,47 +1833,41 @@ export class CombatSystem {
       if (seg.fireCooldown > 0) continue;
       const spec = getWeaponSpec(seg.color, seg.tier);
 
-      // Dedicated Support Modules (Blue Tesla Shield & Green Nano Repair — ZERO guns!)
       if (spec.kind === 'shield') {
-        const blueTrait = profile.blue;
-        const duration = spec.shieldSeconds + ('extraSeconds' in blueTrait ? blueTrait.extraSeconds : 0);
-        const shieldAmt = spec.shieldHp * ('shieldBonusMult' in blueTrait ? blueTrait.shieldBonusMult : 1);
-        const targets = serpent.applyShieldAround(idx, shieldAmt, duration, spec.supportTargets, true);
-        for (const t of targets) {
-          this.beams.push({ id: this.nextFxId++, x1: seg.x, y1: seg.y, x2: t.x, y2: t.y, color: 'blue', width: 5, ttl: 0.28, maxTtl: 0.28 });
-        }
-        this.pushVfx('shield', seg.x, seg.y, 44 + seg.tier * 10, '#388cf5', 0.4);
+        if (seg.color !== 'shield' || seg.orbitalOverloadTimer) continue;
+        const refreshing = seg.dome && seg.dome.timer > 0;
+        const dome = activateDome(seg, this.activeSerpent);
+        if (!refreshing) this.pushVfx('shield', seg.x, seg.y, dome.radius, '#388cf5', 0.4);
         seg.fireCooldown = spec.cooldown;
-        this.events.emit('weapon:fired', { segmentId: seg.id, color: 'blue', kind: 'plasma', x: seg.x, y: seg.y });
+        this.events.emit('weapon:fired', { segmentId: seg.id, color: 'shield', kind: 'plasma', x: seg.x, y: seg.y });
         continue;
       }
 
       if (spec.kind === 'heal') {
         const greenTrait = profile.green;
         const bio = 'healMult' in greenTrait;
-        const healed = serpent.healLowest(spec.healAmount * (bio ? greenTrait.healMult : 1), spec.supportTargets, bio);
+        const healed = serpent.healLowest(spec.healAmount * (bio ? greenTrait.healMult : 1), spec.supportTargets, bio, seg.id);
         if (healed.length === 0) {
-          // Even at full HP, Green grants a lighter-than-Blue neighbor shield (cannot overwrite stronger Blue shield!)
-          if (spec.emergencyShield > 0 && seg.shieldHp < spec.emergencyShield * 0.5) {
-            serpent.applyShieldAround(idx, spec.emergencyShield, spec.shieldSeconds, Math.min(2, spec.supportTargets));
-            this.pushVfx('shield', seg.x, seg.y, 30 + seg.tier * 6, '#35cb7e', 0.34);
-            seg.fireCooldown = spec.cooldown * 1.15;
-          }
+          seg.fireCooldown = 0.18;
           continue;
         }
-        if (!bio && spec.emergencyShield > 0) {
-          serpent.applyShieldAround(idx, spec.emergencyShield, spec.shieldSeconds, Math.min(2, spec.supportTargets));
-        }
+        // Lightweight local heal pulses ONLY (no cross-screen green tether spiderwebs!):
+        // emit subtle local pulse on segments that actually recovered HP, capped cleanly for 200-segment 60FPS!
+        let activeHealVfx = 0;
+        for (const f of this.vfx) if (f.kind === 'heal') activeHealVfx += 1;
+        const maxHealVfx = serpent.segments.length >= 40 ? 6 : 12;
         for (const t of healed) {
-          this.beams.push({ id: this.nextFxId++, x1: seg.x, y1: seg.y, x2: t.x, y2: t.y, color: 'green', width: 5, ttl: 0.3, maxTtl: 0.3 });
-          this.pushVfx('heal', t.x, t.y, 30, '#35cb7e', 0.38);
+          if (t.healedHp <= 0 || activeHealVfx >= maxHealVfx) continue;
+          this.pushVfx('heal', t.x, t.y, 26, '#35cb7e', 0.34);
+          activeHealVfx += 1;
         }
         seg.fireCooldown = spec.cooldown;
         this.events.emit('weapon:fired', { segmentId: seg.id, color: 'green', kind: 'plasma', x: seg.x, y: seg.y });
         continue;
       }
 
-      const tgt = this.findOffenseTarget(seg, spec.range);
+      const arcTarget = spec.kind === 'arc' ? this.findArcTarget(seg, spec.range) : null;
+      const tgt = spec.kind === 'arc' ? arcTarget : this.findOffenseTarget(seg, spec.range);
       if (!tgt) continue;
       const a = Math.atan2(tgt.y - seg.y, tgt.x - seg.x);
       seg.turretAngle = a;
@@ -1209,6 +1878,11 @@ export class CombatSystem {
       const damage = Math.round(spec.damage * this.weaponDamageMult) * profile.weaponDmgMult;
       const scaledDamage = damage * salvo;
 
+      if (spec.kind === 'arc') {
+        this.fireArc(seg, arcTarget!, scaledDamage, bountyMult);
+        continue;
+      }
+
       if (spec.kind === 'laser') {
         const ex = seg.x + Math.cos(a) * spec.range;
         const ey = seg.y + Math.sin(a) * spec.range;
@@ -1216,11 +1890,6 @@ export class CombatSystem {
         const quantum = 'extraPierce' in profile.purple ? profile.purple : undefined;
         this.applyLineDamage(seg.x, seg.y, ex, ey, scaledDamage, spec.pierce + (quantum?.extraPierce ?? 0),
           bountyMult, spec.bossArmorBonus * profile.structureAndBossArmorBonus, quantum?.shieldMult);
-        // Purple (Blue + Red) retains a lighter self-only energy shield on discharge (weaker than pure Blue barrier).
-        if (spec.emergencyShield > 0) {
-          serpent.applyShieldAround(idx, spec.emergencyShield, 2.2, 1);
-          this.pushVfx('shield', seg.x, seg.y, 28 + seg.tier * 6, '#a855f7', 0.3);
-        }
         this.events.emit('weapon:fired', { segmentId: seg.id, color: 'purple', kind: 'plasma', x: seg.x, y: seg.y });
         continue;
       }
@@ -1256,6 +1925,54 @@ export class CombatSystem {
       }
       this.events.emit('weapon:fired', { segmentId: seg.id, color: seg.color, kind: spec.kind, x: mx, y: my });
     }
+  }
+
+  private readonly arcVisited = new Set<Enemy | Building>();
+
+  private findArcTarget(origin: { x: number; y: number }, range: number, bounce = false) {
+    const { x, y } = origin;
+    if (!bounce && this.focusTargetId !== null) {
+      const focused = this.enemies.find(e => e.id === this.focusTargetId);
+      if (focused && (focused.x - x) ** 2 + (focused.y - y) ** 2 <= range ** 2) return focused;
+    }
+    const visited = bounce ? this.arcVisited : undefined;
+    return this.enemyGrid.nearest(x, y, range, undefined, visited)
+      ?? this.buildingGrid.nearest(x, y, range, undefined, visited);
+  }
+
+  private fireArc(seg: SerpentSegment, initial: Enemy | Building, damage: number, bounty: number) {
+    const profile = SERPENTS[this.activeSerpent], trait = profile.blue;
+    const spec = getWeaponSpec('blue', seg.tier);
+    const count = spec.arcTargets! + ('extraTargets' in trait ? trait.extraTargets : 0);
+    const duration = spec.slowSeconds! * ('slowMult' in trait ? trait.slowMult : 1);
+    let x = seg.x + Math.cos(seg.turretAngle) * seg.radius;
+    let y = seg.y + Math.sin(seg.turretAngle) * seg.radius;
+    let target: Enemy | Building | null = initial;
+    this.arcVisited.clear();
+    this.events.emit('weapon:fired', { segmentId: seg.id, color: 'blue', kind: 'plasma', x, y });
+    for (let i = 0; target && i < count; i++) {
+      this.arcVisited.add(target);
+      this.beams.push({ id: this.nextFxId++, arc: true, color: 'blue', x1: x, y1: y,
+        x2: target.x, y2: target.y, width: i ? 3 : 4.5, ttl: 0.19, maxTtl: 0.19 });
+      x = target.x;
+      y = target.y;
+      const first = i === 0 && 'armorFirst' in trait ? trait.armorFirst : 1;
+      if ('slowTimer' in target) {
+        const armored = target.kind === 'boss' || target.shieldAura || target.kind.includes('tank') || target.kind.endsWith('_mech');
+        const mult = (armored ? first : 1) * (target.kind === 'boss' ? profile.structureAndBossArmorBonus : 1);
+        this.damageEnemy(target.id, damage * mult, bounty, x, y);
+        target.arcSlowTimer = Math.max(target.arcSlowTimer ?? 0, duration);
+        if (target.kind !== 'boss') target.slowTimer = Math.max(target.slowTimer, duration);
+        if ('vulnerableSeconds' in trait) {
+          target.arcVulnerableTimer = Math.max(target.arcVulnerableTimer ?? 0, trait.vulnerableSeconds);
+        }
+      } else {
+        this.damageBuilding(target.id, damage * first * profile.structureAndBossArmorBonus, bounty);
+      }
+      damage *= 0.78;
+      if (i + 1 < count) target = this.findArcTarget(target, 185, true);
+    }
+    this.arcVisited.clear();
   }
 
   private updateHeadBreath(dt: number, serpent: SerpentSystem, bountyMult: number): void {
@@ -1448,8 +2165,10 @@ export class CombatSystem {
 
   private updateProjectiles(dt: number, serpent: SerpentSystem, bountyMult: number): void {
     let indexedRevision = -1;
+    let domes: ReturnType<SerpentSystem['getActiveShieldDomes']> = [];
     // Boss death can filter hostile fire mid-loop. Keep the original order until compaction.
     const shots = this.projectiles;
+    const sbMult = getDifficultyConfig(this.district, this.difficultyTier).shieldBreakMult;
     for (let i = shots.length - 1; i >= 0 && serpent.headCoreHp > 0; i -= 1) {
       const p = shots[i];
       if (shots !== this.projectiles && !p.fromPlayer) continue;
@@ -1498,23 +2217,73 @@ export class CombatSystem {
         }
       } else {
         let hit = false;
+        let blockedByShield = false;
+        let impactX = p.x;
+        let impactY = p.y;
         if (indexedRevision !== serpent.chainRevision) {
           this.segmentGrid.rebuild(serpent.segments);
+          domes = serpent.getActiveShieldDomes();
           indexedRevision = serpent.chainRevision;
         }
-        for (const seg of this.segmentGrid.collisions(p.x, p.y, p.radius)) {
-          if (Math.hypot(seg.x - p.x, seg.y - p.y) <= seg.radius + p.radius) {
-            serpent.damageSegment(seg.id, p.damage);
+        const SHIELD_PAD = 9;
+        // Account for projectile's rendered forward nose tip (~9px ahead of center) so not even a single pixel enters the shield!
+        const pSpd = Math.hypot(p.vx, p.vy);
+        const noseLead = p.kind === 'enemy_missile' ? 12 : 9;
+        const dome = firstDomeHit(domes, p, dt, noseLead, pSpd);
+        if (dome) {
+          const angle = Math.atan2(p.y - dome.y, p.x - dome.x);
+          this.pushVfx('shield', dome.x + Math.cos(angle) * dome.radius, dome.y + Math.sin(angle) * dome.radius,
+            22, '#38e8ff', 0.22, undefined, 'shield_hit');
+          serpent.damageDome(dome, p.damage * (p.shieldBreak ?? 1), angle);
+          p.ttl = 0;
+          continue;
+        }
+        const tipX = pSpd > 0 ? p.x + (p.vx / pSpd) * noseLead : p.x;
+        const tipY = pSpd > 0 ? p.y + (p.vy / pSpd) * noseLead : p.y;
+        for (const seg of this.segmentGrid.collisions(p.x, p.y, p.radius + SHIELD_PAD + noseLead)) {
+          const hasShield = seg.shieldTimer > 0 && seg.shieldHp > 0;
+          const hitRadius = seg.radius + (hasShield ? SHIELD_PAD : 0) + p.radius;
+          const distCenter = Math.hypot(seg.x - p.x, seg.y - p.y);
+          const distTip = hasShield ? Math.hypot(seg.x - tipX, seg.y - tipY) : distCenter;
+          if (distCenter <= hitRadius || distTip <= hitRadius) {
+            if (hasShield) {
+              const ang = Math.atan2(tipY - seg.y, tipX - seg.x);
+              seg.shieldHitTimer = 0.28;
+              seg.shieldHitAngle = ang;
+              impactX = seg.x + Math.cos(ang) * (seg.radius + SHIELD_PAD);
+              impactY = seg.y + Math.sin(ang) * (seg.radius + SHIELD_PAD);
+              blockedByShield = true;
+            }
+            serpent.damageSegment(seg.id, p.damage, sbMult, 0, Boolean(p.suppressesHeal));
             hit = true;
             break;
           }
         }
-        if (!hit && Math.hypot(serpent.headX - p.x, serpent.headY - p.y) <= serpent.headRadius + p.radius) {
-          this.callbacks.onHeadDamage?.(p.damage);
-          hit = true;
+        if (!hit) {
+          const headHasShield = serpent.headShieldTimer > 0 && serpent.headShieldHp > 0;
+          const headHitR = serpent.headRadius + (headHasShield ? 12 : 0) + p.radius;
+          const headDistCenter = Math.hypot(serpent.headX - p.x, serpent.headY - p.y);
+          const headDistTip = headHasShield ? Math.hypot(serpent.headX - tipX, serpent.headY - tipY) : headDistCenter;
+          if (headDistCenter <= headHitR || headDistTip <= headHitR) {
+            if (headHasShield) {
+              const ang = Math.atan2(tipY - serpent.headY, tipX - serpent.headX);
+              serpent.headShieldHitTimer = 0.28;
+              serpent.headShieldHitAngle = ang;
+              impactX = serpent.headX + Math.cos(ang) * (serpent.headRadius + 12);
+              impactY = serpent.headY + Math.sin(ang) * (serpent.headRadius + 12);
+              blockedByShield = true;
+            }
+            this.callbacks.onHeadDamage?.(p.damage, sbMult, 0, Boolean(p.suppressesHeal));
+            hit = true;
+          }
         }
         if (hit) {
-          this.pushVfx('explosion', p.x, p.y, 24, '#ef4935', 0.24);
+          if (blockedByShield) {
+            // Deflected cleanly at outer shield wall with cyan energy ripple (NEVER red hull fire!)
+            this.pushVfx('shield', impactX, impactY, 22, '#38e8ff', 0.22, undefined, 'shield_hit');
+          } else {
+            this.pushVfx('explosion', p.x, p.y, 24, '#ef4935', 0.24);
+          }
           p.ttl = 0;
         }
       }
@@ -1578,14 +2347,15 @@ export class CombatSystem {
           if (z.kind === 'airstrike' || z.kind === 'mech_slam') {
             this.pushVfx('explosion', z.x, z.y, z.radius * 0.92, z.kind === 'mech_slam' ? '#ff9f1c' : '#ef4935', 0.52);
             if (z.kind === 'mech_slam') this.pushVfx('shockwave', z.x, z.y, z.radius * 1.15, '#ffd84c', 0.42);
-            // Boss heavy telegraphed attacks deal 2.0x shield break & 20% shield pierce!
+            // Boss heavy telegraphed attacks deal 2.0x*sbMult shield break, 20% shield pierce & specialist Heal Suppression!
+            const sbMult = getDifficultyConfig(this.district, this.difficultyTier).shieldBreakMult;
             for (const seg of [...serpent.segments]) {
               if (Math.hypot(seg.x - z.x, seg.y - z.y) <= z.radius + seg.radius) {
-                serpent.damageSegment(seg.id, z.damage, 2.0, 0.20);
+                serpent.damageSegment(seg.id, z.damage, 2.0 * sbMult, 0.20, true);
               }
             }
             if (Math.hypot(serpent.headX - z.x, serpent.headY - z.y) <= z.radius + serpent.headRadius) {
-              this.callbacks.onHeadDamage?.(z.damage, 2.0, 0.20);
+              this.callbacks.onHeadDamage?.(z.damage, 2.0 * sbMult, 0.20, true);
             }
           }
         }
@@ -1598,15 +2368,16 @@ export class CombatSystem {
           const dy = y2 - z.y;
           const lenSq = Math.max(1, dx * dx + dy * dy);
           const tickDmg = z.damage * dt * 2.2;
+          const sbMult = getDifficultyConfig(this.district, this.difficultyTier).shieldBreakMult;
           for (const seg of [...serpent.segments]) {
             const t = Math.max(0, Math.min(1, ((seg.x - z.x) * dx + (seg.y - z.y) * dy) / lenSq));
             if (Math.hypot(seg.x - (z.x + dx * t), seg.y - (z.y + dy * t)) <= z.radius + seg.radius) {
-              serpent.damageSegment(seg.id, tickDmg, 1.0, 0);
+              serpent.damageSegment(seg.id, tickDmg, 1.0 * sbMult, 0, true);
             }
           }
           const ht = Math.max(0, Math.min(1, ((serpent.headX - z.x) * dx + (serpent.headY - z.y) * dy) / lenSq));
           if (Math.hypot(serpent.headX - (z.x + dx * ht), serpent.headY - (z.y + dy * ht)) <= z.radius + serpent.headRadius) {
-            this.callbacks.onHeadDamage?.(tickDmg, 1.0, 0);
+            this.callbacks.onHeadDamage?.(tickDmg, 1.0 * sbMult, 0, true);
           }
         }
         z.activeTimer -= dt;

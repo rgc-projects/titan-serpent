@@ -1,6 +1,6 @@
 import { getBiomeLayout, roadPoint } from '../core/data/biomes';
 import type { GameEngine } from '../core/GameEngine';
-import type { DangerZone } from '../core/types';
+import type { DangerZone, OrbitalStrike } from '../core/types';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 
 export class CityAtmosphereRenderer {
@@ -767,6 +767,655 @@ export class CityAtmosphereRenderer {
         for (const side of [-1, 1]) lamp(7, side * 5, 8 + beat * 2, '#54ffae');
         lamp(-10, 0, 11 + beat * 3, '#41ffc4');
       }
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Ground-layer 3-Biome HD Orbital Strike Reticle (`tracking`, `locked`, & `implosion` phases):
+   * - Bespoke 320px HD holographic reticle WebP per biome (Earth Zeus / Cyber Quantum / Alien Void)
+   * - Sky-to-ground satellite laser designator wire descending onto target center
+   * - Counter-rotating inner precision lock ring + converging countdown ring
+   * - Gravitational inward particle suction & scorching ground fissures during `locked` / `implosion`!
+  /**
+   * Ground-layer 5-Phase Cinematic Satellite Targeting Reticle (`tracking` -> `calibrating` -> `locked` -> `implosion`):
+   * - `tracking`: Full-arena intersecting X/Y satellite laser axis crosshairs sweeping onto random map coordinates
+   * - `calibrating`: 3 discrete mechanical corner-bracket snap-clicks (`amber -> orange-red -> crimson`) + HD reticle lock-in
+   * - `locked`: Clamped crimson kill core, thermal ground fissures, and atmospheric telemetry wire
+   * - `implosion`: Gravitational inward vortex suction + thickening pilot laser + singularity compression
+   */
+  /**
+   * Ground-layer 5-Phase Strategic Orbital Reticle visuals (drawn under buildings & serpent):
+   * - Sweeping X/Y satellite acquisition laser axes
+   * - Bespoke 3-Biome HD reticle sprite with continuous phase integration (zero jump on phase change!)
+   * - Scorched ground cracks & 16 inward gravitational suction motes
+   */
+  renderOrbitalReticles(strikes: readonly OrbitalStrike[], nowSec: number): void {
+    if (strikes.length === 0) return;
+    const ctx = this.ctx;
+    for (const s of strikes) {
+      if (s.elapsed < 0 || s.phase === 'firing') continue;
+      const calEnd = s.trackDuration + s.calibrateDuration;
+      const lockEnd = calEnd + s.lockDuration;
+      const fireAt = lockEnd + s.implosionDuration;
+      const totalProg = Math.min(1, s.elapsed / Math.max(0.1, fireAt));
+      const isTracking = s.phase === 'tracking';
+      const isCalibrating = s.phase === 'calibrating';
+      const isLocked = s.phase === 'locked' || s.phase === 'implosion';
+      const isImploding = s.phase === 'implosion';
+      const calProg = isCalibrating ? Math.min(1, (s.elapsed - s.trackDuration) / Math.max(0.1, s.calibrateDuration)) : isLocked ? 1 : 0;
+      const lockProg = isLocked ? Math.min(1, (s.elapsed - calEnd) / Math.max(0.1, s.lockDuration + s.implosionDuration)) : 0;
+      const impProg = isImploding ? Math.min(1, (s.elapsed - lockEnd) / Math.max(0.1, s.implosionDuration)) : 0;
+      const pulse = 0.76 + 0.24 * Math.sin(nowSec * (isImploding ? 28 : isLocked ? 14 : 9));
+
+      // Continuous phase integral across stages so reticle rotation NEVER jumps on phase transition!
+      const tTrack = Math.min(s.elapsed, s.trackDuration);
+      const tCal = Math.max(0, Math.min(s.elapsed - s.trackDuration, s.calibrateDuration));
+      const tLock = Math.max(0, Math.min(s.elapsed - calEnd, s.lockDuration));
+      const tImp = Math.max(0, s.elapsed - lockEnd);
+      const rotPhase = s.id * 0.7 + tTrack * 1.45 + tCal * 0.85 + tLock * 0.36 + tImp * 0.75;
+      const innerRotPhase = -(s.id * 0.5 + tCal * 0.95); // Stops cleanly once locked!
+
+      const stageColor = isImploding ? '#ffffff' : isLocked ? '#ff4d4f' : '#fbbf24';
+
+      ctx.save();
+      ctx.translate(s.x, s.y);
+
+      // 0. Satellite X/Y Full-Battlefield Acquisition Laser Axes (crisp during tracking, fading once locked)
+      const axisAlpha = isTracking ? 0.52 : isCalibrating ? Math.max(0.10, 0.38 * (1 - calProg * 0.8)) : 0;
+      if (axisAlpha > 0.02) {
+        ctx.save();
+        ctx.strokeStyle = stageColor;
+        ctx.globalAlpha = axisAlpha * 0.62;
+        ctx.lineWidth = isTracking ? 1.5 : 1.1;
+        ctx.setLineDash(isTracking ? [16, 10] : [8, 8]);
+        ctx.beginPath();
+        ctx.moveTo(-1600, 0); ctx.lineTo(-s.coreRadius * 0.55, 0);
+        ctx.moveTo(s.coreRadius * 0.55, 0); ctx.lineTo(1600, 0);
+        ctx.moveTo(0, -1400); ctx.lineTo(0, -s.coreRadius * 0.55);
+        ctx.moveTo(0, s.coreRadius * 0.55); ctx.lineTo(0, 1400);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // 1. Subtle ground danger tint (unified crimson core + amber outer — NEVER confuses with green heal / cyan shield!)
+      const outerAlpha = isTracking ? 0.03 + 0.02 * (tTrack / Math.max(0.1, s.trackDuration)) : 0.06 + totalProg * 0.08;
+      ctx.fillStyle = `rgba(245, 158, 11, ${outerAlpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.outerRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      const coreAlphaCenter = isTracking ? 0.12 : 0.20 + calProg * 0.14 + lockProg * 0.22 + impProg * 0.18;
+      const coreGrad = ctx.createRadialGradient(0, 0, 6, 0, 0, s.coreRadius * 1.06);
+      coreGrad.addColorStop(0, `rgba(239, 68, 68, ${coreAlphaCenter.toFixed(3)})`);
+      coreGrad.addColorStop(0.72, `rgba(220, 38, 38, ${(coreAlphaCenter * 0.52).toFixed(3)})`);
+      coreGrad.addColorStop(1, 'rgba(185, 28, 28, 0)');
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.coreRadius * 1.06, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 2. Bespoke 3-Biome HD Reticle Texture (capped at 0.52 alpha once locked so tactical overlay stays crisp!)
+      const spriteKey: SpriteKey = s.theme === 'cyber'
+        ? 'hd_orbital_reticle_cyber'
+        : s.theme === 'alien'
+          ? 'hd_orbital_reticle_alien'
+          : 'hd_orbital_reticle_industrial';
+      const reticleSp = spriteRegistry.get(spriteKey);
+      if (reticleSp) {
+        const retScale = isTracking
+          ? 1.18 - 0.12 * (tTrack / Math.max(0.1, s.trackDuration))
+          : isCalibrating
+            ? 1.06 - (s.calibrateStep / 3) * 0.06
+            : 1.0;
+        const size = s.outerRadius * 2.16 * retScale;
+        ctx.save();
+        ctx.rotate(rotPhase);
+        ctx.globalAlpha = isTracking ? 0.44 : isLocked ? 0.52 : 0.58;
+        ctx.drawImage(reticleSp, -size / 2, -size / 2, size, size);
+        ctx.restore();
+
+        if (isCalibrating) {
+          const innerSize = s.coreRadius * (2.65 - calProg * 0.25);
+          ctx.save();
+          ctx.rotate(innerRotPhase);
+          ctx.globalAlpha = 0.24 + calProg * 0.18;
+          ctx.drawImage(reticleSp, -innerSize / 2, -innerSize / 2, innerSize, innerSize);
+          ctx.restore();
+        }
+      }
+
+      // 3. Gravitational Inward Suction Motes (trimmed to 16) & Ground Fissures during locked/implosion
+      if (isLocked) {
+        const moteCount = isImploding ? 16 : 12;
+        const speed = isImploding ? 2.2 : 1.1;
+        ctx.lineCap = 'round';
+        for (let m = 0; m < moteCount; m += 1) {
+          const ph = (nowSec * speed + m / moteCount + s.id * 0.13) % 1;
+          const dist = s.outerRadius * (1 - ph * ph);
+          const ang = m * 2.39996 + ph * (isImploding ? 1.4 : 0.5);
+          const tail = dist + (isImploding ? 22 : 12) * (1 - ph * 0.6);
+          ctx.strokeStyle = m % 3 === 0 ? '#ffffff' : m % 2 === 0 ? '#ff6b6b' : '#fbbf24';
+          ctx.globalAlpha = Math.sin(ph * Math.PI) * (isImploding ? 0.88 : 0.52);
+          ctx.lineWidth = isImploding ? 2.4 : 1.6;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * dist, Math.sin(ang) * dist);
+          ctx.lineTo(Math.cos(ang) * tail, Math.sin(ang) * tail);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+
+        const crackAlpha = (0.24 + lockProg * 0.45 + impProg * 0.22) * pulse;
+        ctx.strokeStyle = isImploding ? '#fffbeb' : '#ff4d4f';
+        ctx.globalAlpha = Math.min(0.92, crackAlpha);
+        ctx.lineWidth = isImploding ? 2.4 : 1.5;
+        for (let c = 0; c < 6; c += 1) {
+          const a = c * (Math.PI / 3) + s.id * 0.5;
+          const len = s.coreRadius * (0.35 + lockProg * 0.52);
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(Math.cos(a + 0.14) * len * 0.52, Math.sin(a + 0.14) * len * 0.52);
+          ctx.lineTo(Math.cos(a) * len, Math.sin(a) * len);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      // Blinding singularity compression bloom in final implosion
+      if (isImploding) {
+        const singR = 14 + impProg * 36;
+        const sg = ctx.createRadialGradient(0, 0, 2, 0, 0, singR);
+        sg.addColorStop(0, '#ffffff');
+        sg.addColorStop(0.45, '#ff4d4f');
+        sg.addColorStop(1, 'rgba(255, 77, 79, 0)');
+        ctx.fillStyle = sg;
+        ctx.beginPath();
+        ctx.arc(0, 0, singR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Above-battle tactical reticle overlay (drawn ABOVE serpent/shields/explosions, BELOW HUD):
+   * - Unified dark-outlined red lethal core ring (`92px`) + amber dashed outer ring (`188px`)
+   * - Crisp mechanical calibration corner brackets, white converging timing arc, sky pilot lance
+   * - Exact countdown (`扫描中` / `校准 1/3` / `锁定 1.8s` / `0.6s`, `IMPACT` ONLY on detonation!)
+   * - Salvo sequence badge (`①②③`) + Live 3-State Head Defense Badge (`☠ 击穿` / `◐ 半伤` / `◆ 可格挡`)!
+   */
+  renderOrbitalReticlesOverlay(
+    strikes: readonly OrbitalStrike[],
+    headInfo: { x: number; y: number; defenseTier: 0 | 1 | 2 | 3 } | null,
+    nowSec: number,
+  ): void {
+    if (strikes.length === 0) return;
+    const ctx = this.ctx;
+    const salvoIcons = ['①', '②', '③', '④'];
+    let anyActiveThreat = false;
+
+    for (const s of strikes) {
+      if (s.elapsed < 0) continue;
+      const calEnd = s.trackDuration + s.calibrateDuration;
+      const lockEnd = calEnd + s.lockDuration;
+      const fireAt = lockEnd + s.implosionDuration;
+
+      // On firing: lethal red ring disappears IMMEDIATELY; show brief 0.28s IMPACT stamp only!
+      if (s.phase === 'firing') {
+        const fv = s.fireVisualSec ?? Math.max(0, s.elapsed - fireAt);
+        if (fv < 0.28) {
+          const a = 1 - fv / 0.28;
+          ctx.save();
+          ctx.translate(s.x, s.y);
+          ctx.globalAlpha = a;
+          ctx.font = '900 18px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#0b101b';
+          ctx.lineWidth = 5;
+          ctx.strokeText('IMPACT!', 0, -s.coreRadius - 12);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('IMPACT!', 0, -s.coreRadius - 12);
+          ctx.restore();
+        }
+        continue;
+      }
+
+      anyActiveThreat = true;
+      const isTracking = s.phase === 'tracking';
+      const isCalibrating = s.phase === 'calibrating';
+      const isLocked = s.phase === 'locked' || s.phase === 'implosion';
+      const isImploding = s.phase === 'implosion';
+      const remaining = Math.max(0, fireAt - s.elapsed);
+      const calProg = isCalibrating ? Math.min(1, (s.elapsed - s.trackDuration) / Math.max(0.1, s.calibrateDuration)) : isLocked ? 1 : 0;
+      const impProg = isImploding ? Math.min(1, (s.elapsed - lockEnd) / Math.max(0.1, s.implosionDuration)) : 0;
+      const stepSpan = s.calibrateDuration / 3;
+      const stepLocalT = isCalibrating ? ((s.elapsed - s.trackDuration) % Math.max(0.05, stepSpan)) : 1;
+      const snapFlash = isCalibrating && stepLocalT < 0.16 ? 1 - stepLocalT / 0.16 : 0;
+
+      ctx.save();
+      ctx.translate(s.x, s.y);
+
+      // 1. Exact Outer Shockwave Boundary (`r = 188px`, unified amber short-dash + dark backing)
+      ctx.setLineDash([12, 9]);
+      ctx.strokeStyle = 'rgba(11, 16, 27, 0.72)';
+      ctx.lineWidth = isTracking ? 3.8 : 4.8;
+      ctx.globalAlpha = isTracking ? 0.55 : 0.85;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.outerRadius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = isTracking ? 2.0 : 2.6;
+      ctx.globalAlpha = isTracking ? 0.55 : 0.88;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.outerRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+
+      // 2. Crisp White Converging Timing Ring (outerRadius -> coreRadius -> 0)
+      if (!isTracking) {
+        const sweepR = isImploding
+          ? s.coreRadius * (1 - impProg * 0.88)
+          : s.outerRadius - (s.outerRadius - s.coreRadius) * Math.min(1, (s.elapsed - s.trackDuration) / Math.max(0.1, s.calibrateDuration + s.lockDuration));
+        ctx.strokeStyle = isImploding ? '#ffffff' : 'rgba(255, 255, 255, 0.78)';
+        ctx.lineWidth = isImploding ? 3.4 : 2.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(4, sweepR), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // 3. Exact Lethal Core Boundary (`r = 92px`, unified high-contrast crimson over heavy ink outline!)
+      if (isTracking) ctx.setLineDash([8, 8]);
+      ctx.strokeStyle = 'rgba(11, 16, 27, 0.88)';
+      ctx.lineWidth = isLocked ? 6.6 : 5.0;
+      ctx.globalAlpha = isTracking ? 0.65 : 0.96;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.coreRadius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = isImploding ? '#fff1f2' : '#ff4d4f';
+      ctx.lineWidth = isImploding ? 4.4 : isLocked ? 3.8 : 2.6;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.coreRadius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+
+      // Inward danger chevrons on locked core so colorblind players immediately distinguish lethal core vs outer ring
+      if (isLocked) {
+        ctx.strokeStyle = '#ff4d4f';
+        ctx.lineWidth = 2.4;
+        for (let k = 0; k < 8; k += 1) {
+          const a = (k * Math.PI) / 4;
+          const rOut = s.coreRadius - 1;
+          const rIn = s.coreRadius - 9;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * rOut, Math.sin(a) * rOut);
+          ctx.lineTo(Math.cos(a) * rIn, Math.sin(a) * rIn);
+          ctx.stroke();
+        }
+      }
+
+      // 4. 4-Corner Mechanical Calibration Brackets (snap inward step 1 -> 2 -> 3)
+      const bracketDist = isTracking
+        ? s.outerRadius * 0.86
+        : isCalibrating
+          ? s.coreRadius + (s.outerRadius * 0.72 - s.coreRadius) * (1 - s.calibrateStep / 3) + 10 + snapFlash * 8
+          : s.coreRadius + (isImploding ? 4 * (1 - impProg) : 8);
+      const bLen = isTracking ? 24 : 20;
+      ctx.strokeStyle = snapFlash > 0.35 ? '#ffffff' : isLocked ? '#ff6b6b' : '#fde047';
+      ctx.lineWidth = isLocked ? 3.4 : 2.6 + snapFlash * 1.4;
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          const bx = sx * bracketDist;
+          const by = sy * bracketDist;
+          ctx.beginPath();
+          ctx.moveTo(bx - sx * bLen, by);
+          ctx.lineTo(bx, by);
+          ctx.lineTo(bx, by - sy * bLen);
+          ctx.stroke();
+        }
+      }
+      if (snapFlash > 0.05) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.globalAlpha = snapFlash * 0.78;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(0, 0, bracketDist + (1 - snapFlash) * 22, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      // 5. Sky-to-Ground Satellite Designator Pilot Wire
+      if (!isTracking) {
+        const wireW = isImploding ? 3.6 + impProg * 10 : isLocked ? 2.4 : 1.4 + snapFlash * 1.6;
+        ctx.fillStyle = isImploding ? '#ffffff' : isLocked ? '#ff6b6b' : '#fde047';
+        ctx.globalAlpha = isImploding ? 0.85 : isLocked ? 0.50 : 0.32 + snapFlash * 0.25;
+        ctx.fillRect(-wireW * 0.5, -1400, wireW, 1400);
+        ctx.globalAlpha = 1;
+      }
+
+      // 6. High-Contrast Countdown & Salvo Sequence Stamp (`① 锁定 1.6s`, `0.5s`!)
+      const seqPrefix = s.salvoCount > 1 ? `${salvoIcons[s.salvoIndex] ?? ''} ` : '';
+      const tag = isTracking
+        ? `${seqPrefix}扫描中`
+        : isCalibrating
+          ? `${seqPrefix}校准 ${s.calibrateStep}/3 · ${remaining.toFixed(1)}s`
+          : isImploding
+            ? `${seqPrefix}${remaining.toFixed(2)}s`
+            : `${seqPrefix}锁定 ${remaining.toFixed(1)}s`;
+      const fontPx = isImploding ? 21 : isLocked ? 18 : 15;
+      ctx.font = `900 ${fontPx}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = '#0b101b';
+      ctx.lineWidth = 5;
+      const tagY = -s.coreRadius - 14;
+      ctx.strokeText(tag, 0, tagY);
+      ctx.fillStyle = isImploding ? '#ffffff' : isLocked ? '#ff6b6b' : '#fde047';
+      ctx.fillText(tag, 0, tagY);
+
+      ctx.restore();
+    }
+
+    // 7. Live 3-State Head Defense Indicator (`☠ 击穿` / `◐ 半伤` / `◆ 可格挡`) during active orbital threat!
+    if (anyActiveThreat && headInfo) {
+      const pulse = 0.86 + 0.14 * Math.sin(nowSec * 14);
+      const tier = headInfo.defenseTier;
+      const [label, fg, bg, border] = tier >= 3
+        ? ['◆ 可格挡', '#a5f3fc', 'rgba(8, 47, 73, 0.88)', '#38bdf8']
+        : tier === 2
+          ? ['◐ 半伤', '#fde68a', 'rgba(69, 26, 3, 0.90)', '#f59e0b']
+          : ['☠ 击穿', '#fecdd3', 'rgba(76, 5, 25, 0.92)', '#f43f5e'];
+      ctx.save();
+      ctx.translate(headInfo.x, headInfo.y - 46);
+      ctx.globalAlpha = pulse;
+      ctx.font = '900 13.5px system-ui, sans-serif';
+      const w = Math.max(76, ctx.measureText(label).width + 18);
+      const h = 24;
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.roundRect?.(-w / 2, -h / 2, w, h, 8) ?? ctx.rect(-w / 2, -h / 2, w, h);
+      ctx.fill();
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = fg;
+      ctx.fillText(label, 0, 5);
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Above-serpent 3-Biome AAA Orbital Annihilation Plasma Pillar (`firing` phase, 1.05s spectacle, ZERO shadowBlur!):
+   * - Independent `fireVisualSec` clock so hitstop NEVER stalls the detonation dark
+   * - Balanced 4-layer plasma structure (controlled `lighter` alpha preserves orange/cyan sheath without whitewash!)
+   * - TRUE downward kinetic ion torrent & descending 3D Mach compression collars slamming from orbit to ground!
+   * - Rapidly narrows after 0.35s so combat readability recovers immediately!
+   */
+  renderOrbitalBeams(strikes: readonly OrbitalStrike[], nowSec: number): void {
+    if (strikes.length === 0) return;
+    const ctx = this.ctx;
+    for (const s of strikes) {
+      if (s.phase !== 'firing') continue;
+      const fireAt = s.trackDuration + s.calibrateDuration + s.lockDuration + s.implosionDuration;
+      const fireElapsed = Math.max(s.fireVisualSec ?? 0, Math.max(0, s.elapsed - fireAt));
+      const u = Math.min(1, fireElapsed / Math.max(0.1, s.fireDuration));
+      // Crisp 140ms peak blast -> smooth taper after 0.35s so battlefield recovers quickly!
+      const fade = fireElapsed < 0.045
+        ? fireElapsed / 0.045
+        : fireElapsed < 0.14
+          ? 1
+          : Math.max(0, 1 - (fireElapsed - 0.14) / Math.max(0.1, s.fireDuration - 0.14));
+      const slimFactor = fireElapsed < 0.14
+        ? 1.08
+        : fireElapsed < 0.35
+          ? 1.08 - ((fireElapsed - 0.14) / 0.21) * 0.26
+          : Math.max(0.22, 0.82 - ((fireElapsed - 0.35) / Math.max(0.1, s.fireDuration - 0.35)) * 0.60);
+      const widthPulse = 1 + 0.06 * Math.sin(nowSec * 52 + s.id);
+      const beamW = s.coreRadius * slimFactor * widthPulse;
+      const skyH = 1520;
+
+      const [outerCol, midCol, hotCol, accentArc] = s.theme === 'cyber'
+        ? ['#a21caf', '#22d3ee', '#e0f2fe', '#f0abfc']
+        : s.theme === 'alien'
+          ? ['#7e22ce', '#22c55e', '#ecfccb', '#c084fc']
+          : ['#dc2626', '#f97316', '#fef9c3', '#fde047'];
+
+      ctx.save();
+      ctx.translate(s.x, s.y);
+
+      // 1. Source-over dark soot shock collar & rising ash clouds (grounds the column with crisp contrast!)
+      ctx.globalAlpha = fade * 0.72;
+      const darkRim = ctx.createRadialGradient(0, 0, s.coreRadius * 0.42, 0, 0, s.outerRadius * 1.06);
+      darkRim.addColorStop(0, 'rgba(8, 10, 18, 0.70)');
+      darkRim.addColorStop(0.55, 'rgba(15, 23, 42, 0.48)');
+      darkRim.addColorStop(1, 'rgba(15, 23, 42, 0)');
+      ctx.fillStyle = darkRim;
+      ctx.beginPath();
+      ctx.arc(0, 0, s.outerRadius * 1.06, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let sm = 0; sm < 8; sm += 1) {
+        const ang = (sm * Math.PI * 2) / 8 + s.id * 0.4;
+        const dist = s.coreRadius * 0.58 + u * s.outerRadius * 0.84;
+        const sx = Math.cos(ang) * dist;
+        const sy = Math.sin(ang) * dist - u * 34;
+        ctx.fillStyle = `rgba(22, 28, 42, ${(0.38 * fade * (1 - u * 0.35)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 16 + u * 24, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2. Source-over structured colored plasma sheath (preserves deep crimson/orange/cyan body without whitewash!)
+      const segs = 32;
+      const traceColumn = (wScale: number, amp: number, freq: number, speed: number) => {
+        ctx.beginPath();
+        for (let i = 0; i <= segs; i += 1) {
+          const t = i / segs;
+          const py = -t * skyH;
+          const baseFlare = t < 0.09 ? 1.28 - (t / 0.09) * 0.28 : 1.0;
+          const ripple = Math.sin(t * freq + nowSec * speed + s.id) * amp;
+          const px = -(beamW * wScale * baseFlare + ripple);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        for (let i = segs; i >= 0; i -= 1) {
+          const t = i / segs;
+          const py = -t * skyH;
+          const baseFlare = t < 0.09 ? 1.28 - (t / 0.09) * 0.28 : 1.0;
+          const ripple = Math.sin(t * freq + nowSec * speed + s.id + 2.1) * amp;
+          const px = beamW * wScale * baseFlare + ripple;
+          ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+      };
+
+      const bodyGrad = ctx.createLinearGradient(-beamW * 1.25, 0, beamW * 1.25, 0);
+      bodyGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      bodyGrad.addColorStop(0.18, outerCol);
+      bodyGrad.addColorStop(0.5, midCol);
+      bodyGrad.addColorStop(0.82, outerCol);
+      bodyGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = fade * 0.72;
+      ctx.fillStyle = bodyGrad;
+      traceColumn(1.22, 6, 16, 42);
+
+      // 3. Controlled `lighter` additive plasma highlights (tuned to keep orange/cyan mantle readable!)
+      ctx.globalCompositeOperation = 'lighter';
+
+      const drawWave = (progress: number, col: string, lw: number) => {
+        if (progress <= 0 || progress >= 1) return;
+        const r = s.coreRadius * 0.35 + (s.outerRadius * 1.18 - s.coreRadius * 0.35) * (1 - Math.pow(1 - progress, 2.2));
+        const wa = (1 - progress) * fade;
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = wa * 0.82;
+        ctx.lineWidth = lw * (1 - progress * 0.65) + 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, 0, Math.PI * 2);
+        ctx.stroke();
+      };
+      drawWave(u * 2.2, '#ffffff', 9);
+      drawWave(u * 1.55, midCol, 14);
+
+      // Restrained outer atmospheric ionization halo (0.30 alpha vs old 0.52)
+      const haloGrad = ctx.createLinearGradient(-beamW * 1.95, 0, beamW * 1.95, 0);
+      haloGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      haloGrad.addColorStop(0.28, outerCol);
+      haloGrad.addColorStop(0.5, midCol);
+      haloGrad.addColorStop(0.72, outerCol);
+      haloGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = fade * 0.30;
+      ctx.fillStyle = haloGrad;
+      traceColumn(1.90, 9, 12, 32);
+
+      // Energetic mid-mantle (0.66 alpha)
+      const mantleGrad = ctx.createLinearGradient(-beamW * 1.12, 0, beamW * 1.12, 0);
+      mantleGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      mantleGrad.addColorStop(0.25, midCol);
+      mantleGrad.addColorStop(0.5, hotCol);
+      mantleGrad.addColorStop(0.75, midCol);
+      mantleGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = fade * 0.66;
+      ctx.fillStyle = mantleGrad;
+      traceColumn(1.06, 5, 18, 46);
+
+      // Focused incandescent white-hot lance core (0.38 width, 0.82 after peak so sheath pops!)
+      ctx.globalAlpha = fade * (fireElapsed < 0.14 ? 0.98 : 0.80);
+      ctx.fillStyle = '#ffffff';
+      traceColumn(0.38, 2.0, 26, 58);
+
+      // 4. 12 High-Speed DOWNWARD-SLAMMING Orbital Ion Streaks (fixed downward phase: -skyH -> 0!)
+      ctx.lineCap = 'round';
+      for (let st = 0; st < 12; st += 1) {
+        const lane = ((st * 37) % 13) / 12 * 2 - 1;
+        const sx = lane * beamW * 1.04;
+        const speed = 2100 + (st % 4) * 420;
+        const yBot = -skyH + ((nowSec * speed + st * 193) % skyH);
+        const len = 100 + (st % 4) * 42;
+        ctx.strokeStyle = st % 3 === 0 ? '#ffffff' : st % 2 === 0 ? hotCol : midCol;
+        ctx.globalAlpha = fade * (0.40 + (1 - Math.abs(lane)) * 0.42);
+        ctx.lineWidth = st % 3 === 0 ? 2.8 : 1.8;
+        ctx.beginPath();
+        ctx.moveTo(sx, yBot);
+        ctx.lineTo(sx, yBot - len);
+        ctx.stroke();
+      }
+
+      // 5. Silky Double-Helix Plasma Ribbons (scrolling downward into ground zero!)
+      for (let coil = 0; coil < 2; coil += 1) {
+        const phaseOff = coil * Math.PI;
+        ctx.beginPath();
+        for (let i = 0; i <= 56; i += 1) {
+          const t = i / 56;
+          const py = -t * 1300;
+          const flare = t < 0.08 ? 1.22 - (t / 0.08) * 0.22 : 1.0;
+          const px = Math.sin(t * 14 + nowSec * 28 + phaseOff) * beamW * 1.12 * flare;
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = coil === 0 ? midCol : accentArc;
+        ctx.globalAlpha = fade * 0.46;
+        ctx.lineWidth = 6.2;
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.globalAlpha = fade * 0.72;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+      }
+
+      // 6. 3 Crackling Branching Lightning Arcs discharging into crater rim
+      const boltTick = Math.floor(nowSec * 22);
+      for (let b = 0; b < 3; b += 1) {
+        const seed = boltTick * 31 + b * 17 + s.id * 13;
+        const side = b % 2 === 0 ? 1 : -1;
+        const yStart = -((seed * 73) % 480) - 40;
+        const xEnd = side * (beamW * 1.32 + ((seed * 29) % 68));
+        const yEnd = Math.min(24, yStart + 135 + ((seed * 41) % 110));
+        ctx.beginPath();
+        ctx.moveTo(side * beamW * 0.45, yStart);
+        const hops = 5;
+        for (let h = 1; h <= hops; h += 1) {
+          const f = h / hops;
+          const jx = Math.sin(seed + h * 4.3) * 20 * (1 - f * 0.4);
+          const jy = Math.cos(seed + h * 3.1) * 12;
+          ctx.lineTo(side * beamW * 0.45 + (xEnd - side * beamW * 0.45) * f + jx, yStart + (yEnd - yStart) * f + jy);
+        }
+        ctx.strokeStyle = accentArc;
+        ctx.globalAlpha = fade * 0.65;
+        ctx.lineWidth = 3.6;
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.globalAlpha = fade * 0.88;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+
+      // 7. 3 TRUE DESCENDING 3D Mach Shock Collars (slamming downward from -1300 -> 0!)
+      for (let k = 0; k < 3; k += 1) {
+        const yOff = -1300 + ((nowSec * 1550 + k * 433) % 1300);
+        const depthFade = Math.max(0.22, 1 - Math.abs(yOff) / 1300);
+        ctx.strokeStyle = midCol;
+        ctx.globalAlpha = fade * depthFade * 0.56;
+        ctx.lineWidth = 8.5;
+        ctx.beginPath();
+        ctx.ellipse(0, yOff, beamW * 1.36, 19, 0, 0.06, Math.PI - 0.06);
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.globalAlpha = fade * depthFade * 0.85;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.ellipse(0, yOff, beamW * 1.28, 16, 0, 0.14, Math.PI - 0.14);
+        ctx.stroke();
+      }
+
+      // 8. Ground-Zero Boiling Plasma Cauldron (1.65× coreRadius — tight & readable!) + 140ms Anamorphic Lens Blade
+      const impactR = s.coreRadius * (1.65 - u * 0.45);
+      const impactGrad = ctx.createRadialGradient(0, 0, 4, 0, 0, impactR);
+      impactGrad.addColorStop(0, '#ffffff');
+      impactGrad.addColorStop(0.22, hotCol);
+      impactGrad.addColorStop(0.55, midCol);
+      impactGrad.addColorStop(0.84, outerCol);
+      impactGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.globalAlpha = fade * 0.86;
+      ctx.fillStyle = impactGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, impactR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Snappy 140ms anamorphic horizontal lens blade at detonation peak
+      if (fireElapsed < 0.14) {
+        const bladeFade = Math.max(0, 1 - fireElapsed / 0.14);
+        ctx.globalAlpha = bladeFade * 0.82;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(-s.outerRadius * 1.18, 0);
+        ctx.quadraticCurveTo(0, -16 * bladeFade, s.outerRadius * 1.18, 0);
+        ctx.quadraticCurveTo(0, 16 * bladeFade, -s.outerRadius * 1.18, 0);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Parabolic molten plasma spray streaks blasting outward from ground zero
+      for (let p = 0; p < 16; p += 1) {
+        const ang = (p * Math.PI * 2) / 16 + s.id * 0.7;
+        const speedMult = 0.65 + (p % 5) * 0.18;
+        const dist = s.coreRadius * 0.36 + u * s.outerRadius * 1.12 * speedMult;
+        const lift = Math.sin(u * Math.PI) * (32 + (p % 3) * 16);
+        const px = Math.cos(ang) * dist;
+        const py = Math.sin(ang) * dist - lift;
+        const tailLen = (20 + (p % 3) * 8) * fade + 5;
+        ctx.strokeStyle = p % 3 === 0 ? '#ffffff' : p % 2 === 0 ? hotCol : accentArc;
+        ctx.globalAlpha = fade * 0.86;
+        ctx.lineWidth = p % 3 === 0 ? 3.0 * fade + 1 : 2.0 * fade + 0.8;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(px - Math.cos(ang) * tailLen, py - Math.sin(ang) * tailLen + 6);
+        ctx.stroke();
+      }
+
       ctx.restore();
     }
   }

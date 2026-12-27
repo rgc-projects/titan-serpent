@@ -2,9 +2,57 @@ import { createMigrationPipeline, type VersionedSave } from '@rgc/game-kit/core'
 import { isStartSectorUnlocked, normalizeArmory, type ArmorySave, type StartSector } from './data/armory';
 import type { SerpentId } from './data/serpents';
 import { META_COSTS } from './data/metaTech';
-import type { ControlMode, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId } from './types';
+import type { RunEconomySnapshot } from './systems/RunEconomy';
+import type { PersonalShieldSource, ControlMode, CoreColor, CoreTier, DifficultyTierId, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId } from './types';
 
 export type { ArmorySave, StartSector } from './data/armory';
+
+export interface ActiveRunSegmentSnapshot {
+  color: CoreColor;
+  tier: CoreTier;
+  hp: number;
+  maxHp: number;
+  shieldHp: number;
+  shieldTimer: number;
+  shieldSource?: PersonalShieldSource;
+  domeHp?: number;
+  domeTimer?: number;
+  domeCooldown?: number;
+  orbitalOverloadTimer?: number;
+  regenPool?: number;
+  regenTimer?: number;
+  healSuppressTimer?: number;
+}
+
+export interface ActiveRunSnapshot {
+  version: 1;
+  savedAt: number;
+  runSeed: number;
+  district: number;
+  difficultyTier: DifficultyTierId;
+  themeId: ThemeId;
+  activeSerpent: SerpentId;
+  destruction: number;
+  destructionTarget: number;
+  districtElapsedSec: number;
+  score: number;
+  elapsedSec: number;
+  lastRunCoins: number;
+  headCoreHp: number;
+  headShieldHp: number;
+  headShieldTimer: number;
+  headRegenPool?: number;
+  headRegenTimer?: number;
+  headHealSuppressTimer?: number;
+  segments: ActiveRunSegmentSnapshot[];
+  runBossesDefeated: number;
+  runMerges: number;
+  runMaxChain: number;
+  totalBuildingsDestroyed: number;
+  reviveUsed: boolean;
+  ambientShieldPity?: number;
+  economy: RunEconomySnapshot;
+}
 
 export interface GameSaveV1 extends VersionedSave {
   schemaVersion: 1;
@@ -28,6 +76,7 @@ export interface UserSettings {
 
 export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades'> {
   schemaVersion: 2;
+  shieldMigrated?: boolean;
   armory?: ArmorySave;
   purpleEverCrafted?: boolean;
   selectedStartDistrict?: StartSector;
@@ -38,6 +87,7 @@ export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades
   tech: TacticalTech;
   settings: UserSettings;
   tutorialCompleted: boolean;
+  activeRun?: ActiveRunSnapshot | null;
   revision: number;
 }
 
@@ -62,6 +112,7 @@ export function createDefaultSave(): GameSaveV2 {
     activeSerpent: 'industrial',
     unlockedSerpents: ['industrial'],
     serpentAdProgress: { industrial: 0, cyber: 0, alien: 0 },
+    shieldMigrated: true,
     armory: normalizeArmory(),
     purpleEverCrafted: false,
     selectedStartDistrict: 1,
@@ -93,6 +144,109 @@ function normalizeTheme(value: unknown): ThemeId {
   if (value === 'tokusatsu' || value === 'alien') return 'alien';
   if (value === 'cyber') return 'cyber';
   return 'industrial';
+}
+
+const VALID_COLORS = new Set<CoreColor>(['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield']);
+const VALID_TIERS = new Set<DifficultyTierId>(['easy', 'normal', 'hard', 'hell']);
+
+function bounded(value: unknown, max: number) {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : undefined;
+}
+
+// Convert before validation so a legacy shield cannot trigger primary mixing.
+function migrateArmory(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const a = raw as Partial<ArmorySave>;
+  const convert = (s: unknown) => s && typeof s === 'object' && 'color' in s && s.color === 'blue'
+    ? { ...s, color: 'shield' } : s;
+  const chain = (v: unknown) => Array.isArray(v) ? v.map(convert) : v;
+  return { ...a, slots: chain(a.slots), pendingCore: convert(a.pendingCore),
+    presets: Array.isArray(a.presets) ? a.presets.map(chain) : undefined };
+}
+
+function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const headCoreHp = typeof r.headCoreHp === 'number' && Number.isFinite(r.headCoreHp) ? r.headCoreHp : 0;
+  if (headCoreHp <= 0) return null;
+  if (!Array.isArray(r.segments) || r.segments.length === 0) return null;
+  const segments: ActiveRunSegmentSnapshot[] = [];
+  for (const item of r.segments.slice(0, 200)) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    if (!VALID_COLORS.has(s.color as CoreColor)) continue;
+    const tier: CoreTier = s.tier === 3 ? 3 : s.tier === 2 ? 2 : 1;
+    const maxHp = Math.max(10, finiteInt(s.maxHp, 100, 10, 100000));
+    const hp = Math.max(1, Math.min(maxHp, typeof s.hp === 'number' && Number.isFinite(s.hp) ? s.hp : maxHp));
+    const shieldHp = typeof s.shieldHp === 'number' && Number.isFinite(s.shieldHp) ? Math.max(0, Math.min(5000, s.shieldHp)) : 0;
+    const shieldTimer = typeof s.shieldTimer === 'number' && Number.isFinite(s.shieldTimer) ? Math.max(0, Math.min(30, s.shieldTimer)) : 0;
+    const color = legacy && s.color === 'blue' ? 'shield' : s.color as CoreColor;
+    const forge = s.shieldSource === 'forge';
+    segments.push({
+      color, tier, hp, maxHp, shieldHp: forge ? shieldHp : 0, shieldTimer: forge ? shieldTimer : 0,
+      shieldSource: forge ? 'forge' : undefined,
+      regenPool: bounded(s.regenPool, maxHp * 0.1), regenTimer: bounded(s.regenTimer, 3),
+      healSuppressTimer: bounded(s.healSuppressTimer, 4.5),
+      orbitalOverloadTimer: color === 'shield' ? bounded(s.orbitalOverloadTimer, 6) : undefined,
+      domeHp: bounded(s.domeHp, 322), domeTimer: bounded(s.domeTimer, 2.85),
+      domeCooldown: bounded(s.domeCooldown, 2.8),
+    });
+  }
+  if (segments.length === 0) return null;
+  const rawEco = r.economy && typeof r.economy === 'object' ? r.economy as Record<string, unknown> : {};
+  const rawStats = rawEco.currentStats && typeof rawEco.currentStats === 'object' ? rawEco.currentStats as Record<string, unknown> : {};
+  const rawSettle = rawEco.settlement && typeof rawEco.settlement === 'object' ? rawEco.settlement as Record<string, unknown> : {};
+  const district = finiteInt(r.district, 1, 1, 999);
+  const difficultyTier: DifficultyTierId = VALID_TIERS.has(r.difficultyTier as DifficultyTierId) ? r.difficultyTier as DifficultyTierId : 'easy';
+  const coinMult = typeof rawEco.difficultyCoinMult === 'number' && Number.isFinite(rawEco.difficultyCoinMult)
+    ? Math.max(1, Math.min(5, rawEco.difficultyCoinMult))
+    : 1;
+  return {
+    version: 1,
+    savedAt: finiteInt(r.savedAt, Date.now(), 0),
+    runSeed: finiteInt(r.runSeed, 1337, 1),
+    district,
+    difficultyTier,
+    themeId: normalizeTheme(r.themeId),
+    activeSerpent: normalizeTheme(r.activeSerpent),
+    destruction: Math.max(0, typeof r.destruction === 'number' && Number.isFinite(r.destruction) ? r.destruction : 0),
+    destructionTarget: Math.max(10, finiteInt(r.destructionTarget, 168, 10, 10000)),
+    districtElapsedSec: Math.max(0, typeof r.districtElapsedSec === 'number' && Number.isFinite(r.districtElapsedSec) ? r.districtElapsedSec : 0),
+    score: finiteInt(r.score, 0, 0),
+    elapsedSec: Math.max(0, typeof r.elapsedSec === 'number' && Number.isFinite(r.elapsedSec) ? r.elapsedSec : 0),
+    lastRunCoins: finiteInt(r.lastRunCoins, 0, 0),
+    headCoreHp: Math.max(1, headCoreHp),
+    headRegenPool: bounded(r.headRegenPool, 10000), headRegenTimer: bounded(r.headRegenTimer, 3),
+    headHealSuppressTimer: bounded(r.headHealSuppressTimer, 4.5),
+    headShieldHp: !legacy && typeof r.headShieldHp === 'number' && Number.isFinite(r.headShieldHp) ? Math.max(0, r.headShieldHp) : 0,
+    headShieldTimer: !legacy && typeof r.headShieldTimer === 'number' && Number.isFinite(r.headShieldTimer) ? Math.max(0, Math.min(30, r.headShieldTimer)) : 0,
+    segments,
+    runBossesDefeated: finiteInt(r.runBossesDefeated, 0, 0),
+    runMerges: finiteInt(r.runMerges, 0, 0),
+    runMaxChain: finiteInt(r.runMaxChain, 0, 0),
+    totalBuildingsDestroyed: finiteInt(r.totalBuildingsDestroyed, 0, 0),
+    reviveUsed: r.reviveUsed === true,
+    ambientShieldPity: finiteInt(r.ambientShieldPity, 0, 0, 12),
+    economy: {
+      committedDistrictBaseCoins: finiteInt(rawEco.committedDistrictBaseCoins, 0, 0),
+      bonusLootCoins: finiteInt(rawEco.bonusLootCoins, 0, 0),
+      currentDistrict: finiteInt(rawEco.currentDistrict, district, 1, 999),
+      difficultyCoinMult: coinMult,
+      currentStats: {
+        buildings: finiteInt(rawStats.buildings, 0, 0),
+        regularKills: finiteInt(rawStats.regularKills, 0, 0),
+        eliteKills: finiteInt(rawStats.eliteKills, 0, 0),
+        firstEscortCleared: rawStats.firstEscortCleared === true,
+        bossKilled: rawStats.bossKilled === true,
+      },
+      settlement: {
+        baseCoinsEarned: finiteInt(rawSettle.baseCoinsEarned, 0, 0),
+        creditedCoins: finiteInt(rawSettle.creditedCoins, 0, 0),
+        runCountRecorded: rawSettle.runCountRecorded === true,
+        starterGuaranteeAwarded: rawSettle.starterGuaranteeAwarded === true,
+      },
+    },
+  };
 }
 
 function sanitizeThemeState(
@@ -198,7 +352,8 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
     if (serpAlienAds >= 3) unlockedSerpentsSet.add('alien');
     const unlockedSerpents = Array.from(unlockedSerpentsSet);
     const activeSerpent: SerpentId = unlockedSerpents.find(id => id === raw.activeSerpent) ?? themeState.activeTheme;
-    const armory = normalizeArmory(raw.armory);
+    const legacy = raw.shieldMigrated !== true;
+    const armory = normalizeArmory(legacy ? migrateArmory(raw.armory) : raw.armory);
     const bestDistrict = finiteInt(raw.bestDistrict, defaults.bestDistrict, 1);
     const policy = rawSettings.quickDockPolicy;
     const totalRuns = finiteInt(raw.totalRuns, defaults.totalRuns);
@@ -206,7 +361,7 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
       schemaVersion: 2,
       bestScore: finiteInt(raw.bestScore, defaults.bestScore),
       bestDistrict,
-      armory,
+      armory, shieldMigrated: true,
       purpleEverCrafted: raw.purpleEverCrafted === true || armory.purpleUnlocked,
       selectedStartDistrict: isStartSectorUnlocked(raw.selectedStartDistrict, bestDistrict) ? raw.selectedStartDistrict : 1,
       coins: finiteInt(raw.coins, defaults.coins),
@@ -231,6 +386,7 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
         ...(policy === undefined ? {} : { quickDockPolicy: policy === 'merge' || policy === 'free_mix' ? policy : 'expand' }),
       },
       tutorialCompleted: typeof raw.tutorialCompleted === 'boolean' ? raw.tutorialCompleted : totalRuns > 0,
+      ...(raw.activeRun === undefined ? {} : { activeRun: sanitizeActiveRun(raw.activeRun, legacy) }),
       ...themeState,
       activeSerpent,
       unlockedSerpents,

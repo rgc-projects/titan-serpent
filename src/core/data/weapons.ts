@@ -11,7 +11,9 @@ export interface WeaponSpec {
   tagline: string;
   recipeText: string;
   role: 'offense' | 'support';
-  kind: 'shell' | 'bullet' | 'flame' | 'laser' | 'shield' | 'heal';
+  kind: 'shell' | 'bullet' | 'flame' | 'laser' | 'shield' | 'heal' | 'arc';
+  arcTargets?: number;
+  slowSeconds?: number;
   damage: number;
   cooldown: number;
   range: number;
@@ -29,7 +31,7 @@ export interface WeaponSpec {
 
 export const TIER_SEGMENT_HP: Record<CoreTier, number> = { 1: 90, 2: 210, 3: 380 };
 
-const colors: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple'];
+const colors: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield'];
 // Superlinear merge scaling: ★1 = 1.0x, ★2 = 3.20x DPS (beats 3x ★1), ★3 = 10.66x DPS (beats 3x ★2 by +11%!)
 const tierMult: Record<CoreTier, number> = { 1: 1, 2: 2.75, 3: 8.1 };
 const cdMult: Record<CoreTier, number> = { 1: 1, 2: 0.86, 3: 0.76 };
@@ -50,11 +52,18 @@ const base: Record<CoreColor, Omit<WeaponSpec, 'color' | 'tier'>> = {
     shieldHp: 0, shieldSeconds: 0, healAmount: 0, emergencyShield: 0, supportTargets: 0,
   },
   blue: {
-    name: '特斯拉护盾塔', shortLabel: '护盾', colorLabel: '蓝', roleTag: '屏障',
-    tagline: '能量屏障 · 周围护盾', recipeText: '基础原色',
+    name: '电磁电弧塔', shortLabel: '电弧', colorLabel: '蓝', roleTag: '控场',
+    tagline: '连锁电弧 · 群体减速', recipeText: '基础原色',
+    role: 'offense', kind: 'arc', damage: 32, cooldown: 1.45, range: 460,
+    projectileSpeed: 0, splashRadius: 0, pierce: 0, burnDps: 0, bossArmorBonus: 1,
+    shieldHp: 0, shieldSeconds: 0, healAmount: 0, emergencyShield: 0, supportTargets: 0,
+  },
+  shield: {
+    name: '独立盾核', shortLabel: '盾核', colorLabel: '盾', roleTag: '屏障',
+    tagline: '实体穹顶 · 三合一升星', recipeText: '独立防御 · 不参与混色',
     role: 'support', kind: 'shield', damage: 0, cooldown: 2.8, range: 200,
     projectileSpeed: 0, splashRadius: 0, pierce: 0, burnDps: 0, bossArmorBonus: 1,
-    shieldHp: 36, shieldSeconds: 1.8, healAmount: 0, emergencyShield: 0, supportTargets: 3,
+    shieldHp: 70, shieldSeconds: 2.45, healAmount: 0, emergencyShield: 0, supportTargets: 3,
   },
   orange: {
     name: '烈焰喷射舱', shortLabel: '烈焰', colorLabel: '橙', roleTag: '灼烧',
@@ -65,19 +74,21 @@ const base: Record<CoreColor, Omit<WeaponSpec, 'color' | 'tier'>> = {
   },
   green: {
     name: '纳米修复舱', shortLabel: '修复', colorLabel: '绿', roleTag: '回血',
-    tagline: '群体回血 · 附带邻域轻盾', recipeText: '黄 + 蓝',
+    tagline: '群体回血 · 修复受损节段', recipeText: '黄 + 蓝',
     role: 'support', kind: 'heal', damage: 0, cooldown: 1.35, range: 260,
     projectileSpeed: 0, splashRadius: 0, pierce: 0, burnDps: 0, bossArmorBonus: 1,
-    shieldHp: 0, shieldSeconds: 1.2, healAmount: 12, emergencyShield: 10, supportTargets: 3,
+    shieldHp: 0, shieldSeconds: 0, healAmount: 12, emergencyShield: 0, supportTargets: 3,
   },
   purple: {
     name: '棱镜激光炮', shortLabel: '激光', colorLabel: '紫', roleTag: '穿透',
-    tagline: '破甲穿透 · 开火自套轻盾', recipeText: '蓝 + 红',
+    tagline: '破甲穿透 · 贯穿敌阵', recipeText: '蓝 + 红',
     role: 'offense', kind: 'laser', damage: 132, cooldown: 1.45, range: 720,
     projectileSpeed: 0, splashRadius: 0, pierce: 7, burnDps: 0, bossArmorBonus: 1.25,
-    shieldHp: 0, shieldSeconds: 2.2, healAmount: 0, emergencyShield: 10, supportTargets: 1,
+    shieldHp: 0, shieldSeconds: 0, healAmount: 0, emergencyShield: 0, supportTargets: 1,
   },
 };
+
+export const DOME_RADIUS: Record<CoreTier, number> = { 1: 72, 2: 92, 3: 114 };
 
 export const WEAPON_TABLE: Record<CoreColor, Record<CoreTier, WeaponSpec>> = Object.fromEntries(
   colors.map((color) => {
@@ -86,22 +97,23 @@ export const WEAPON_TABLE: Record<CoreColor, Record<CoreTier, WeaponSpec>> = Obj
       const m = tierMult[tier];
       const cm = cdMult[tier];
       const src = base[color];
-      const blueShieldByTier: Record<CoreTier, number> = { 1: 36, 2: 78, 3: 150 };
+      const shieldByTier: Record<CoreTier, number> = { 1: 70, 2: 150, 3: 280 };
       const greenHealByTier: Record<CoreTier, number> = { 1: 12, 2: 26, 3: 55 };
-      const lightShieldByTier: Record<CoreTier, number> = { 1: 10, 2: 20, 3: 40 };
       tierMap[tier] = {
         ...src,
         color,
         tier,
         damage: Math.round(src.damage * m),
-        cooldown: Number((src.cooldown * cm).toFixed(3)),
+        cooldown: color === 'shield' ? src.cooldown : Number((src.cooldown * cm).toFixed(3)),
+        ...(color === 'blue' ? {
+          cooldown: [1.45, 1.25, 1.05][tier - 1], arcTargets: 2 * tier + 1, slowSeconds: [0.6, 0.9, 1.2][tier - 1],
+        } : {}),
         splashRadius: Math.round(src.splashRadius * (1 + (tier - 1) * 0.25)),
         pierce: src.pierce + (tier - 1),
         burnDps: Math.round(src.burnDps * m),
-        shieldHp: src.shieldHp > 0 ? blueShieldByTier[tier] : 0,
+        shieldHp: src.shieldHp > 0 ? shieldByTier[tier] : 0,
         shieldSeconds: src.shieldSeconds,
         healAmount: src.healAmount > 0 ? greenHealByTier[tier] : 0,
-        emergencyShield: src.emergencyShield > 0 ? lightShieldByTier[tier] : 0,
         supportTargets: src.supportTargets + (tier - 1),
       };
     });
@@ -137,12 +149,13 @@ export function getColorRecipeHint(color: CoreColor, tier: CoreTier, serpentId?:
   const star = tier < 3 ? `同色×3→★${tier + 1}质变` : '已达满星 ★3';
   const r = serpentId ? getSerpentShortLabel(serpentId, 'red') : '导弹';
   const y = serpentId ? getSerpentShortLabel(serpentId, 'yellow') : '机炮';
-  const b = serpentId ? getSerpentShortLabel(serpentId, 'blue') : '护盾';
+  const b = serpentId ? getSerpentShortLabel(serpentId, 'blue') : '电弧';
   const o = serpentId ? getSerpentShortLabel(serpentId, 'orange') : '烈焰';
   const g = serpentId ? getSerpentShortLabel(serpentId, 'green') : '修复';
   const p = serpentId ? getSerpentShortLabel(serpentId, 'purple') : '激光';
-  if (color === 'red') return `红·${r}（爆破）｜ ${star} ｜ +黄→橙·${o}(灼烧) ｜ +蓝→紫·${p}(破甲+轻盾)`;
-  if (color === 'yellow') return `黄·${y}（连射）｜ ${star} ｜ +红→橙·${o}(灼烧) ｜ +蓝→绿·${g}(回血+轻盾)`;
-  if (color === 'blue') return `蓝·${b}（大盾）｜ ${star} ｜ +黄→绿·${g}(回血+轻盾) ｜ +红→紫·${p}(破甲+轻盾)`;
+  if (color === 'shield') return `独立盾核 · 不参与混色 ｜ ${star} ｜ 穹顶半径 ${DOME_RADIUS[tier]}px`;
+  if (color === 'red') return `红·${r}（爆破）｜ ${star} ｜ +黄→橙·${o}(灼烧) ｜ +蓝→紫·${p}(破甲)`;
+  if (color === 'yellow') return `黄·${y}（连射）｜ ${star} ｜ +红→橙·${o}(灼烧) ｜ +蓝→绿·${g}(回血)`;
+  if (color === 'blue') return `蓝·${b}（连锁减速）｜ ${star} ｜ +黄→绿·${g}(回血) ｜ +红→紫·${p}(破甲)`;
   return `${spec.colorLabel}·${serpentId ? getSerpentWeaponName(serpentId, color) : spec.name}（${spec.roleTag}）｜ ${star} ｜ 配方：${spec.recipeText}`;
 }

@@ -1,16 +1,18 @@
+import { activateDome } from './systems/ShieldDomes';
 import { FixedStepAccumulator, SeededRng, TypedEventBus } from '@rgc/game-kit/core';
 import { normalizeArmory, type StartSector } from './data/armory';
-import { bossCoreShower, primaryCore, poiRewards } from './data/coreRewards';
+import { bossCoreShower, canDropShield, countAdjacentShieldPairs, poiRewards, primaryCore, shieldLimit, type RewardCore, type ShieldReserver } from './data/coreRewards';
 import { ArmorySystem } from './systems/ArmorySystem';
 import { MAX_AMBIENT_DROPS, RewardDropSystem } from './systems/RewardDropSystem';
-import { BIO_SHIELD_AMOUNT, BIO_SHIELD_DURATION } from './data/biomes';
 import { getBossTierSpec } from './data/bossTiers';
 import {
   capIncomingDamage,
   computeShieldDamage,
+  difficultyTierToSector,
   getBossPartWorldPosition,
   getDifficultyConfig,
   pickPriorityBossPart,
+  sectorToDifficultyTier,
 } from './data/difficulty';
 import { BOSS_ENTRANCE_PROFILES } from './data/enemies';
 import { bossRig } from './data/factions';
@@ -20,7 +22,7 @@ import { BURST_PROTECTION, gutsMultiplier, tickTimer } from './data/survival';
 import { getThemeProfile } from './data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from './data/waves';
 import { getWeaponSpec } from './data/weapons';
-import type { GameSaveV2 } from './save';
+import { migrateGameSave, type ActiveRunSnapshot, type GameSaveV2 } from './save';
 import { CombatSystem } from './systems/CombatSystem';
 import { DifficultyDirector } from './systems/DifficultyDirector';
 import { RunEconomy } from './systems/RunEconomy';
@@ -32,6 +34,7 @@ import type {
   CoreColor,
   CoreEventMap,
   DamageWindow,
+  DifficultyTierId,
   DragState,
   GamePhase,
   MetaLevels,
@@ -47,9 +50,10 @@ import type {
 } from './types';
 import { WORLD_HEIGHT, WORLD_WIDTH } from './types';
 
-const SHOWCASE: CoreColor[] = ['red', 'orange', 'yellow', 'blue', 'green', 'purple', 'red', 'orange', 'blue', 'yellow'];
+const SHOWCASE: CoreColor[] = ['shield', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'red', 'orange', 'blue'];
 export interface RunOptions {
   startDistrict?: StartSector;
+  difficultyTier?: DifficultyTierId;
   vanguardAdBoost?: boolean;
 }
 const MIN_DROP_COOLDOWN = 2.2;
@@ -114,6 +118,12 @@ export class GameEngine {
   tutorialStepTimer = 0;
   bannerText = '';
   bannerTimer = 0;
+  crisisBanner: { text: string; tone: 'critical' | 'warning' | 'block'; timer: number; maxTimer: number } | null = null;
+  segmentLossFlashTimer = 0;
+  private recentLossEvents: Array<{ t: number; count: number }> = [];
+  private lastHeadCriticalSec = -99;
+  private lastSeverCalloutSec = -1;
+  private pendingSeverLoss = 0;
   tray: TraySlot[] = [];
   readonly armory = new ArmorySystem();
   readonly rewardDrops = new RewardDropSystem(this.events, this);
@@ -138,6 +148,7 @@ export class GameEngine {
   private dropTimer = 0;
   private sinceLastDrop = 0;
   private recentDropColors: CoreColor[] = [];
+  ambientShieldPity = 0;
   private dragStartWorldX = 0;
   private dragStartWorldY = 0;
   private headDamageHistory: DamageWindow[] = [];
@@ -149,6 +160,10 @@ export class GameEngine {
   private collapseIndex = 0;
 
   get combatTime(): number { return this.serpent.combatTime; }
+  get difficultyTier(): DifficultyTierId { return sectorToDifficultyTier(this.armory.selectedStartDistrict); }
+  setDifficultyTier(tier: DifficultyTierId): boolean {
+    return this.armory.selectSector(difficultyTierToSector(tier));
+  }
   get activeSerpent(): SerpentId { return this.serpent.activeSerpent; }
   set activeSerpent(id: SerpentId) {
     this.serpent.activeSerpent = id;
@@ -264,7 +279,7 @@ export class GameEngine {
     });
     this.events.on('poi:destroyed', ({ id, poi, district }) => {
       const source = poi === 'core_vault' ? 'vault' : 'spire';
-      const { cores, overdrive } = poiRewards(poi, district, this.lootRng);
+      const { cores, overdrive } = poiRewards(poi, district, this.lootRng, this.makeShieldReserver());
       this.rewardDrops.commit({ id: source + ':' + district + ':' + id, source, cores, committed: false });
       if (overdrive) this.serpent.activateOverdrive();
     });
@@ -275,19 +290,8 @@ export class GameEngine {
       this.hitstopTimer = Math.max(this.hitstopTimer, 0.048);
       this.addTrauma(0.32, p.x - this.serpent.headX, p.y - this.serpent.headY);
       if (p.kind === 'reactor' && this.combat.layout.id === 'alien') {
-        for (const segment of this.serpent.segments) {
-          if (segment.hp <= 0) continue;
-          const current = segment.shieldTimer > 0 ? segment.shieldHp : 0;
-          segment.shieldHp = current + BIO_SHIELD_AMOUNT;
-          segment.shieldTimer = Math.max(segment.shieldTimer, BIO_SHIELD_DURATION);
-        }
         this.combat.pushVfx('shockwave', p.x, p.y, 190, '#46ffb4', 0.6);
-        this.combat.pushVfx('shield', this.serpent.headX, this.serpent.headY, 100, '#69ffd0', 0.5);
-        this.events.emit('biome:pulse', { theme: 'alien', kind: 'bio_shield', x: p.x, y: p.y });
-        if (!this.bossEntrance && this.bannerTimer <= 0) {
-          this.bannerText = '母巢脉冲 · 全节段护盾 +14';
-          this.bannerTimer = 1.6;
-        }
+        this.events.emit('biome:pulse', { theme: 'alien', kind: 'bio_pulse', x: p.x, y: p.y });
       }
     });
     this.events.on('raid:air_wing', (p) => {
@@ -316,24 +320,26 @@ export class GameEngine {
       this.bannerText = `⚠ 精英增援 · ${name}`;
       this.bannerTimer = 2.6;
     });
-    this.events.on('boss:spawned', ({ name, archetype, tier }) => {
+    this.events.on('boss:spawned', ({ name, archetype, tier, fleetCount, fleetLabel }) => {
       const arch = archetype ?? 'dreadnought';
       const rig = bossRig(arch);
       const prof = BOSS_ENTRANCE_PROFILES[rig];
       const tierSpec = getBossTierSpec(tier ?? 1, true);
-      const displayName = tierSpec.tier > 1 ? `${name} · ${tierSpec.label}` : name;
+      const multi = (fleetCount ?? 1) > 1;
+      const baseTitle = multi ? (fleetLabel || `${name} ×${fleetCount}`) : name;
+      const displayName = tierSpec.tier > 1 ? `${baseTitle} · ${tierSpec.label}` : baseTitle;
       this.bannerText = '';
       this.bannerTimer = 0;
       this.bossEntrance = {
         archetype: arch,
         name: displayName,
-        callsign: `${prof.callsign} // ${tierSpec.label}`,
-        manifest: prof.manifest,
+        callsign: multi ? `JOINT ARMADA ×${fleetCount} // ${tierSpec.label}` : `${prof.callsign} // ${tierSpec.label}`,
+        manifest: multi ? '多旗舰联合编队逼近 · 逐个击破部位与主力' : prof.manifest,
         quote: prof.quote,
         elapsed: 0,
         duration: prof.duration,
       };
-      this.addTrauma(rig === 'dreadnought' ? 0.52 : 0.78);
+      this.addTrauma(multi ? 0.88 : rig === 'dreadnought' ? 0.52 : 0.78);
     });
     this.events.on('boss:enraged', () => {
       this.bannerText = '⚠ BOSS 过载 · 注意攻击预警';
@@ -346,8 +352,13 @@ export class GameEngine {
     this.events.on('boss:dying', (p) => {
       this.hitstopTimer = Math.max(this.hitstopTimer, 0.14);
       this.addTrauma(0.92, p.x - this.serpent.headX, p.y - this.serpent.headY);
-      this.bannerText = '旗舰解体 · 正在收集战利品';
-      this.bannerTimer = 2.1;
+      if ((p.remainingBosses ?? 0) > 0) {
+        this.bannerText = `✓ 击沉旗舰 · 剩余 ${p.remainingBosses}/${p.totalBosses ?? (p.remainingBosses! + 1)} 台！`;
+        this.bannerTimer = 2.0;
+      } else {
+        this.bannerText = '旗舰解体 · 正在收集战利品';
+        this.bannerTimer = 2.1;
+      }
     });
     this.events.on('loot:collected', (p) => {
       if (p.kind === 'coin') {
@@ -362,10 +373,46 @@ export class GameEngine {
       this.combat.spawnSegmentDismantle(p.x, p.y, p.color ?? 'red', p.tier ?? 1, this.serpent.headAngle);
       this.addTrauma(0.28, p.x - this.serpent.headX, p.y - this.serpent.headY);
     });
+    this.events.on('segment:severed', (p) => {
+      this.segmentLossFlashTimer = 0.42;
+      this.recentLossEvents.push({ t: this.elapsedSec, count: p.lostCount });
+      this.recentLossEvents = this.recentLossEvents.filter((e) => this.elapsedSec - e.t <= 3.5);
+      const windowLost = this.recentLossEvents.reduce((sum, e) => sum + e.count, 0);
+      if (this.elapsedSec - this.lastSeverCalloutSec > 0.08) {
+        this.pendingSeverLoss = p.lostCount;
+        this.lastSeverCalloutSec = this.elapsedSec;
+        const label = p.lostCount >= 2 ? `重创 −${p.lostCount}` : '断节 −1';
+        this.combat.pushVfx('floating_text', p.x, p.y - 34, p.lostCount >= 2 ? 22 : 18, '#ff5c5c', 0.85, label);
+      } else {
+        this.pendingSeverLoss += p.lostCount;
+      }
+      if (!p.fromOrbital && windowLost >= 3) {
+        this.pushCrisisBanner(`⚠ 警报 · 蛇身遭受严重损毁（−${windowLost} 节）！`, 'critical', 2.25);
+      }
+      if (!p.fromOrbital) {
+        this.hitstopTimer = Math.max(this.hitstopTimer, 0.025);
+      }
+    });
+    this.events.on('segment:reconnected', (p) => {
+      this.addTrauma(0.10, p.x - this.serpent.headX, p.y - this.serpent.headY);
+    });
     this.events.on('core:mix_unlocked', () => {
       this.bannerText = '混色炼金解锁：红+黄=橙 · 黄+蓝=绿 · 蓝+红=紫';
       this.bannerTimer = 3.2;
     });
+    this.events.on('orbital:lock', () => {
+      this.addTrauma(0.22);
+    });
+    this.events.on('orbital:acquire', () => {
+      this.addTrauma(0.26);
+    });
+    this.events.on('orbital:implosion', () => {
+      this.addTrauma(0.38);
+    });
+  }
+
+  pushCrisisBanner(text: string, tone: 'critical' | 'warning' | 'block', duration = 2.25): void {
+    this.crisisBanner = { text, tone, timer: duration, maxTimer: duration };
   }
 
   private healOnObjective(): void {
@@ -393,11 +440,16 @@ export class GameEngine {
     this.cameraZoom = 1;
     this.phase = 'title';
     this.elapsedSec = 0;
+    this.segmentLossFlashTimer = 0;
+    this.crisisBanner = null;
+    this.recentLossEvents = [];
+    this.lastHeadCriticalSec = -99;
     this.drag = null;
     this.rewardDrops.reset();
     this.screenShake = this.cameraTrauma = this.kickX = this.kickY = 0;
     this.timeScale = 1;
     this.serpent.reset(SHOWCASE.map(color => ({ color, tier: 2 })));
+    activateDome(this.serpent.segments[0], this.activeSerpent);
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.combat.reset(1, {}, 1337, this.trialThemeId ?? this.themeId);
     this.updateTitle(0);
@@ -405,6 +457,11 @@ export class GameEngine {
 
   updateTitle(dt: number): void {
     this.elapsedSec += dt;
+    if (this.segmentLossFlashTimer > 0) this.segmentLossFlashTimer = Math.max(0, this.segmentLossFlashTimer - dt);
+    if (this.crisisBanner) {
+      this.crisisBanner.timer -= dt;
+      if (this.crisisBanner.timer <= 0) this.crisisBanner = null;
+    }
     this.combat.updateCarriers(dt);
     this.serpent.poseShowcase(this.elapsedSec);
     this.cameraX = WORLD_WIDTH / 2;
@@ -415,14 +472,22 @@ export class GameEngine {
   startRun(seedOrOptions: number | RunOptions = Date.now(), options: RunOptions = {}): void {
     const seed = typeof seedOrOptions === 'number' ? seedOrOptions : Date.now();
     if (typeof seedOrOptions !== 'number') options = seedOrOptions;
-    const start = options.startDistrict ?? this.armory.selectedStartDistrict;
-    if (!this.armory.selectSector(start)) this.armory.selectSector(1);
-    this.district = this.armory.selectedStartDistrict;
+    if (options.difficultyTier !== undefined) {
+      if (!this.setDifficultyTier(options.difficultyTier)) this.armory.selectSector(1);
+    } else if (options.startDistrict !== undefined) {
+      if (!this.armory.selectSector(options.startDistrict)) this.armory.selectSector(1);
+    } else if (!this.armory.selectSector(this.armory.selectedStartDistrict)) {
+      this.armory.selectSector(1);
+    }
+    const tier = this.difficultyTier;
+    // Unified D1 start across all 4 global difficulty tiers (honors explicit test/sandbox startDistrict overrides when unlocked)
+    this.district = options.startDistrict !== undefined ? this.armory.selectedStartDistrict : 1;
+    const startDiff = getDifficultyConfig(this.district, tier);
     this.runSeed = (Math.floor(seed) >>> 0) || 1337;
     this.rng = new SeededRng((this.runSeed ^ 0x517cc1b7) >>> 0);
     this.director.reset();
     this.lootRng = new SeededRng((this.runSeed ^ 0xd1b54a35) >>> 0);
-    this.economy.reset(this.district);
+    this.economy.reset(this.district, startDiff.coinMult);
     this.headDamageHistory = [];
     this.emergencyRepairUsed = false;
     this.highHpBurstAt = -Infinity;
@@ -449,6 +514,7 @@ export class GameEngine {
     this.runMaxChain = 0;
     this.sinceLastDrop = MIN_DROP_COOLDOWN;
     this.recentDropColors = [];
+    this.ambientShieldPity = 0;
     this.reviveUsed = false;
     this.doubleCoinsClaimed = false;
     this.tutorialStep = this.tutorialCompleted || (import.meta.env.DEV && this.devRules) ? 3 : 0;
@@ -462,6 +528,11 @@ export class GameEngine {
     this.kickX = 0;
     this.kickY = 0;
     this.elapsedSec = 0;
+    this.segmentLossFlashTimer = 0;
+    this.crisisBanner = null;
+    this.recentLossEvents = [];
+    this.lastHeadCriticalSec = -99;
+    this.ambientShieldPity = 0;
     this.dockIds.length = 0;
     this.dropTimer = this.dropInterval();
     this.steeringInput = { steerTarget: null, steerDir: null };
@@ -470,9 +541,11 @@ export class GameEngine {
     const meta = getMetaStats(this.upgrades);
     this.serpent.setArmorMultiplier(meta.armorMult);
     this.serpent.setForgeTechEnabled(this.tech.forge);
+    this.serpent.setHealSuppressRatio(startDiff.healSuppressRatio);
     this.serpent.reset(normalizeArmory(this.armory.state).slots);
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.serpent.colorMixUnlocked = true;
+    this.combat.difficultyTier = tier;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
     this.cameraZoom = 1;
@@ -508,7 +581,39 @@ export class GameEngine {
     return {
       awardScore: (amount: number) => this.awardPoints(amount),
       onBossDefeated: () => this.handleBossDefeated(),
-      onHeadDamage: (amount: number, sb?: number, sp?: number) => this.damageHead(amount, sb, sp),
+      onHeadDamage: (amount: number, sb?: number, sp?: number, suppressesHeal?: boolean) => this.damageHead(amount, sb, sp, suppressesHeal),
+      onOrbitalOutcome: (outcome: ReturnType<SerpentSystem['applyOrbitalStrike']>, strike?: import('./types').OrbitalStrike) => {
+        const distToHead = strike ? Math.hypot(this.serpent.headX - strike.x, this.serpent.headY - strike.y) : 0;
+        const isSubsequent = (strike?.salvoIndex ?? 0) > 0;
+        const isHeadEvent = outcome.headKilled || outcome.headBlocked || outcome.halfSurvived > 0;
+        if (isHeadEvent) {
+          this.addTrauma(0.80);
+          this.hitstopTimer = Math.max(this.hitstopTimer, 0.075);
+        } else if (isSubsequent) {
+          this.addTrauma(distToHead < 420 ? 0.36 : 0.22);
+          this.hitstopTimer = Math.max(this.hitstopTimer, distToHead < 420 ? 0.022 : 0.01);
+        } else if (distToHead <= 420 || outcome.coreDestroyed > 0) {
+          this.addTrauma(0.48);
+          this.hitstopTimer = Math.max(this.hitstopTimer, 0.04);
+        } else {
+          this.addTrauma(0.22);
+          this.hitstopTimer = Math.max(this.hitstopTimer, 0.012);
+        }
+        if (outcome.grantHeadOspGrace) {
+          this.ospGrace = Math.max(this.ospGrace, 0.35);
+        }
+        const totalOrbitalLost = outcome.coreDestroyed + outcome.outerDestroyed;
+        if (outcome.headKilled && !(import.meta.env.DEV && this.devRules?.playerInvincible)) {
+          this.pushCrisisBanner('☠ 天基直击 · 蛇头核心已被击穿！', 'critical', 2.4);
+          this.beginSerpentCollapse();
+        } else if (totalOrbitalLost > 0) {
+          this.pushCrisisBanner(`☠ 天基重创 · 蛇身损毁 ×${totalOrbitalLost} 节！`, 'critical', 2.35);
+        } else if (outcome.halfSurvived > 0) {
+          this.pushCrisisBanner('⚠ 天基直击 · 护甲承压减半！', 'warning', 2.2);
+        } else if (outcome.headBlocked) {
+          this.pushCrisisBanner('◆ 护盾过载 · 完美格挡天基直击！', 'block', 2.1);
+        }
+      },
       onRitualBurst: (ritual: import('./types').CoreRitualFx) => this.handleRitualBurst(ritual),
       onBuildingDestroyed: () => {
         this.economy.recordBuildingDestroyed();
@@ -809,6 +914,7 @@ export class GameEngine {
     this.reviveUsed = true;
     this.phase = 'playing';
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
+    this.serpent.headHealSuppressTimer = 0;
     this.serpent.healAll(48);
     this.serpent.reviveGrace = 2;
     this.headDamageHistory.length = 0;
@@ -842,6 +948,7 @@ export class GameEngine {
   }
 
   hydrateFromSave(save: GameSaveV2): void {
+    if (!save.shieldMigrated) Object.assign(save, migrateGameSave(save));
     this.armory.hydrate(save);
     this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
     this.upgrades = { ...save.upgrades };
@@ -865,7 +972,176 @@ export class GameEngine {
     }
   }
 
-  applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' = 'gameover'): GameSaveV2 {
+  /** Captures a compact, serializable snapshot of the live battle for zero-loss refresh & resume. */
+  captureRunSnapshot(): ActiveRunSnapshot | null {
+    if ((this.phase !== 'playing' && this.phase !== 'paused') || this.serpent.headCoreHp <= 0 || this.serpentCollapseTimer > 0) {
+      return null;
+    }
+    if (this.serpent.segments.length === 0) return null;
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      runSeed: this.runSeed,
+      district: this.district,
+      difficultyTier: this.difficultyTier,
+      themeId: this.themeId,
+      activeSerpent: this.activeSerpent,
+      destruction: this.combat.destruction,
+      destructionTarget: this.combat.destructionTarget,
+      districtElapsedSec: this.combat.districtElapsedSec,
+      score: this.score,
+      elapsedSec: this.elapsedSec,
+      lastRunCoins: this.lastRunCoins,
+      headCoreHp: this.serpent.headCoreHp,
+      headRegenPool: this.serpent.headRegenPool, headRegenTimer: this.serpent.headRegenTimer,
+      headHealSuppressTimer: this.serpent.headHealSuppressTimer,
+      headShieldHp: this.serpent.headShieldHp,
+      headShieldTimer: this.serpent.headShieldTimer,
+      segments: this.serpent.segments.map((s) => ({
+        color: s.color,
+        tier: s.tier,
+        hp: s.hp,
+        maxHp: s.maxHp,
+        shieldHp: s.shieldHp,
+        shieldTimer: s.shieldTimer,
+        shieldSource: s.shieldSource,
+        domeHp: s.dome?.hp,
+        domeTimer: s.dome?.timer,
+        regenPool: s.regenPool, regenTimer: s.regenTimer, healSuppressTimer: s.healSuppressTimer,
+        orbitalOverloadTimer: s.orbitalOverloadTimer,
+        domeCooldown: s.color === 'shield' ? s.fireCooldown : undefined,
+      })),
+      runBossesDefeated: this.runBossesDefeated,
+      runMerges: this.runMerges,
+      runMaxChain: this.runMaxChain,
+      totalBuildingsDestroyed: this.totalBuildingsDestroyed,
+      reviveUsed: this.reviveUsed,
+      ambientShieldPity: this.ambientShieldPity,
+      economy: this.economy.captureSnapshot(),
+    };
+  }
+
+  /** Resumes a previously auto-saved mid-run battle with 2.2s spawn invulnerability grace. */
+  resumeRun(snapshot: ActiveRunSnapshot): boolean {
+    if (!snapshot || snapshot.headCoreHp <= 0 || snapshot.segments.length === 0) return false;
+    this.setDifficultyTier(snapshot.difficultyTier);
+    const tier = this.difficultyTier;
+    this.district = Math.max(1, Math.floor(snapshot.district));
+    this.themeId = snapshot.themeId;
+    this.trialThemeId = null;
+    this.activeSerpent = snapshot.activeSerpent;
+    this.runSeed = (Math.floor(snapshot.runSeed) >>> 0) || 1337;
+    this.rng = new SeededRng((this.runSeed ^ Math.imul(this.district, 0x517cc1b7)) >>> 0);
+    this.lootRng = new SeededRng((this.runSeed ^ Math.imul(this.district, 0xd1b54a35)) >>> 0);
+    this.director.reset();
+    this.economy.restoreSnapshot(snapshot.economy);
+    this.headDamageHistory = [];
+    this.emergencyRepairUsed = false;
+    this.highHpBurstAt = -Infinity;
+    this.ospCooldown = this.ospGrace = 0;
+    this.serpentCollapseTimer = 0;
+    this.collapseNextPopAt = 0;
+    this.phase = 'playing';
+    this.score = Math.max(0, Math.floor(snapshot.score));
+    this.lastRunCoins = Math.max(0, Math.floor(snapshot.lastRunCoins));
+    this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
+    this.timeScale = 1;
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.colorMixUnlocked = true;
+    this.mergedCount = snapshot.runMerges;
+    this.totalBuildingsDestroyed = snapshot.totalBuildingsDestroyed;
+    this.runBossesDefeated = snapshot.runBossesDefeated;
+    this.runMerges = snapshot.runMerges;
+    this.runMaxChain = snapshot.runMaxChain;
+    this.sinceLastDrop = MIN_DROP_COOLDOWN;
+    this.recentDropColors = [];
+    this.ambientShieldPity = Math.max(0, Math.min(12, Math.floor(snapshot.ambientShieldPity ?? 0)));
+    this.reviveUsed = snapshot.reviveUsed;
+    this.doubleCoinsClaimed = false;
+    this.tutorialStep = 3;
+    this.tutorialCompleted = true;
+    this.tutorialStepTimer = 0;
+    this.bossEntrance = null;
+    this.hitstopTimer = 0;
+    this.screenShake = this.cameraTrauma = this.kickX = this.kickY = 0;
+    this.elapsedSec = Math.max(0, snapshot.elapsedSec);
+    this.crisisBanner = null;
+    this.recentLossEvents = [];
+    this.lastHeadCriticalSec = -99;
+    this.dockIds.length = 0;
+    this.dropTimer = this.dropInterval();
+    this.steeringInput = { steerTarget: null, steerDir: null };
+    this.stepper.reset();
+
+    const meta = getMetaStats(this.upgrades);
+    const diff = getDifficultyConfig(this.district, tier);
+    this.serpent.setArmorMultiplier(meta.armorMult);
+    this.serpent.setForgeTechEnabled(this.tech.forge);
+    this.serpent.setHealSuppressRatio(diff.healSuppressRatio);
+    this.serpent.reset(snapshot.segments.map((s) => ({ color: s.color, tier: s.tier })));
+    for (let i = 0; i < this.serpent.segments.length && i < snapshot.segments.length; i += 1) {
+      const seg = this.serpent.segments[i];
+      const saved = snapshot.segments[i];
+      seg.hp = Math.max(1, Math.min(seg.maxHp, saved.hp));
+      seg.shieldHp = Math.max(0, saved.shieldHp);
+      seg.shieldTimer = Math.max(0, saved.shieldTimer);
+      seg.shieldSource = saved.shieldSource;
+      seg.regenPool = saved.regenPool ?? 0;
+      seg.regenTimer = saved.regenTimer ?? 0;
+      seg.healSuppressTimer = saved.healSuppressTimer ?? 0;
+      if (seg.color === 'shield') {
+        seg.orbitalOverloadTimer = saved.orbitalOverloadTimer ?? 0;
+        if (saved.domeCooldown !== undefined) seg.fireCooldown = saved.domeCooldown;
+        if (!seg.orbitalOverloadTimer && saved.domeHp && saved.domeTimer) {
+          const dome = activateDome(seg, this.activeSerpent);
+          dome.hp = Math.min(dome.maxHp, saved.domeHp);
+          dome.timer = Math.min(dome.maxTimer, saved.domeTimer);
+        }
+      }
+    }
+    this.serpent.headCoreHp = Math.max(1, Math.min(this.serpent.headCoreMaxHp, snapshot.headCoreHp));
+    this.serpent.headRegenPool = Math.min(snapshot.headRegenPool ?? 0, this.serpent.headCoreMaxHp * 0.1);
+    this.serpent.headRegenTimer = snapshot.headRegenTimer ?? 0;
+    this.serpent.headHealSuppressTimer = snapshot.headHealSuppressTimer ?? 0;
+    this.serpent.headShieldHp = Math.max(0, snapshot.headShieldHp);
+    this.serpent.headShieldTimer = Math.max(0, snapshot.headShieldTimer);
+    this.serpent.reviveGrace = 2.2;
+    this.serpent.colorMixUnlocked = true;
+    this.nextMilestone = Math.max(50, (Math.floor(this.serpent.segments.length / 50) + 1) * 50);
+
+    this.combat.difficultyTier = tier;
+    this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
+    this.combat.setHunterTechEnabled(this.tech.hunter);
+    this.cameraZoom = 1;
+    this.cameraX = this.serpent.headX;
+    this.cameraY = this.serpent.headY;
+    this.clampCamera();
+
+    const districtSeed = this.district === 1
+      ? this.runSeed
+      : (this.runSeed ^ Math.imul(this.district, 2654435761)) >>> 0;
+    this.combat.reset(this.district, this.buildCombatCallbacks(), districtSeed, this.themeId);
+    this.combat.destruction = Math.min(this.combat.destructionTarget * 0.96, Math.max(0, snapshot.destruction));
+    this.combat.districtElapsedSec = Math.max(0, snapshot.districtElapsedSec);
+    this.destruction = this.combat.destruction;
+    this.destructionTarget = this.combat.destructionTarget;
+
+    this.tray = [
+      { index: 0, color: 'red', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+      { index: 1, color: 'yellow', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+      { index: 2, color: 'blue', cooldown: 0, maxCooldown: this.getTrayCooldown() },
+    ];
+    this.rewardDrops.reset();
+    this.drag = null;
+    this.bannerText = `✓ 已恢复战局 · 第 ${this.district} 区 · ${this.serpent.segments.length} 节（2秒无敌保护）`;
+    this.bannerTimer = 2.6;
+    this.events.emit('run:started', { seed: this.runSeed });
+    return true;
+  }
+
+  applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): GameSaveV2 {
+    save.shieldMigrated = true;
     save.activeTheme = this.themeId;
     save.activeSerpent = this.activeSerpent;
     save.unlockedThemes = [...this.unlockedThemes];
@@ -881,6 +1157,11 @@ export class GameEngine {
     this.armory.bestDistrict = save.bestDistrict;
     this.armory.applyToSave(save);
     save.settings.quickDockPolicy = this.quickDockPolicy;
+    if (reason === 'checkpoint') {
+      save.activeRun = this.captureRunSnapshot();
+    } else if (bankRunCoins) {
+      save.activeRun = null;
+    }
     if (bankRunCoins) {
       const settled = this.economy.settleIntoWallet({
         walletBefore: save.coins,
@@ -988,7 +1269,32 @@ export class GameEngine {
       Math.max(120, Math.min(WORLD_HEIGHT - 120, y)), angle, held);
   }
 
-  private pickSmartAirdropColor(tier: 1 | 2): PrimaryColor {
+  private detachedSegment(): Pick<import('./types').SerpentSegment, 'color' | 'tier'> | null {
+    return this.drag?.source === 'segment' ? { color: this.drag.color, tier: this.drag.tier } : null;
+  }
+
+  private canSupplyShield(tier: 1 | 2, extraReserved: readonly RewardCore[] = []): boolean {
+    return canDropShield(
+      this.serpent.segments,
+      this.airdrops,
+      extraReserved.length ? [...this.rewardQueue, ...extraReserved] : this.rewardQueue,
+      tier,
+      this.detachedSegment(),
+      MAX_SEGMENTS,
+    );
+  }
+
+  /** Creates a batch-local shield reserver so multi-core drops reserve each tier independently without over-granting. */
+  private makeShieldReserver(): ShieldReserver {
+    const reserved: RewardCore[] = [];
+    return (tier: 1 | 2) => {
+      if (!this.canSupplyShield(tier, reserved)) return false;
+      reserved.push({ color: 'shield', tier });
+      return true;
+    };
+  }
+
+  private pickSmartAirdropColor(tier: 1 | 2): CoreColor {
     const primaries: PrimaryColor[] = ['red', 'yellow', 'blue'];
     // Never spawn the exact same primary 3 times in a row.
     const banned = this.recentDropColors.length >= 2 && this.recentDropColors[0] === this.recentDropColors[1]
@@ -997,7 +1303,32 @@ export class GameEngine {
     const { damagedTriples, triples, mixes } = this.serpent.findLegalTripleColors(tier);
     const allowed = (arr: CoreColor[]) => arr.filter((c): c is PrimaryColor =>
       c !== banned && (c === 'red' || c === 'yellow' || c === 'blue'));
-    const preferred = allowed(damagedTriples)[0] ?? allowed(triples)[0] ?? allowed(mixes)[0] ?? null;
+    const weaponTriple = allowed(damagedTriples)[0] ?? allowed(triples)[0] ?? null;
+
+    const canShield = this.canSupplyShield(tier);
+    if (canShield) {
+      const segs = this.serpent.segments;
+      const detached = this.detachedSegment();
+      let shieldCount = detached?.color === 'shield' ? 1 : 0;
+      for (const s of segs) if (s.color === 'shield') shieldCount += 1;
+      const limit = shieldLimit(segs.length);
+      const shortage = shieldCount < Math.max(2, Math.floor(limit * 0.5));
+      const hasShieldPair = countAdjacentShieldPairs(segs, tier) > 0;
+      // 1) Shortage pity (12 consecutive eligible non-shield ambient drops -> 13th guaranteed!)
+      if (shortage && this.ambientShieldPity >= 12) {
+        this.ambientShieldPity = 0;
+        return 'shield';
+      }
+      // 2) Independent shield draw: 6% base, 10% shortage, 12% when an adjacent pair awaits & no weapon triple competes!
+      const shieldChance = shortage ? 0.10 : (hasShieldPair && !weaponTriple ? 0.12 : 0.06);
+      if (this.lootRng.next() < shieldChance) {
+        this.ambientShieldPity = 0;
+        return 'shield';
+      }
+      this.ambientShieldPity = Math.min(12, this.ambientShieldPity + 1);
+    }
+
+    const preferred = weaponTriple ?? allowed(mixes)[0] ?? null;
     const roll = this.rng.next();
     if (preferred && roll < this.director.getAirdropHelpChance()) return preferred;
     const pool = primaries.filter((c) => c !== banned);
@@ -1009,6 +1340,11 @@ export class GameEngine {
   private tick(dt: number): void {
     if (this.phase !== 'playing') return;
     this.elapsedSec += dt;
+    if (this.segmentLossFlashTimer > 0) this.segmentLossFlashTimer = Math.max(0, this.segmentLossFlashTimer - dt);
+    if (this.crisisBanner) {
+      this.crisisBanner.timer -= dt;
+      if (this.crisisBanner.timer <= 0) this.crisisBanner = null;
+    }
     if (this.tutorialStep < 3) {
       this.tutorialStepTimer += dt;
       if (this.tutorialStep === 1 && this.tutorialStepTimer >= 13) {
@@ -1055,6 +1391,7 @@ export class GameEngine {
     if (this.serpent.headCoreHp > 0) this.updateQuickDock(dt);
     if (this.hitstopTimer > 0) {
       this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      this.combat.advanceOrbitalFireVisuals(dt);
       this.combat.updateFx(dt, this.serpent);
       if (!(import.meta.env.DEV && this.devRules?.autoBoss === false)) {
         this.combat.checkBossSpawn(this.serpent.headX, this.serpent.headY);
@@ -1067,12 +1404,28 @@ export class GameEngine {
     }
     this.serpent.colorMixUnlocked = this.colorMixUnlocked;
     const autoTarget = this.combat.getAutoTarget(this.serpent.headX, this.serpent.headY);
+    const activeOrbitals = this.combat.orbitalStrikes.filter(
+      (s) => s.elapsed >= 0 && (s.phase === 'calibrating' || s.phase === 'locked' || s.phase === 'implosion'),
+    );
+    const orbitalAvoid = activeOrbitals.length > 0
+      ? activeOrbitals.map((s) => {
+          const fireAt = s.trackDuration + s.calibrateDuration + s.lockDuration + s.implosionDuration;
+          return {
+            x: s.targetX,
+            y: s.targetY,
+            coreRadius: s.coreRadius,
+            outerRadius: s.outerRadius,
+            lockAge: Math.max(0, s.elapsed - s.trackDuration),
+            timeToImpact: Math.max(0, fireAt - s.elapsed),
+          };
+        })
+      : null;
     const hasManual = this.steeringInput.steerTarget !== null || this.steeringInput.steerDir !== null;
     const input: SteeringInput = this.drag?.active
-      ? { steerTarget: null, steerDir: null, boost: false, autoTarget }
+      ? { steerTarget: null, steerDir: null, boost: false, autoTarget, orbitalAvoid }
       : hasManual
-        ? { ...this.steeringInput, autoTarget: null }
-        : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget };
+        ? { ...this.steeringInput, autoTarget: null, orbitalAvoid: null }
+        : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget, orbitalAvoid };
 
     const effDt = dt * this.timeScale;
     this.checkLengthMilestones();
@@ -1099,6 +1452,8 @@ export class GameEngine {
       import.meta.env.DEV ? this.devRules : undefined,
       this.director,
     );
+    // Advance independent real-time presentation clocks so 0.18x drag slow-mo never stretches orbital warning banners!
+    this.combat.advanceOrbitalFireVisuals(dt);
     if (this.serpentCollapseTimer > 0) return;
     this.destruction = this.combat.destruction;
     this.destructionTarget = this.combat.destructionTarget;
@@ -1169,7 +1524,7 @@ export class GameEngine {
   }
 
   dropInterval(): number {
-    const cfg = getDifficultyConfig(this.district);
+    const cfg = getDifficultyConfig(this.district, this.difficultyTier);
     const mult = getMetaStats(this.upgrades).supplyRateMult;
     return Number(Math.max(4.5, cfg.baseDropInterval / mult).toFixed(2));
   }
@@ -1328,14 +1683,16 @@ export class GameEngine {
     this.serpent.colorMixUnlocked = true;
   }
 
-  private damageHead(amount: number, shieldBreak = 1, shieldPierce = 0): void {
+  private damageHead(amount: number, shieldBreak = 1, shieldPierce = 0, suppressesHeal = false): void {
     if (import.meta.env.DEV && this.devRules?.playerInvincible) return;
     const head = this.serpent;
     if (head.reviveGrace > 0 || head.headCoreHp <= 0) return;
+    if (head.absorbDomeDamage(head.headX, head.headY, amount * shieldBreak)) return;
     const scaled = amount * (head.segments.length > 0 ? 0.80 : 1) * (head.isBoosting ? 0.50 : 1);
     const capped = capIncomingDamage(scaled, head.headBaseHp, this.combatTime, this.headDamageHistory);
     if (capped <= 0) return;
-    const activeShield = head.headShieldTimer > 0 ? head.headShieldHp : 0;
+    const hadShield = head.headShieldTimer > 0 && head.headShieldHp > 0;
+    const activeShield = hadShield ? head.headShieldHp : 0;
     const { shieldLoss, hpDamage } = computeShieldDamage(capped, activeShield, shieldBreak, shieldPierce);
     if (shieldLoss > 0) {
       head.headShieldHp = Math.max(0, head.headShieldHp - shieldLoss);
@@ -1344,21 +1701,30 @@ export class GameEngine {
         head.headShieldTimer = 0;
       }
     }
+    if (suppressesHeal && !hadShield) {
+      head.headHealSuppressTimer = Math.max(head.headHealSuppressTimer, 4.5);
+    }
     if (hpDamage > 0 && this.ospGrace <= 0) {
       const ratio = head.headCoreHp / head.headCoreMaxHp;
       const osp = BURST_PROTECTION;
       if (ratio >= osp.threshold && this.ospCooldown <= 0) this.highHpBurstAt = this.combatTime;
       let nextHp = head.headCoreHp - hpDamage * gutsMultiplier(ratio);
       const floor = head.headCoreMaxHp * osp.floor;
+      let triggeredOsp = false;
       if (nextHp < floor && this.combatTime - this.highHpBurstAt <= osp.window + 1e-9 && this.ospCooldown <= 0) {
         nextHp = floor;
         this.ospGrace = osp.grace;
         this.ospCooldown = osp.cooldown;
+        triggeredOsp = true;
       }
       head.headCoreHp = Math.max(0, nextHp);
       if (head.headCoreHp <= 0) {
         this.beginSerpentCollapse();
         return;
+      }
+      if ((triggeredOsp || head.headCoreHp / head.headCoreMaxHp < 0.30) && this.elapsedSec - this.lastHeadCriticalSec >= 8) {
+        this.lastHeadCriticalSec = this.elapsedSec;
+        this.pushCrisisBanner('☠ 极度危险 · 蛇头核心濒临崩溃！', 'critical', 2.35);
       }
       // Tactical Tech — Emergency Repair: once per run when head drops to <=25% HP (still alive), heal +18% Max HP!
       if (
@@ -1390,11 +1756,15 @@ export class GameEngine {
 
   private handleBossDefeated(): void {
     if (this.phase !== 'playing') return;
+    const hasTier2Pair = countAdjacentShieldPairs(this.serpent.segments, 2) > 0;
     this.rewardDrops.commit({
-      id: 'boss:' + this.district, source: 'boss', cores: bossCoreShower(this.district, this.lootRng), committed: false,
+      id: 'boss:' + this.district,
+      source: 'boss',
+      cores: bossCoreShower(this.district, this.lootRng, this.makeShieldReserver(), hasTier2Pair),
+      committed: false,
     });
     this.runBossesDefeated += 1;
-    const clearedCfg = getDifficultyConfig(this.district);
+    const clearedCfg = getDifficultyConfig(this.district, this.difficultyTier);
     this.events.emit('district:cleared', { district: this.district, score: this.score });
     if (import.meta.env.DEV && this.devRules?.autoAdvance === false) {
       this.combat.bossSpawned = false;
@@ -1407,8 +1777,9 @@ export class GameEngine {
     this.economy.advanceDistrict(this.district);
     this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
     const nextSeed = (this.runSeed ^ Math.imul(this.district, 2654435761)) >>> 0;
+    // Preserve in-flight orbital strikes seamlessly across district transition so locked beams NEVER vanish!
     this.combat.reset(this.district, this.buildCombatCallbacks(), nextSeed, this.themeId,
-      { x: this.serpent.headX, y: this.serpent.headY });
+      { x: this.serpent.headX, y: this.serpent.headY }, { preserveOrbitals: true });
     this.destructionTarget = this.combat.destructionTarget;
     this.destruction = 0;
     this.colorMixUnlocked = true;

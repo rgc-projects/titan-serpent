@@ -2,7 +2,7 @@ import { PARTICLE_LIMIT, type FrameVisuals } from './VisualBudget';
 import { BASE_UNITS, BIOME_FACTIONS } from '../core/data/factions';
 import type { GameEngine } from '../core/GameEngine';
 import type { CoreColor } from '../core/types';
-import { CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey } from './SerpentRenderer';
+import { CORE_PALETTE, turretPivot, POD_SPRITE_BY_COLOR as POD_SPRITE, TURRET_SPRITE_BY_COLOR as TURRET_SPRITE, getPodSpriteKey, getTurretSpriteKey } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import type { ThemeId } from '../core/types';
 
@@ -13,14 +13,6 @@ const WRECK_KIND = new Map<string, keyof typeof BASE_UNITS>(
 const EXP_FRAMES: readonly SpriteKey[] = ['exp_1', 'exp_2', 'exp_3', 'exp_4', 'exp_5'];
 const SMOKE_FRAMES: readonly SpriteKey[] = ['smoke_1', 'smoke_2', 'smoke_3', 'smoke_4', 'smoke_5'];
 const PUFF_FRAMES: readonly SpriteKey[] = ['puff_0', 'puff_2', 'puff_4'];
-const POD_SPRITE: Record<CoreColor, SpriteKey> = {
-  red: 'hd_pod_red', yellow: 'hd_pod_yellow', blue: 'hd_pod_blue_shield',
-  orange: 'hd_pod_orange', green: 'hd_pod_green_repair', purple: 'hd_pod_purple',
-};
-const TURRET_SPRITE: Partial<Record<CoreColor, SpriteKey>> = {
-  red: 'hd_turret_red', yellow: 'hd_turret_yellow', orange: 'hd_turret_orange', purple: 'hd_turret_purple',
-};
-
 export class VfxRenderer {
   private particles = Infinity;
 
@@ -47,6 +39,23 @@ export class VfxRenderer {
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.globalAlpha = a;
+
+      if (beam.arc) {
+        const steps = Math.max(4, Math.min(16, Math.ceil(len / 22)));
+        ctx.beginPath();
+        ctx.moveTo(beam.x1, beam.y1);
+        for (let i = 1; i < steps; i++) {
+          const t = i / steps;
+          const jitter = Math.sin(beam.id * 17 + i * 9.1 + Math.floor(a * 4)) * Math.min(10, len / 9);
+          ctx.lineTo(beam.x1 + dx * t + nx * jitter, beam.y1 + dy * t + ny * jitter);
+        }
+        ctx.lineTo(beam.x2, beam.y2);
+        ctx.strokeStyle = '#1267fb'; ctx.lineWidth = w * 1.55; ctx.stroke();
+        ctx.strokeStyle = '#6deaff'; ctx.lineWidth = w * 0.9; ctx.stroke();
+        ctx.strokeStyle = '#f2ffff'; ctx.lineWidth = w * 0.4; ctx.stroke();
+        ctx.restore();
+        continue;
+      }
 
       // 1. Wide translucent outer energy sheath
       ctx.strokeStyle = outerCol;
@@ -368,6 +377,21 @@ export class VfxRenderer {
       const p = 1 - fx.ttl / Math.max(0.01, fx.maxTtl);
       ctx.save();
 
+      if (fx.effect === 'overload') {
+        ctx.translate(fx.x, fx.y);
+        const r = fx.radius * (0.42 + 0.65 * Math.sqrt(p));
+        ctx.globalAlpha = 1 - p;
+        ctx.lineJoin = 'round';
+        for (let k = 0; k < 9 && this.particles > 0; k++, this.particles--) {
+          ctx.rotate(2 * Math.PI / 9);
+          ctx.beginPath(); ctx.moveTo(0, 0);
+          for (let i = 1; i <= 6; i++) ctx.lineTo(i * r / 6, 14 * Math.sin(i * 8 + k + p * 46));
+          ctx.strokeStyle = '#0085ff'; ctx.lineWidth = 6; ctx.stroke();
+          ctx.strokeStyle = '#bfffff'; ctx.lineWidth = 2.5; ctx.stroke();
+        }
+        ctx.restore();
+        continue;
+      }
       if (fx.effect === 'acid') {
         // Sharp corrosive bio-tendril splatter & violet-emerald fractures (ZERO cartoonish soap bubbles!)
         const r = fx.radius * (0.42 + 0.58 * Math.sqrt(p));
@@ -396,7 +420,72 @@ export class VfxRenderer {
           ctx.quadraticCurveTo(midX, midY, endX, endY);
           ctx.stroke();
         }
+        ctx.restore();
+        continue;
       }
+      if (fx.effect === 'shield_hit') {
+        // Directional Protoss/Halo energy deflection ripple + crisp cyan micro-sparks at outer shield surface!
+        const fade = Math.max(0, 1 - p);
+        const r = fx.radius * (0.35 + p * 0.95);
+        ctx.globalAlpha = fade;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3.2 * fade + 1;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, r * 0.65, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = fx.color;
+        ctx.lineWidth = 2.4 * fade + 0.8;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.lineCap = 'round';
+        for (let k = 0; k < 5 && this.particles > 0; k += 1, this.particles -= 1) {
+          const a = fx.id * 1.9 + (k / 5) * Math.PI * 2;
+          const d0 = r * 0.55;
+          const d1 = r * 1.25;
+          ctx.strokeStyle = k % 2 === 0 ? '#e0faff' : '#38e8ff';
+          ctx.lineWidth = 2.0 * fade + 0.6;
+          ctx.beginPath();
+          ctx.moveTo(fx.x + Math.cos(a) * d0, fx.y + Math.sin(a) * d0);
+          ctx.lineTo(fx.x + Math.cos(a) * d1, fx.y + Math.sin(a) * d1);
+          ctx.stroke();
+        }
+        ctx.restore();
+        continue;
+      }
+
+      if (fx.effect === 'shield_shatter') {
+        // Shattering hexagonal energy barrier fragments flying outward on shield depletion!
+        const fade = Math.max(0, 1 - p);
+        const r = fx.radius * (1 + p * 0.48);
+        ctx.globalAlpha = fade * 0.9;
+        ctx.strokeStyle = '#7dd3fc';
+        ctx.lineWidth = 3.5 * fade + 1;
+        ctx.beginPath();
+        ctx.arc(fx.x, fx.y, r, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const pieces = fx.radius >= 72 ? 16 : 6;
+        for (let k = 0; k < pieces && this.particles > 0; k++, this.particles--) {
+          const a = fx.id * 0.7 + (k / pieces) * Math.PI * 2;
+          const distance = r * (1 - p * (k % 3) * 0.19);
+          const sz = (fx.radius >= 72 ? 10 : 6) * (1 - p * 0.62);
+          ctx.save();
+          ctx.translate(fx.x + Math.cos(a) * distance, fx.y + Math.sin(a) * distance);
+          ctx.rotate(a + p * 5);
+          ctx.fillStyle = k % 2 === 0 ? '#e0faff' : '#38e8ff';
+          ctx.beginPath();
+          for (let j = 0; j < 6; j++) ctx.lineTo(sz * Math.cos(j * Math.PI / 3), sz * Math.sin(j * Math.PI / 3));
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
+        continue;
+      }
+
       if (fx.kind === 'shockwave' || fx.kind === 'shield' || fx.kind === 'heal') {
         const skin = engine.activeSerpent;
         const rad = fx.radius * (0.28 + p * 0.92);
@@ -984,7 +1073,7 @@ export class VfxRenderer {
     ctx.scale(scaleX, scaleY);
     if (pod) {
       ctx.drawImage(pod, -size / 2, -size / 2, size, size);
-      if (tur) ctx.drawImage(tur, -size * 0.44, -size * 0.5, size, size);
+      if (tur) ctx.drawImage(tur, -size * turretPivot(skin, color, 0.44), -size * 0.5, size, size);
     } else {
       ctx.fillStyle = CORE_PALETTE[color].main;
       ctx.beginPath();

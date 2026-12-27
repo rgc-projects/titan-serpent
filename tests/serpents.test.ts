@@ -186,35 +186,36 @@ describe('independent titan loadouts', () => {
     expect(s.headCoreHp).toBeCloseTo(10 + 0.2 * s.headCoreMaxHp);
   });
 
-  it('converts green overheal into capped bio armor and respects stronger blue shields', () => {
+  it('converts green overheal into capped regeneration and respects stronger personal shields', () => {
     const { s, gun, step } = arena('alien', 'green', 3);
     s.insertCore(1, 'orange', 1);
     s.insertCore(2, 'blue', 1);
     const [, full, protectedPod] = s.segments;
-    s.applyShieldAround(2, 36, 1.8, 1, true);
+    s.applyShieldAround(2, 36, 1.8, 1);
     gun.hp -= 12;
     step();
     expect(gun.hp).toBe(gun.maxHp);
-    expect(gun.shieldHp).toBeCloseTo((55 * 1.18 - 12) * 0.60);
-    expect(gun.shieldTimer).toBe(2.5);
-    expect(full.shieldHp).toBeCloseTo(90 * 0.35);
+    expect(gun.regenPool).toBeCloseTo((55 * 1.18 - 12) * 0.30);
+    expect(gun.regenTimer).toBe(3);
+    expect(gun.shieldHp).toBe(0);
+    expect(full.regenPool).toBeCloseTo(90 * 0.10);
     expect(protectedPod.shieldHp).toBe(36);
     expect(protectedPod.shieldTimer).toBe(1.8);
   });
 
   it('retaliates for original blue capacity only on an actual hit break', () => {
-    const { s, gun, dummy, step } = arena('alien', 'blue');
+    const { s, gun, dummy, step } = arena('alien', 'shield');
     step();
-    expect(gun.shieldTimer).toBeCloseTo(getWeaponSpec('blue', 1).shieldSeconds + 0.4);
+    expect(gun.dome?.timer).toBeCloseTo(getWeaponSpec('shield', 1).shieldSeconds + 0.4);
     const enemy = dummy(gun.x + 80, gun.y);
     s.damageSegment(gun.id, 15);
     expect(enemy.hp).toBe(2000);
-    s.damageSegment(gun.id, 24);
-    expect(2000 - enemy.hp).toBeCloseTo(36 * 0.4);
+    s.damageSegment(gun.id, 55);
+    expect(2000 - enemy.hp).toBeCloseTo(70 * 0.4);
     s.applyShieldAround(0, 10, 2, 1);
     s.update(0.7);
     s.damageSegment(gun.id, 20);
-    expect(2000 - enemy.hp).toBeCloseTo(36 * 0.4);
+    expect(2000 - enemy.hp).toBeCloseTo(70 * 0.4);
   });
 
   it('syncs faction short labels, merge previews, and dedicated head_breath voice budget', () => {

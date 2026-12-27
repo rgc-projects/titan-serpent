@@ -7,11 +7,11 @@ const SCENARIOS_KEY = 'titan.devLab.v1.scenarios';
 export const DEFAULT_LAB_PREFERENCES: LabPreferences = {
   tab: 'serpent',
   viewport: 'fit',
-  overlays: { spine: false, magnet: true, combat: false },
+  overlays: { spine: false, magnet: true, combat: false, hud: true },
   timelineOpen: true,
   inspectorWidth: 326,
   muted: true,
-  lastScenarioId: 'serpent.showcase12',
+  lastScenarioId: 'combat.real_d6',
 };
 
 export function loadLabPreferences(): LabPreferences {
@@ -26,11 +26,12 @@ export function loadLabPreferences(): LabPreferences {
         spine: Boolean(p.overlays?.spine),
         magnet: p.overlays?.magnet ?? true,
         combat: Boolean(p.overlays?.combat),
+        hud: p.overlays?.hud ?? true,
       },
       timelineOpen: p.timelineOpen ?? true,
       inspectorWidth: typeof p.inspectorWidth === 'number' ? Math.max(280, Math.min(420, p.inspectorWidth)) : 326,
       muted: p.muted ?? true,
-      lastScenarioId: typeof p.lastScenarioId === 'string' ? p.lastScenarioId : 'serpent.showcase12',
+      lastScenarioId: typeof p.lastScenarioId === 'string' ? p.lastScenarioId : 'combat.real_d6',
     };
   } catch {
     return { ...DEFAULT_LAB_PREFERENCES, overlays: { ...DEFAULT_LAB_PREFERENCES.overlays } };

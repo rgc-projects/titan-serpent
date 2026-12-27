@@ -95,10 +95,25 @@
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25), 0 14px 36px rgba(0, 0, 0, 0.55);
   touch-action: none;
 }
-.tl-hud-pill {
+.tl-stage-hud-bar {
   position: absolute;
-  top: 8px;
-  left: 10px;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  pointer-events: none;
+  z-index: 4;
+}
+.tl-stage-hud-bar .tl-btn {
+  pointer-events: auto;
+  opacity: 0.92;
+}
+.tl-zen-only { display: none; }
+.titan-lab-root.zen .tl-zen-only { display: inline-flex; }
+
+.tl-hud-pill {
   pointer-events: none;
   padding: 4px 10px;
   border-radius: 7px;

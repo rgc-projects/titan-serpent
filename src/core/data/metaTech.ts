@@ -85,7 +85,7 @@ export const TACTICAL_TECH_LIST: readonly TacticalTechSpec[] = [
     cost: 450,
     requireText: '需空投产能 Lv.2',
     shortEffect: '开局额外投放 1 枚蓝★1 核心',
-    description: '每局开局额外投放 1 枚蓝色核心，可立即立盾或混色。',
+    description: '每局开局额外投放 1 枚蓝色核心，可连锁减速或混色。',
     isUnlockedByPrereq: (u) => u.supply >= 2,
   },
   {

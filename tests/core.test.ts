@@ -71,11 +71,11 @@ describe('V10 Titan Serpent', () => {
     expect(b.collapseTimer).toBe(0);
   });
 
-  it('gives Blue Shield and Green Repair dedicated support roles (zero gun projectiles)', () => {
+  it('gives Shield and Green Repair dedicated support roles (zero gun projectiles)', () => {
     const engine = new GameEngine();
     engine.startRun(101);
     engine.serpent.reset([
-      { color: 'blue', tier: 2 },
+      { color: 'shield', tier: 2 },
       { color: 'green', tier: 2 },
     ]);
     engine.serpent.segments[0].hp = 40;
@@ -86,7 +86,7 @@ describe('V10 Titan Serpent', () => {
     engine.update(1 / 60);
 
     expect(engine.combat.projectiles.filter((p) => p.fromPlayer)).toHaveLength(0);
-    expect(engine.serpent.segments[0].shieldHp).toBeGreaterThan(0);
+    expect(engine.serpent.segments[0].dome?.hp).toBeGreaterThan(0);
     expect(engine.serpent.segments[0].hp).toBeGreaterThan(40);
   });
 
@@ -184,12 +184,12 @@ describe('V10 battlefield invariants', () => {
 
   it('restores the ten-pod showcase on home and starts clean with two reachable drops', () => {
     const e = new GameEngine();
-    const colors = ['red', 'orange', 'yellow', 'blue', 'green', 'purple', 'red', 'orange', 'blue', 'yellow'];
+    const colors = ['shield', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'red', 'orange', 'blue'];
     expect(e.serpent.segments.map(s => s.color)).toEqual(colors);
     e.setViewport(680, 1360);
     e.startRun(7);
     expect(e.serpent.headRadius).toBe(29);
-    expect(e.serpent.segments.map(s => s.color)).toEqual(['red', 'red', 'orange', 'green', 'blue']);
+    expect(e.serpent.segments.map(s => s.color)).toEqual(['shield', 'red', 'red', 'orange', 'green']);
     expect(e.colorMixUnlocked).toBe(true);
     expect(e.airdrops).toHaveLength(2);
     for (const d of e.airdrops) {
@@ -226,7 +226,7 @@ describe('V10 battlefield invariants', () => {
     expect(e.timeScale).toBe(1);
     expect(e.airdrops.some(a => a.id === d.id)).toBe(false);
     expect(e.serpent.segments).toHaveLength(4);
-    expect(e.serpent.segments[0].tier).toBe(2);
+    expect(e.serpent.segments[1].tier).toBe(2);
     expect(e.beginDragFromTray(1)).toBe(true);
     const tailGap = e.serpent.getGapPoint(2);
     const tailDest = e.worldToScreen(tailGap.x, tailGap.y);
@@ -352,13 +352,10 @@ describe('V10 battlefield invariants', () => {
     const blue1 = getWeaponSpec('blue', 1);
     expect(dps(orange1) + orange1.burnDps).toBeGreaterThan(dps(red1) + dps(yellow1));
     expect(dps(purple1) * purple1.bossArmorBonus).toBeGreaterThan(dps(red1) * 2);
-    // Blue-derived mixes (Green & Purple) retain a weaker shield than pure Blue barrier!
-    expect(green1.emergencyShield).toBeGreaterThan(0);
-    expect(green1.emergencyShield).toBeLessThan(blue1.shieldHp);
-    expect(purple1.emergencyShield).toBeGreaterThan(0);
-    expect(purple1.emergencyShield).toBeLessThan(blue1.shieldHp);
+    expect(blue1.kind).toBe('arc');
+    expect(green1.emergencyShield).toBe(0);
+    expect(purple1.emergencyShield).toBe(0);
 
-    // Live combat verification: Green grants light shield even at full HP; Purple self-shields on laser fire
     const sim = new GameEngine();
     sim.startRun(314);
     sim.combat.buildings = [];
@@ -383,8 +380,8 @@ describe('V10 battlefield invariants', () => {
     e.combat.enemies = [];
 
     // 1. Pure insertion creates a fly-in ritual from drop point and bursts at 0.13s
-    const insertGap = e.serpent.getGapPoint(2);
-    e.serpent.insertCore(2, 'orange', 1, insertGap.x + 140, insertGap.y - 80);
+    const insertGap = e.serpent.getGapPoint(3);
+    e.serpent.insertCore(3, 'orange', 1, insertGap.x + 140, insertGap.y - 80);
     expect(e.combat.rituals).toHaveLength(1);
     const ins = e.combat.rituals[0];
     expect(ins.kind).toBe('insert');
@@ -406,6 +403,7 @@ describe('V10 battlefield invariants', () => {
     for (let i = 0; i < 18; i += 1) e.update(1 / 60);
     expect(upg?.burstFired).toBe(true);
 
+    e.serpent.insertCore(e.serpent.segments.length, 'blue', 1);
     // 3. Color mix captures both source primaries (yellow + blue -> green)
     const tailGap = e.serpent.getGapPoint(e.serpent.segments.length);
     e.serpent.insertCore(e.serpent.segments.length, 'yellow', 1, tailGap.x + 90, tailGap.y);
@@ -428,8 +426,8 @@ describe('V10 battlefield invariants', () => {
     e.startRun(77);
     const gapRed = e.serpent.getGapPoint(1);
     e.serpent.insertCore(1, 'red', 1, gapRed.x, gapRed.y);
-    expect(e.serpent.segments[0].tier).toBe(2);
-    expect(e.serpent.segments[0].maxHp).toBe(Math.round(TIER_SEGMENT_HP[2] * 1.32));
+    expect(e.serpent.segments[1].tier).toBe(2);
+    expect(e.serpent.segments[1].maxHp).toBe(Math.round(TIER_SEGMENT_HP[2] * 1.32));
 
     // 3. Piercing projectiles only damage each enemy ONCE (no 60Hz multi-frame double-hit!)
     e.combat.buildings = [];

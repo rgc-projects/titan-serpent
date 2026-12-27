@@ -4,13 +4,14 @@ import { getBossTierSpec } from '../data/bossTiers';
 import { getDifficultyConfig, getUnlockedFallbackUnit } from '../data/difficulty';
 import { ENEMY_SPECS } from '../data/enemies';
 import { bossRig } from '../data/factions';
-import type { DangerZone, Enemy, NonBossEnemyKind, Projectile } from '../types';
+import type { DangerZone, DifficultyTierId, Enemy, NonBossEnemyKind, Projectile } from '../types';
 import { WORLD_HEIGHT, WORLD_WIDTH } from '../types';
 import type { SerpentSystem } from './SerpentSystem';
 
 export interface EnemyAiContext {
   layout: BiomeLayout;
   district: number;
+  difficultyTier?: DifficultyTierId;
   bossEnraged: boolean;
   burstRespite: boolean;
   allowEscortReinforce: boolean;
@@ -22,7 +23,7 @@ export interface EnemyAiContext {
   damageEnemy: (enemyId: number, damage: number, bountyMult: number, hitX?: number, hitY?: number) => boolean;
   pushVfx: (kind: 'explosion' | 'shockwave' | 'floating_text', x: number, y: number, radius: number, color: string, duration: number, text?: string) => void;
   pushBeam: (x1: number, y1: number, x2: number, y2: number, color: 'blue' | 'purple' | 'orange', width: number, ttl: number) => void;
-  damageSerpentArea: (x: number, y: number, radius: number, damage: number, shieldBreak?: number, shieldPierce?: number) => void;
+  damageSerpentArea: (x: number, y: number, radius: number, damage: number, shieldBreak?: number, shieldPierce?: number, suppressesHeal?: boolean) => void;
   onBeamCharge?: (enemyId: number, x: number, y: number) => void;
   onBoomLock?: (enemyId: number, x: number, y: number) => void;
 }
@@ -130,7 +131,7 @@ export function spawnTacticalSquad(
   batchIndex = 0,
   elapsedSec = 30,
 ): void {
-  const diff = getDifficultyConfig(ctx.district);
+  const diff = getDifficultyConfig(ctx.district, ctx.difficultyTier);
   const nonBoss = ctx.enemies.filter((e) => e.kind !== 'boss' && !e.retreating).length;
   let slots = Math.max(0, diff.maxNonBossEnemies - nonBoss);
   if (slots <= 0) return;
@@ -175,6 +176,12 @@ export function spawnTacticalSquad(
   }
 }
 
+// EMP and arc crowd control refresh independently. Only the strongest slow applies.
+export function enemySpeedFactor(e: Pick<Enemy, 'kind' | 'slowTimer' | 'arcSlowTimer'>) {
+  if (e.slowTimer > 0) return 0.75;
+  return e.arcSlowTimer ? (e.kind === 'boss' ? 0.90 : 0.75) : 1;
+}
+
 export function stepUnitBehavior(
   ctx: EnemyAiContext,
   e: Enemy,
@@ -203,7 +210,7 @@ export function stepUnitBehavior(
     return false;
   }
 
-  const slow = e.slowTimer > 0 ? 0.75 : 1;
+  const slow = enemySpeedFactor(e);
   const dx = serpent.headX - e.x;
   const dy = serpent.headY - e.y;
   const dist = Math.max(1, Math.hypot(dx, dy));
@@ -216,7 +223,7 @@ export function stepUnitBehavior(
   const spec = ENEMY_SPECS[e.kind as NonBossEnemyKind];
   const atk = spec.attack;
   const swarmDmgFactor = e.swarm ? (e.kind === 'fighter_jet' ? 0.30 : 0.38) : 1;
-  const dmgScale = getDifficultyConfig(ctx.district).enemyDmgMult * (e.escortBossId !== undefined ? 0.82 : 1) * swarmDmgFactor;
+  const dmgScale = getDifficultyConfig(ctx.district, ctx.difficultyTier).enemyDmgMult * (e.escortBossId !== undefined ? 0.82 : 1) * swarmDmgFactor;
 
   // Handle pending telegraphed energy beam discharge (0.35s telegraph, aim locks in final 0.15s!)
   if (e.beamChargeTimer && e.beamChargeTimer > 0) {
@@ -236,7 +243,7 @@ export function stepUnitBehavior(
       const beamCol = e.kind === 'medium_mech' ? 'purple' : 'blue';
       const beamDmg = (atk.beamDamage ?? atk.perHitDamage) * dmgScale;
       ctx.pushBeam(bx, by, tx, ty, beamCol, e.kind === 'prism_tank' ? 7 : 6, 0.26);
-      ctx.damageSerpentArea(tx, ty, e.kind === 'prism_tank' ? 32 : 26, beamDmg, atk.shieldBreak, atk.shieldPierce);
+      ctx.damageSerpentArea(tx, ty, e.kind === 'prism_tank' ? 32 : 26, beamDmg, atk.shieldBreak, atk.shieldPierce, e.kind === 'prism_tank');
       e.recoil = 1;
     }
   }
@@ -545,7 +552,7 @@ export function stepUnitBehavior(
     for (let s = 0; s < count; s += 1) {
       const sa = a + (s - (count - 1) / 2) * atk.spreadStep;
       ctx.projectiles.push({
-        id: ctx.allocGameplayId(), fromPlayer: false, color, kind: projKind, denseVolley: isDense,
+        id: ctx.allocGameplayId(), fromPlayer: false, color, kind: projKind, denseVolley: isDense, shieldBreak: atk.shieldBreak,
         x: e.x + Math.cos(sa) * muzzleDist, y: e.y + Math.sin(sa) * muzzleDist,
         vx: Math.cos(sa) * speed, vy: Math.sin(sa) * speed,
         radius, damage, splashRadius: 0, pierceLeft: 0, ttl: 2.5, maxTtl: 2.5,
@@ -559,7 +566,7 @@ export function stepUnitBehavior(
       const nx = -Math.sin(a) * side;
       const ny = Math.cos(a) * side;
       ctx.projectiles.push({
-        id: ctx.allocGameplayId(), fromPlayer: false, color: 'red', kind: 'enemy_missile',
+        id: ctx.allocGameplayId(), fromPlayer: false, color: 'red', kind: 'enemy_missile', suppressesHeal: true, shieldBreak: atk.shieldBreak,
         x: e.x + nx, y: e.y + ny,
         vx: Math.cos(a) * (atk.projectileSpeed * 0.86), vy: Math.sin(a) * (atk.projectileSpeed * 0.86),
         radius: 8, damage: shotDmg, splashRadius: 0, pierceLeft: 0, ttl: 2.5, maxTtl: 2.5,
@@ -654,7 +661,7 @@ export function stepBossBehavior(
 ): void {
   boss.animPhase = (boss.animPhase ?? 0) + dt;
   const archetype = bossRig(boss.bossArchetype);
-  const diff = getDifficultyConfig(ctx.district);
+  const diff = getDifficultyConfig(ctx.district, ctx.difficultyTier);
   const tierSpec = getBossTierSpec(boss.bossTier ?? diff.bossTier, true);
   const extra = tierSpec.extraProjectiles;
   const attackRate = ctx.bossEnraged ? 1.14 : 1;
@@ -692,6 +699,10 @@ export function stepBossBehavior(
   const hasPart = (key: string) => !boss.bossParts?.find((p) => p.key === key)?.destroyed;
   boss.fireCooldown -= dt * attackRate;
   boss.specialCooldown = (boss.specialCooldown ?? tierSpec.specialCooldown) - dt * attackRate;
+  // Multi-Boss fairness throttle: cap simultaneous Boss danger zones on screen to 2 so escape lanes never lock up!
+  if (boss.specialCooldown <= 0 && ctx.dangerZones.length >= 2) {
+    boss.specialCooldown = 1.45;
+  }
 
   const rot = boss.angle - Math.PI / 2;
   const cosR = Math.cos(rot);
@@ -821,7 +832,7 @@ export function stepBossBehavior(
         ctx.pushBeam(muzzle.x, muzzle.y, beamEndX, beamEndY, 'blue', 9, 0.26);
         ctx.pushVfx('shockwave', muzzle.x, muzzle.y, 44, '#38e8ff', 0.26);
         // Immediate lance impact along the target point + pair of fast rail-slugs
-        ctx.damageSerpentArea(tgt.x, tgt.y, 34, 15 * bossDmgMult, 1.35, 0.12);
+        ctx.damageSerpentArea(tgt.x, tgt.y, 34, 15 * bossDmgMult, 1.35, 0.12, true);
         for (const spread of [-0.07, 0.07]) {
           const a = gunAim + spread;
           ctx.projectiles.push({

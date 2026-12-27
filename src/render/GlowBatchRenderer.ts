@@ -1,6 +1,6 @@
 import type { FrameVisuals } from './VisualBudget';
 import type { GameEngine } from '../core/GameEngine';
-import type { AirdropCore, CoreColor, ThemeId } from '../core/types';
+import type { ActiveShieldDome, AirdropCore, CoreColor, ThemeId } from '../core/types';
 import { makeSurface, type SurfaceFactory } from './offscreen';
 
 const COLORS = {
@@ -9,7 +9,7 @@ const COLORS = {
   gold: '#ffd03a', cyan: '#2ae8ff',
 };
 type Tint = keyof typeof COLORS;
-const tint = (color: CoreColor): Tint => color === 'yellow' ? 'gold' : color;
+const tint = (color: CoreColor): Tint => color === 'yellow' ? 'gold' : color === 'shield' ? 'cyan' : color;
 const TAU = Math.PI * 2;
 
 function bakeShockFilm(outerHex: string, rimHex: string, hotHex: string, factory?: SurfaceFactory): HTMLCanvasElement | null {
@@ -55,15 +55,34 @@ function bake(color: string, factory?: SurfaceFactory, glass = false): HTMLCanva
   return ctx.canvas;
 }
 
+function bakeDomeSphere(innerHex: string, midHex: string, rimHex: string, hotHex: string, factory?: SurfaceFactory): HTMLCanvasElement | null {
+  const ctx = makeSurface(128, factory);
+  if (!ctx) return null;
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0.0, innerHex + '06');
+  g.addColorStop(0.62, innerHex + '14');
+  g.addColorStop(0.84, midHex + '52');
+  g.addColorStop(0.92, rimHex + 'b4');
+  g.addColorStop(0.955, hotHex + 'ec');
+  g.addColorStop(0.985, rimHex + '66');
+  g.addColorStop(1.0, rimHex + '00');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  return ctx.canvas;
+}
+
 export class GlowBatchRenderer {
   private brightness = 1;
   private readonly stamps = new Map<Tint, HTMLCanvasElement | null>();
   private readonly shockFilms = new Map<Tint, HTMLCanvasElement | null>();
-  private readonly sphere: HTMLCanvasElement | null;
+  private readonly domeSpheres = new Map<ThemeId, HTMLCanvasElement | null>();
 
   constructor(private readonly ctx: CanvasRenderingContext2D, factory?: SurfaceFactory) {
     for (const key of Object.keys(COLORS) as Tint[]) this.stamps.set(key, bake(COLORS[key], factory));
-    this.sphere = bake(COLORS.blue, factory, true);
+    // Classic luminous Fresnel glass-plasma dome spheres tailored per serpent skin (1:1 rim at 0.955!)
+    this.domeSpheres.set('industrial', bakeDomeSphere('#003fff', '#006aff', '#1ba4ff', '#7af4ff', factory));
+    this.domeSpheres.set('cyber', bakeDomeSphere('#0678ff', '#00b4ff', '#22efff', '#ccfaff', factory));
+    this.domeSpheres.set('alien', bakeDomeSphere('#007a6e', '#00b89c', '#20e8c8', '#a6ffec', factory));
     this.shockFilms.set('gold', bakeShockFilm('#ff8a00', '#ffd439', '#fff4b0', factory));
     this.shockFilms.set('orange', bakeShockFilm('#f5410e', '#ff9024', '#ffe6ad', factory));
     this.shockFilms.set('green', bakeShockFilm('#00b968', '#38ff97', '#d6ffeb', factory));
@@ -83,120 +102,144 @@ export class GlowBatchRenderer {
     }
   }
 
-  private shield(x: number, y: number, r: number, time: number, densityScale = 1, lite = false, skin: ThemeId = 'industrial') {
+  private drawDome(d: ActiveShieldDome, time: number, density: number, dense: boolean, skin: ThemeId, resonant: boolean, overlapFillScale = 1) {
     const ctx = this.ctx;
-    // Keep resting shield transparency airy so stacked shields never wash out the serpent body!
-    const calm = densityScale * 0.72;
-    ctx.globalAlpha = (0.76 + 0.08 * Math.sin(time * 5)) * calm;
-    const size = r / 0.96;
-    if (this.sphere) ctx.drawImage(this.sphere, x - size, y - size, size * 2, size * 2);
-    else {
-      ctx.fillStyle = 'rgba(0,110,255,.07)';
-      ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
-      ctx.strokeStyle = '#36afff'; ctx.lineWidth = 3.2; ctx.stroke();
-    }
-    if (lite) return;
+    const { x, y, radius: r, tier } = d;
+    const warning = d.hp < d.maxHp * 0.30;
+    const sphere = this.domeSpheres.get(skin) ?? this.domeSpheres.get('industrial');
+    const calm = density * (tier === 1 ? 0.74 : tier === 2 ? 0.86 : 0.94);
+    const size = r / 0.955;
 
-    if (skin === 'cyber') {
-      // Cyber Phase Shield: crisp hexagonal holographic lattice + rotating cyan scan arc!
-      ctx.strokeStyle = '#67e8f9';
-      ctx.lineWidth = 1.8;
-      ctx.globalAlpha = 0.56 * calm;
-      ctx.beginPath();
-      for (let i = 0; i < 6; i += 1) {
-        const a = time * 0.32 + (i * TAU) / 6;
-        const px = x + Math.cos(a) * (r - 2);
-        const py = y + Math.sin(a) * (r - 2);
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      ctx.stroke();
-      ctx.lineWidth = 2.6;
-      ctx.globalAlpha = 0.78 * calm;
-      const scanA = time * 1.35;
-      ctx.beginPath(); ctx.arc(x, y, r - 1, scanA, scanA + 0.75); ctx.stroke();
-    } else if (skin === 'alien') {
-      // Alien Spore Shield: undulating bio-cellular membrane with outer chitin thorn pips!
-      ctx.strokeStyle = '#5eead4';
-      ctx.lineWidth = 2.1;
-      ctx.globalAlpha = 0.62 * calm;
-      ctx.beginPath();
-      const pts = 18;
-      for (let i = 0; i <= pts; i += 1) {
-        const a = (i / pts) * TAU;
-        const wobble = Math.sin(a * 6 + time * 4.2) * 2.6;
-        const px = x + Math.cos(a) * (r - 2 + wobble);
-        const py = y + Math.sin(a) * (r - 2 + wobble);
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      ctx.stroke();
-      ctx.fillStyle = '#a3e635';
-      ctx.globalAlpha = 0.72 * calm;
-      for (let i = 0; i < 6; i += 1) {
-        const a = time * 0.25 + (i * TAU) / 6;
-        const bx = x + Math.cos(a) * (r - 1);
-        const by = y + Math.sin(a) * (r - 1);
-        ctx.beginPath();
-        ctx.moveTo(bx + Math.cos(a) * 6.5, by + Math.sin(a) * 6.5);
-        ctx.lineTo(bx - Math.sin(a) * 2.5, by + Math.cos(a) * 2.5);
-        ctx.lineTo(bx + Math.sin(a) * 2.5, by - Math.cos(a) * 2.5);
-        ctx.closePath();
-        ctx.fill();
-      }
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+
+    // 1. Primary luminous Fresnel glass-plasma bubble (exact 1:1 physical interception radius r!)
+    const breathe = 0.86 + 0.06 * Math.sin(time * 4.8 + d.segmentId);
+    ctx.globalAlpha = Math.min(0.96, breathe * calm * overlapFillScale);
+    if (sphere) {
+      ctx.drawImage(sphere, -size, -size, size * 2, size * 2);
     } else {
-      // Industrial Reactive Armor Shield: segmented heavy barrier arcs + bright anchor nodes
-      ctx.strokeStyle = '#8bf5ff';
-      ctx.lineWidth = 2.4; ctx.globalAlpha = 0.62 * calm;
-      for (let i = 0; i < 3; i++) {
-        const a = time * 0.48 + i * TAU / 3;
-        ctx.beginPath(); ctx.arc(x, y, r - 2, a, a + 0.48); ctx.stroke();
-        this.stamp('blue', x + Math.cos(a) * r, y + Math.sin(a) * r, 22, 0.44 * calm);
+      ctx.fillStyle = 'rgba(0,110,255,.08)';
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill();
+      ctx.strokeStyle = '#36afff'; ctx.lineWidth = 3; ctx.stroke();
+    }
+
+    // 2. Glossy 3D spherical glass specular highlight on upper-left rim
+    ctx.strokeStyle = 'rgba(215, 250, 255, 0.48)';
+    ctx.lineWidth = Math.max(2.4, r * 0.040);
+    ctx.globalAlpha = Math.min(0.92, 0.64 * calm);
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.89, -Math.PI * 0.82, -Math.PI * 0.44);
+    ctx.stroke();
+
+    // 3. Low-HP overload plasma flicker (<30% HP) OR ★3 / Multi-Dome Resonance golden-cyan harmonic corona!
+    if (warning) {
+      const warnFilm = this.shockFilms.get('orange');
+      const pulse = 0.52 + 0.42 * Math.sin(time * 15);
+      if (warnFilm) {
+        ctx.globalAlpha = pulse * 0.85;
+        const wSize = r / 0.96;
+        ctx.drawImage(warnFilm, -wSize, -wSize, wSize * 2, wSize * 2);
+      }
+      ctx.strokeStyle = '#ffd06b';
+      ctx.lineWidth = 2.0;
+      ctx.globalAlpha = pulse * 0.78;
+      for (let i = 0; i < 3; i += 1) {
+        const a = time * 1.4 + i * (TAU / 3);
+        ctx.beginPath();
+        ctx.arc(0, 0, r - 1.5, a, a + 0.34);
+        ctx.stroke();
+      }
+    } else if (resonant) {
+      // Soft luminous golden-cyan overshield harmonic aura (never a harsh flat wireframe ring!)
+      const goldFilm = this.shockFilms.get('gold');
+      if (goldFilm) {
+        ctx.globalAlpha = (0.34 + 0.08 * Math.sin(time * 6.5)) * calm;
+        const gSize = (r - 2) / 0.96;
+        ctx.drawImage(goldFilm, -gSize, -gSize, gSize * 2, gSize * 2);
+      }
+      for (let i = 0; i < 2; i += 1) {
+        const a = -time * 0.72 + i * Math.PI;
+        this.stamp('gold', Math.cos(a) * r, Math.sin(a) * r, 18, 0.46 * calm);
+        this.stamp('white', Math.cos(a) * r, Math.sin(a) * r, 7, 0.50 * calm);
       }
     }
-    this.stamp('blue', x, y, 22, 0.28 * calm);
+
+    // 4. Airy biome-signature luminous energy details (restored from original beloved plasma aesthetic!)
+    if (!dense) {
+      if (skin === 'cyber') {
+        ctx.strokeStyle = '#67e8f9';
+        ctx.lineWidth = 1.6;
+        ctx.globalAlpha = 0.42 * calm;
+        ctx.beginPath();
+        for (let i = 0; i < 6; i += 1) {
+          const a = time * 0.32 + (i * TAU) / 6;
+          const px = Math.cos(a) * (r - 2);
+          const py = Math.sin(a) * (r - 2);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+        ctx.globalAlpha = 0.72 * calm;
+        ctx.lineWidth = 2.2;
+        const scanA = time * 1.35 + d.segmentId;
+        ctx.beginPath(); ctx.arc(0, 0, r - 1, scanA, scanA + 0.75); ctx.stroke();
+      } else if (skin === 'alien') {
+        ctx.strokeStyle = '#67ffe0';
+        ctx.lineWidth = 1.9;
+        ctx.globalAlpha = 0.52 * calm;
+        ctx.beginPath();
+        const pts = 24;
+        for (let i = 0; i <= pts; i += 1) {
+          const a = (i / pts) * TAU;
+          const wobble = Math.sin(a * 6 + time * 4.2 + d.segmentId) * 2.2;
+          const px = Math.cos(a) * (r - 2 + wobble);
+          const py = Math.sin(a) * (r - 2 + wobble);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.stroke();
+        for (let i = 0; i < 3; i += 1) {
+          const a = time * 0.55 + (i * TAU) / 3;
+          this.stamp('green', Math.cos(a) * r, Math.sin(a) * r, 16, 0.36 * calm);
+        }
+      } else {
+        ctx.strokeStyle = '#8bf5ff';
+        ctx.lineWidth = tier >= 2 ? 2.4 : 1.8;
+        ctx.globalAlpha = 0.58 * calm;
+        const arcs = tier >= 2 ? 3 : 2;
+        for (let i = 0; i < arcs; i += 1) {
+          const a = time * 0.48 + (i * TAU) / arcs + d.segmentId * 0.7;
+          ctx.beginPath(); ctx.arc(0, 0, r - 1.5, a, a + 0.52); ctx.stroke();
+          this.stamp('blue', Math.cos(a) * r, Math.sin(a) * r, 22, 0.42 * calm);
+        }
+      }
+      this.stamp(skin === 'alien' ? 'green' : 'blue', 0, 0, 24, 0.22 * calm);
+    }
+
+    // 5. Directional bullet interception plasma flare right on the outer perimeter!
+    if (d.hitTimer > 0) {
+      const a = d.hitAngle;
+      const t = Math.min(1, d.hitTimer / 0.28);
+      this.stamp('cyan', Math.cos(a) * r, Math.sin(a) * r, 38, t * 0.92);
+      this.stamp('white', Math.cos(a) * r, Math.sin(a) * r, 16, t * 0.96);
+      ctx.globalAlpha = t * 0.92;
+      ctx.lineWidth = 2.6 + t * 3.8;
+      ctx.strokeStyle = '#e0ffff';
+      ctx.beginPath(); ctx.arc(0, 0, r, a - 0.52 * t, a + 0.52 * t); ctx.stroke();
+    }
+    ctx.restore();
   }
 
-  /** Renders a lighter, thinner energy barrier for Blue-mixed cores (Green neighbor shield / Purple self-shield). */
-  private lightShield(x: number, y: number, r: number, tone: 'green' | 'purple', time: number) {
+  private lightShield(x: number, y: number, r: number, tone: 'green' | 'purple' | 'gold', time: number) {
     const ctx = this.ctx;
     const film = this.shockFilms.get(tone);
-    const pulse = 0.62 + 0.12 * Math.sin(time * 6.5);
-    const rimColor = tone === 'green' ? '#6ee7b7' : '#d8b4fe';
-    const cyanTint = '#7dd3fc';
-
-    ctx.globalAlpha = pulse * 0.72;
-    if (film) {
-      const sz = r / 0.94;
-      ctx.drawImage(film, x - sz, y - sz, sz * 2, sz * 2);
-    } else {
-      ctx.strokeStyle = rimColor;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.arc(x, y, r, 0, TAU);
-      ctx.stroke();
-    }
-
-    // Subtle crisp blue-inherited segmented barrier rim (distinctly thinner than pure Blue mega dome)
-    ctx.strokeStyle = cyanTint;
-    ctx.lineWidth = 1.8;
-    ctx.globalAlpha = pulse * 0.78;
-    const arcs = tone === 'green' ? 3 : 4;
-    const span = tone === 'green' ? 0.62 : 0.46;
-    const rot = time * (tone === 'green' ? 0.75 : -1.1);
-    for (let i = 0; i < arcs; i += 1) {
-      const a = rot + (i * TAU) / arcs;
-      ctx.beginPath();
-      ctx.arc(x, y, r - 1.5, a, a + span);
-      ctx.stroke();
-    }
-
-    ctx.strokeStyle = rimColor;
-    ctx.lineWidth = 1.5;
-    ctx.globalAlpha = pulse * 0.55;
-    ctx.beginPath();
-    ctx.arc(x, y, r - 4, 0, TAU);
-    ctx.stroke();
+    if (!film) return;
+    ctx.globalAlpha = 0.58 + 0.08 * Math.sin(time * 5);
+    const size = r / 0.96;
+    ctx.drawImage(film, x - size, y - size, size * 2, size * 2);
   }
 
   private muzzle(x: number, y: number, angle: number, length: number, color: Tint) {
@@ -272,36 +315,32 @@ export class GlowBatchRenderer {
     const totalSegs = engine.serpent.segments.length;
     const dense = engine.phase === 'playing' && totalSegs >= 24;
     const ultraDense = engine.phase === 'playing' && totalSegs >= 60;
-    const dragDim = engine.drag?.active ? 0.58 : 1;
-    const shieldDensity = (ultraDense ? 0.44 : dense ? 0.62 : 1) * dragDim;
-    let drawnBlueShields = 0;
-    let drawnLightShields = 0;
-    for (const s of engine.serpent.segments) {
-      if (s.x < left - 90 || s.x > right + 90 || s.y < top - 90 || s.y > bottom + 90) continue;
-      const hasShield = s.shieldHp > 0 && s.shieldTimer > 0;
-      if (s.color === 'blue' && (engine.phase === 'title' || hasShield)) {
-        if (!ultraDense || drawnBlueShields < 8) {
-          const sr = engine.phase === 'title'
-            ? 61
-            : ultraDense
-              ? 48 + s.tier * 8
-              : dense
-                ? 62 + s.tier * 12
-                : 92 + s.tier * 20;
-          this.shield(s.x, s.y, sr, time, shieldDensity, dense, theme);
-          drawnBlueShields += 1;
-        }
-      } else if (s.color === 'green' && (engine.phase === 'title' || hasShield)) {
-        if (!ultraDense || drawnLightShields < 10) {
-          this.lightShield(s.x, s.y, (ultraDense ? 38 : dense ? 44 : 52) + s.tier * 6, 'green', time);
-          drawnLightShields += 1;
-        }
-      } else if (s.color === 'purple' && (engine.phase === 'title' || hasShield)) {
-        if (!ultraDense || drawnLightShields < 10) {
-          this.lightShield(s.x, s.y, s.radius + (dense ? 7 : 11), 'purple', time);
-          drawnLightShields += 1;
-        }
+    const dragDim = engine.drag?.active ? 0.62 : 1;
+    const domes = sp.getActiveShieldDomes();
+    const domeCount = domes.length;
+    const domeDense = domeCount > 8;
+    const domeUltraDense = domeCount > 16;
+    const domeIntensity = domeUltraDense ? 0.65 : domeDense ? 0.82 : 1.0;
+    for (const d of domes) {
+      const pad = d.radius + 10;
+      if (d.x < left - pad || d.x > right + pad || d.y < top - pad || d.y > bottom + pad) continue;
+      let overlaps = 0;
+      for (const other of domes) {
+        if (other === d) continue;
+        if ((d.x - other.x) ** 2 + (d.y - other.y) ** 2 <= (d.radius + other.radius) ** 2) overlaps += 1;
       }
+      const resonant = d.tier === 3 || overlaps > 0;
+      // Keep interior sphere crisp without blowing out white when >=3 domes coil on top of each other
+      const overlapFillScale = overlaps >= 2 ? 0.75 : 1.0;
+      this.drawDome(d, time, domeIntensity * dragDim, domeDense, theme, resonant, overlapFillScale);
+    }
+    if (sp.headShieldTimer > 0 && sp.headShieldHp > 0) this.lightShield(sp.headX, sp.headY, sp.headRadius + 12, 'green', time);
+    for (const s of sp.segments) {
+      if (s.x < left - 90 || s.x > right + 90 || s.y < top - 90 || s.y > bottom + 90) continue;
+      if (s.shieldSource === 'forge' && s.shieldHp > 0 && s.shieldTimer > 0) {
+        this.lightShield(s.x, s.y, s.radius + 9, 'gold', time);
+      }
+      if (s.orbitalOverloadTimer) this.stamp('cyan', s.x, s.y, 32, 0.3 + 0.15 * Math.sin(time * 19));
       if (!ultraDense) {
         if (s.color === 'purple') {
           this.stamp('purple', s.x, s.y, 48 + 6 * Math.sin(time * 7), dense ? 0.40 : 0.65);
@@ -309,12 +348,12 @@ export class GlowBatchRenderer {
         }
         if (s.color === 'green') this.stamp('green', s.x, s.y, 30, dense ? 0.35 : 0.55);
       }
-      if (s.recoil > 0.65) this.muzzle(s.x, s.y, s.turretAngle, s.radius * 1.32 - s.recoil * 5, s.color === 'purple' ? 'purple' : 'orange');
+      if (s.recoil > 0.65) this.muzzle(s.x, s.y, s.turretAngle, s.radius * 1.32 - s.recoil * 5, s.color === 'purple' ? 'purple' : s.color === 'blue' ? 'cyan' : 'orange');
     }
     for (const b of visuals.beams) {
       const length = Math.hypot(b.x2 - b.x1, b.y2 - b.y1);
       const a = b.ttl / Math.max(0.01, b.maxTtl);
-      const beamTone: Tint = b.color === 'blue' ? 'cyan' : tint(b.color);
+      const beamTone: Tint = b.arc ? 'blue' : b.color === 'blue' ? 'cyan' : tint(b.color);
       ctx.save(); ctx.translate(b.x1, b.y1); ctx.rotate(Math.atan2(b.y2 - b.y1, b.x2 - b.x1));
       if (length > 1) {
         this.stamp(beamTone, length / 2, 0, length * 0.62, (b.color === 'purple' || b.color === 'blue') ? a * 0.78 : a * 0.45, b.width * 3.6);
@@ -322,7 +361,7 @@ export class GlowBatchRenderer {
         this.stamp(beamTone, length, 0, b.width * 3.2, a * 0.92);
         this.stamp('white', length, 0, b.width * 1.4, a * 0.9);
       }
-      if (b.color === 'purple' || b.color === 'blue') {
+      if (!b.arc && (b.color === 'purple' || b.color === 'blue')) {
         for (let x = (1 - a) * 76; x < length; x += 76) {
           this.stamp(beamTone, x, 0, 34, a * 0.92, 22);
           this.stamp('white', x, 0, 14, a * 0.9, 7);
@@ -413,8 +452,14 @@ export class GlowBatchRenderer {
     for (const f of engine.combat.vfx) {
       const a = f.ttl / f.maxTtl;
       if (f.kind === 'explosion') {
+        const tone = f.effect === 'overload' ? 'cyan' : f.effect === 'acid' ? 'green' : 'orange';
+        if (tone !== 'orange') {
+          this.stamp(tone, f.x, f.y, f.radius * 1.3, a * 0.45);
+          this.stamp('white', f.x, f.y, f.radius * 0.46, a * a * 0.65);
+          continue;
+        }
         this.stamp('red', f.x, f.y, f.radius * 1.64, a * 0.78);
-        this.stamp('orange', f.x, f.y, f.radius * 1.25, a);
+        this.stamp(tone, f.x, f.y, f.radius * 1.25, a);
         this.stamp('white', f.x, f.y, f.radius * a * 1.23, a * a * 2);
         this.stamp('white', f.x, f.y, f.radius * 1.63, a ** 4, f.radius * 0.22);
       } else if (f.kind === 'floating_text' && f.text?.startsWith('+')) {

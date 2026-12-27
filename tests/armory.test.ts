@@ -57,7 +57,7 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     expect(a.state.pendingCore).toEqual(jackpot.core);
 
     // Selling down to min 3 segments works and refunds exact coins
-    const sell1 = a.sellSegment(4); // blue ★1 -> +90
+    const sell1 = a.sellSegment(1); // red ★1 -> +90
     expect(sell1.ok).toBe(true);
     expect(sell1.refund).toBe(90);
     const sell2 = a.sellSegment(3); // green ★1 -> +140
@@ -73,7 +73,7 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     // Cannot sell last offense core even with > 3 segments
     a.setSlots([
       { color: 'red', tier: 1 }, { color: 'green', tier: 1 },
-      { color: 'blue', tier: 1 }, { color: 'green', tier: 1 },
+      { color: 'shield', tier: 1 }, { color: 'green', tier: 1 },
     ]);
     const blockedOffense = a.sellSegment(0);
     expect(blockedOffense.ok).toBe(false);
@@ -111,7 +111,7 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
 
   it('supports 1:1 live-combat moveSegmentToGap reordering and chain synthesis', () => {
     const a = new ArmorySystem();
-    // START_CHAIN: [red, red, orange, green, blue]
+    a.setSlots([...START_CHAIN.slice(1), { color: 'blue', tier: 1 }]);
     // Move slot 4 (blue) into gap 2 (right after [red, red]) -> fuses red + blue => purple ★1!
     const res = a.moveSegmentToGap(4, 2);
     expect(res.ok).toBe(true);
@@ -178,13 +178,14 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     expect(validateArmorySlots(a.slots, a)).toBe(true);
   });
 
-  it('starts only unlocked sectors with matching district economy and saved policy', () => {
+  it('starts unlocked difficulty tiers at unified D1 with independent scaling, explicit startDistrict override, and saved policy', () => {
     for (const district of START_SECTORS) {
       const e = new GameEngine();
       e.startRun(5, { startDistrict: district });
       expect(e.district).toBe(1);
       const save = { ...createDefaultSave(), bestDistrict: district };
       e.hydrateFromSave(save);
+      // Explicit startDistrict override (used by tests & POI checks) honors unlocked sector
       e.startRun(5, { startDistrict: district });
       expect(e.district).toBe(district);
       expect(e.destructionTarget).toBe(e.combat.destructionTarget);
@@ -192,8 +193,10 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
       expect(e.economy.getTotalBaseCoins()).toBe(50 + (district - 1) * 20);
       e.quickDockPolicy = 'free_mix';
       e.hydrateFromSave(migrateGameSave(e.applyToSave(save)));
+      // Normal player launch ALWAYS begins at unified D1 while preserving the chosen global difficulty tier!
       e.startRun(7);
-      expect(e.district).toBe(district);
+      expect(e.district).toBe(1);
+      expect(e.armory.selectedStartDistrict).toBe(district);
       expect(e.quickDockPolicy).toBe('free_mix');
     }
   });

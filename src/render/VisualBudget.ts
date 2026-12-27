@@ -16,12 +16,16 @@ export function selectVisuals(engine: GameEngine) {
   const heavy: Projectile[] = [], light: Projectile[] = [];
   const streams = new Map<number, Projectile>();
   let budget = PROJECTILE_LIMIT;
+  let supportBeams = 0;
   for (const b of beams) {
     if (Math.max(b.x1, b.x2) < left - 40 || Math.min(b.x1, b.x2) > right + 40 ||
         Math.max(b.y1, b.y2) < top - 40 || Math.min(b.y1, b.y2) > bottom + 40) continue;
     if (b.emp || b.playerLaser) {
       if (!budget) continue;
       budget--;
+    } else {
+      if (supportBeams >= 12) continue;
+      supportBeams += 1;
     }
     visibleBeams.push(b);
   }

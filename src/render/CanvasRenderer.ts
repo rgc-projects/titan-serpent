@@ -12,27 +12,11 @@ import { BossFormationRenderer } from './BossFormationRenderer';
 import { BossRenderer } from './BossRenderer';
 import { CityAtmosphereRenderer } from './CityAtmosphereRenderer';
 import { EnemyRenderer } from './EnemyRenderer';
-import { CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey, SerpentRenderer } from './SerpentRenderer';
+import { CORE_PALETTE, turretPivot, POD_SPRITE_BY_COLOR as POD_SPRITE, TURRET_SPRITE_BY_COLOR as TURRET_SPRITE, getPodSpriteKey, getTurretSpriteKey, SerpentRenderer } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { VfxRenderer } from './VfxRenderer';
 
 const INK = '#121b2d';
-
-const POD_SPRITE: Record<CoreColor, SpriteKey> = {
-  red: 'hd_pod_red',
-  yellow: 'hd_pod_yellow',
-  blue: 'hd_pod_blue_shield',
-  orange: 'hd_pod_orange',
-  green: 'hd_pod_green_repair',
-  purple: 'hd_pod_purple',
-};
-
-const TURRET_SPRITE: Partial<Record<CoreColor, SpriteKey>> = {
-  red: 'hd_turret_red',
-  yellow: 'hd_turret_yellow',
-  orange: 'hd_turret_orange',
-  purple: 'hd_turret_purple',
-};
 
 export class CanvasRenderer {
   private readonly atmosphere: CityAtmosphereRenderer;
@@ -103,14 +87,17 @@ export class CanvasRenderer {
 
     this.terrain.draw(ctx, themeId, camLeft - shakeX / zoom, camTop - shakeY / zoom, width, height);
 
-    this.drawGroundDecals(engine, camLeft, camRight, camTop, camBottom);
+    this.drawGroundDecals(engine, camLeft, camRight, camTop, camBottom, nowSec, false);
 
     // Traffic follows the same lanes as the cached ground.
     this.atmosphere.renderWorldProps(engine, camLeft, camRight, camTop, camBottom, nowSec);
 
-    this.drawBuildings(engine.combat.buildings, pal, camLeft, camRight, camTop, camBottom, nowSec);
+    this.drawBuildings(engine.combat.buildings, themeId, pal, camLeft, camRight, camTop, camBottom, nowSec);
+    // Orbital impact craters vaporize building foundations, so stamp them ABOVE rubble slabs!
+    this.drawGroundDecals(engine, camLeft, camRight, camTop, camBottom, nowSec, true);
 
     this.atmosphere.renderDangerZones(engine.combat.dangerZones, nowSec);
+    this.atmosphere.renderOrbitalReticles(engine.combat.orbitalStrikes, nowSec);
 
     this.enemyRenderer.renderGroundUnits(engine.combat.enemies, engine.combat.focusTargetId, camLeft, camRight, camTop, camBottom, nowSec);
     for (const e of engine.combat.enemies) {
@@ -118,19 +105,21 @@ export class CanvasRenderer {
         this.bossRenderer.render(e, engine.combat.focusTargetId === e.id, nowSec, engine.combat.focusPartKey);
       }
     }
-    const db = engine.combat.dyingBoss;
-    if (db && !db.shattered && bossRig(db.boss.bossArchetype) !== 'helicarrier') {
-      ctx.save();
-      const shake = (1 + db.elapsed * 8) * Math.sin(nowSec * 90);
-      ctx.translate(shake, Math.cos(nowSec * 77) * (1 + db.elapsed * 6));
-      this.bossRenderer.render(db.boss, false, nowSec, null);
-      ctx.restore();
+    for (const db of engine.combat.dyingBosses) {
+      if (!db.shattered && bossRig(db.boss.bossArchetype) !== 'helicarrier') {
+        ctx.save();
+        const shake = (1 + db.elapsed * 8) * Math.sin(nowSec * 90);
+        ctx.translate(shake, Math.cos(nowSec * 77) * (1 + db.elapsed * 6));
+        this.bossRenderer.render(db.boss, false, nowSec, null);
+        ctx.restore();
+      }
     }
 
     this.vfxRenderer.renderWreckage(engine, camLeft, camRight, camTop, camBottom);
     this.serpentRenderer.render(engine, nowSec);
 
     this.atmosphere.renderActiveHazards(engine.combat.dangerZones, nowSec);
+    this.atmosphere.renderOrbitalBeams(engine.combat.orbitalStrikes, nowSec);
     this.formationRenderer.render(engine, nowSec);
     const visuals = selectVisuals(engine);
     this.vfxRenderer.renderBeams(visuals.beams, engine.activeSerpent);
@@ -143,13 +132,26 @@ export class CanvasRenderer {
       if (e.kind === 'boss' && bossRig(e.bossArchetype) === 'helicarrier') {
         this.bossRenderer.render(e, engine.combat.focusTargetId === e.id, nowSec, engine.combat.focusPartKey);
       }
+      if (e.arcSlowTimer && e.x > camLeft - 50 && e.x < camRight + 50 && e.y > camTop - 50 && e.y < camBottom + 50) {
+        ctx.save();
+        ctx.translate(e.x + e.radius * 0.68, e.y - e.radius - 7);
+        ctx.beginPath();
+        for (const y of [-5, 0]) {
+          ctx.moveTo(-5, y); ctx.lineTo(0, y + 3); ctx.lineTo(5, y);
+        }
+        ctx.strokeStyle = '#123462'; ctx.lineWidth = 4; ctx.stroke();
+        ctx.strokeStyle = '#95f6ff'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.restore();
+      }
     }
-    if (db && !db.shattered && bossRig(db.boss.bossArchetype) === 'helicarrier') {
-      ctx.save();
-      const shake = (1 + db.elapsed * 9) * Math.sin(nowSec * 88);
-      ctx.translate(shake, Math.cos(nowSec * 73) * (1 + db.elapsed * 7));
-      this.bossRenderer.render(db.boss, false, nowSec, null);
-      ctx.restore();
+    for (const db of engine.combat.dyingBosses) {
+      if (!db.shattered && bossRig(db.boss.bossArchetype) === 'helicarrier') {
+        ctx.save();
+        const shake = (1 + db.elapsed * 9) * Math.sin(nowSec * 88);
+        ctx.translate(shake, Math.cos(nowSec * 73) * (1 + db.elapsed * 7));
+        this.bossRenderer.render(db.boss, false, nowSec, null);
+        ctx.restore();
+      }
     }
 
     this.vfxRenderer.renderBursts(engine, camLeft, camRight, camTop, camBottom, visuals.dense);
@@ -176,6 +178,16 @@ export class CanvasRenderer {
     this.vfxRenderer.renderRituals(engine, nowSec);
 
     this.glow.render(engine, nowSec, visuals);
+    // Above-battle tactical orbital reticle boundaries, exact countdowns & live 3-state head defense badge!
+    if (engine.combat.orbitalStrikes.length > 0) {
+      this.atmosphere.renderOrbitalReticlesOverlay(
+        engine.combat.orbitalStrikes,
+        engine.phase === 'playing'
+          ? { x: engine.serpent.headX, y: engine.serpent.headY, defenseTier: engine.serpent.getHeadOrbitalDefenseTier() }
+          : null,
+        nowSec,
+      );
+    }
     // Draw battlefield supply pods ABOVE additive battle glow so explosions & shields never swallow them!
     this.vfxRenderer.renderLabels(engine);
     this.drawAirdrops(engine.airdrops, engine, nowSec);
@@ -240,12 +252,27 @@ export class CanvasRenderer {
     }
   }
 
-  private drawGroundDecals(engine: GameEngine, left: number, right: number, top: number, bottom: number): void {
+  private drawGroundDecals(
+    engine: GameEngine,
+    left: number,
+    right: number,
+    top: number,
+    bottom: number,
+    nowSec = 0,
+    orbitalOnly = false,
+  ): void {
     const ctx = this.ctx;
     const craterDark = spriteRegistry.get('crater_dark');
     const craterRound = spriteRegistry.get('crater_round');
     for (const d of engine.combat.decals) {
-      if (d.x + d.radius < left || d.x - d.radius > right || d.y + d.radius < top || d.y - d.radius > bottom) continue;
+      const isOrbital = d.kind === 'orbital_crater';
+      if (orbitalOnly !== isOrbital) continue;
+      const pad = isOrbital ? d.radius * 1.5 : d.radius;
+      if (d.x + pad < left || d.x - pad > right || d.y + pad < top || d.y - pad > bottom) continue;
+      if (isOrbital) {
+        this.drawOrbitalCraterDecal(d, engine.combat.districtWallSec, nowSec);
+        continue;
+      }
       ctx.save();
       ctx.translate(d.x, d.y);
       ctx.rotate(d.angle);
@@ -258,7 +285,162 @@ export class CanvasRenderer {
     }
   }
 
-  private drawBuildings(buildings: readonly Building[], pal: ThemePalette, left: number, right: number, top: number, bottom: number, nowSec: number): void {
+  /**
+   * Persistent HD biome-matched orbital impact crater left permanently on the map:
+   * hand-painted HD scorched crater sprite + smooth 28s cooling-to-zero molten glow (advances even during Boss fights!).
+   */
+  private drawOrbitalCraterDecal(d: import('../core/types').GroundDecal, wallSec: number, nowSec: number): void {
+    const ctx = this.ctx;
+    const r = d.radius;
+    const age = Math.max(0, wallSec - (d.createdAtSec ?? 0));
+    // Cools smoothly all the way to 0.0 over 28s so aged craters remain crisp charred battle scars without neon clutter!
+    const heat = Math.max(0, 1 - age / 28);
+    const pulse = 0.80 + 0.20 * Math.sin(nowSec * 3.4 + d.id * 1.7);
+    const theme = d.theme ?? 'industrial';
+    const [glowCore, glowEdge, emberCol] = theme === 'cyber'
+      ? ['#a5f3fc', '#d946ef', '#38f8ff']
+      : theme === 'alien'
+        ? ['#bef264', '#a855f7', '#4ade80']
+        : ['#fef08a', '#ea580c', '#fb923c'];
+
+    ctx.save();
+    ctx.translate(d.x, d.y);
+
+    // 1. Wide faded blast soot ring grounding the crater seamlessly into city roads & foundations
+    const soot = ctx.createRadialGradient(0, 0, r * 0.25, 0, 0, r * 1.48);
+    soot.addColorStop(0, 'rgba(6, 8, 14, 0.72)');
+    soot.addColorStop(0.58, 'rgba(12, 16, 26, 0.52)');
+    soot.addColorStop(1, 'rgba(12, 14, 22, 0)');
+    ctx.fillStyle = soot;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.48, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2. Hand-painted HD biome crater sprite (`hd_orbital_crater_*`) with subtle cooling tint
+    const craterKey: SpriteKey = theme === 'cyber'
+      ? 'hd_orbital_crater_cyber'
+      : theme === 'alien'
+        ? 'hd_orbital_crater_alien'
+        : 'hd_orbital_crater_industrial';
+    const sp = spriteRegistry.get(craterKey);
+    if (sp) {
+      ctx.save();
+      ctx.rotate(d.angle);
+      const drawSize = r * 2.48;
+      ctx.globalAlpha = 0.94;
+      ctx.drawImage(sp, -drawSize / 2, -drawSize / 2, drawSize, drawSize);
+      // Gradually cool the bright painted fissures toward charred rock after 10..28s
+      if (age > 8) {
+        const coolDim = Math.min(0.46, ((age - 8) / 20) * 0.46);
+        const dimGrad = ctx.createRadialGradient(0, 0, 4, 0, 0, r * 1.05);
+        dimGrad.addColorStop(0, `rgba(10, 12, 18, ${coolDim.toFixed(3)})`);
+        dimGrad.addColorStop(0.75, `rgba(12, 15, 22, ${(coolDim * 0.6).toFixed(3)})`);
+        dimGrad.addColorStop(1, 'rgba(12, 15, 22, 0)');
+        ctx.fillStyle = dimGrad;
+        ctx.beginPath();
+        ctx.arc(0, 0, r * 1.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else {
+      ctx.fillStyle = 'rgba(10, 12, 18, 0.88)';
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.95, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3. Hot molten / ionized core shimmer while cooling (fades smoothly to 0 at 28s)
+    if (heat > 0.01) {
+      ctx.globalCompositeOperation = 'lighter';
+      const magma = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 0.58);
+      magma.addColorStop(0, glowCore);
+      magma.addColorStop(0.45, glowEdge);
+      magma.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.globalAlpha = heat * heat * pulse * 0.65;
+      ctx.fillStyle = magma;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.58, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 4. Residual smoldering embers rising gently during the first 16s
+    if (age < 16) {
+      const sparkFade = Math.max(0, 1 - age / 16);
+      ctx.globalCompositeOperation = 'lighter';
+      for (let e = 0; e < 5; e += 1) {
+        const ph = (nowSec * 0.52 + e * 0.19 + d.id * 0.31) % 1;
+        const ang = e * 1.25 + d.angle;
+        const dist = r * (0.14 + (e % 3) * 0.20);
+        const ex = Math.cos(ang) * dist + Math.sin(nowSec * 2 + e) * 5;
+        const ey = Math.sin(ang) * dist - ph * 30;
+        ctx.fillStyle = e % 2 === 0 ? glowCore : emberCol;
+        ctx.globalAlpha = Math.sin(ph * Math.PI) * sparkFade * 0.78;
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.2 * (1 - ph * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawFoundation(b: Building, theme: ThemeId, pal: ThemePalette): void {
+    const ctx = this.ctx;
+    const alien = theme === 'alien', cyber = theme === 'cyber';
+    const round = !b.poi && (b.kind === 'reactor' || b.kind === 'dome' || (b.kind === 'silo' && (alien || cyber)));
+    const yard = !b.poi && b.kind === 'cargo' && !alien;
+    const x = b.w / 2 + 9, y = b.h / 2 + 9;
+    const radius = Math.max(x, y) + (b.kind === 'reactor' ? 6 : 0);
+    ctx.save();
+    ctx.beginPath();
+    if (alien) {
+      for (let i = 0; i < 36; i++) {
+        const a = i * Math.PI / 18;
+        const r = radius + 3 * Math.sin(a * 7 + b.seed) + 2 * Math.cos(a * 11);
+        ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+      }
+    } else if (round) {
+      ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    } else {
+      const cut = yard ? 9 : cyber ? 24 : 15;
+      ctx.moveTo(-x + cut, -y); ctx.lineTo(x - cut, -y);
+      ctx.lineTo(x, -y + cut); ctx.lineTo(x, y - cut);
+      ctx.lineTo(x - cut, y); ctx.lineTo(-x + cut, y);
+      ctx.lineTo(-x, y - cut); ctx.lineTo(-x, -y + cut);
+    }
+    ctx.closePath();
+    ctx.fillStyle = pal.concrete; ctx.fill();
+    ctx.lineWidth = 7; ctx.strokeStyle = pal.outline; ctx.stroke();
+    ctx.strokeStyle = alien ? '#ad76c8' : cyber ? '#42dfff' : '#a28e7a';
+    ctx.lineWidth = 2.5;
+    if (cyber) ctx.setLineDash([26, 5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    if (round || alien) {
+      ctx.strokeStyle = alien ? '#79efa1' : cyber ? '#8bffff' : '#f9c765';
+      ctx.lineWidth = 3;
+      ctx.setLineDash(alien ? [3, 12] : [13, 9]);
+      ctx.beginPath(); ctx.arc(0, 0, radius - 5, 0, Math.PI * 2); ctx.stroke();
+    } else if (yard || !cyber) {
+      for (const side of (yard ? [-1, 1] : [1])) {
+        ctx.fillStyle = '#182531';
+        ctx.fillRect(-x + 16, side * (y - 6) - 4, 2 * x - 32, 8);
+        ctx.fillStyle = cyber ? '#7cfaff' : '#ffbe42';
+        for (let u = -x + 20; u < x - 20; u += 14) {
+          ctx.save(); ctx.translate(u, side * (y - 6)); ctx.transform(1, 0, -0.6, 1, 0, 0);
+          ctx.fillRect(-3, -4, 6, 8); ctx.restore();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  private buildingSprite(b: Building) {
+    const key = b.poi ? `hd_poi_${b.poi}` as const : this.faction.buildingSprites[b.kind];
+    return spriteRegistry.get(key === 'hd_bldg_skyscraper' && b.seed % 2 === 0 ? 'hd_bldg_commercial' : key);
+  }
+
+  private drawBuildings(buildings: readonly Building[], theme: ThemeId, pal: ThemePalette, left: number, right: number, top: number, bottom: number, nowSec: number): void {
     const ctx = this.ctx;
     const visible = buildings
       .filter((b) => b.x + b.w > left - 120 && b.x - b.w < right + 120 && b.y + b.h > top - 120 && b.y - b.h < bottom + 120)
@@ -268,8 +450,10 @@ export class CanvasRenderer {
 
     for (const b of visible) {
       ctx.save();
+      ctx.translate(b.x, b.y);
+      this.drawFoundation(b, theme, pal);
       const jitter = b.collapseTimer > 0 ? Math.sin(nowSec * 72 + b.id) * (b.collapseTimer * 16) : 0;
-      ctx.translate(b.x + jitter, b.y);
+      ctx.translate(jitter, 0);
 
       const hw = b.w * 0.5;
       const hh = b.h * 0.5;
@@ -286,33 +470,20 @@ export class CanvasRenderer {
       ctx.ellipse(16, 18, hw * 0.96, hh * 0.88, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Choose HD hand-painted building sprite
-      let spriteKey: SpriteKey;
-      if (b.kind === 'tower') {
-        spriteKey = b.seed % 2 === 0 ? 'hd_bldg_commercial' : 'hd_bldg_skyscraper';
-      } else if (b.kind === 'factory') {
-        spriteKey = 'hd_bldg_factory';
-      } else if (b.kind === 'command') {
-        spriteKey = 'hd_bldg_command';
-      } else {
-        spriteKey = 'hd_bldg_reactor';
-      }
-
-      const candidate: `hd_${string}` = b.poi ? `hd_poi_${b.poi}` : this.faction.buildingSprites[b.kind];
-      const sp = candidate === 'hd_bldg_skyscraper'
-        ? spriteRegistry.get(spriteKey)
-        : (spriteRegistry.get(candidate) ?? spriteRegistry.get(spriteKey));
+      const sp = this.buildingSprite(b);
       if (sp) {
         const aspect = sp.width / Math.max(1, sp.height);
-        const drawH = (b.poi ? Math.max(b.w, b.h) : b.h) * 1.08;
+        const isCyber = theme === 'cyber', isAlien = theme === 'alien';
+        const organic = isAlien && (b.kind === 'cargo' || b.kind === 'silo');
+        const round = organic || (isCyber && b.kind === 'silo');
+        const drawH = b.poi ? Math.max(b.w, b.h) * 1.08
+          : round ? Math.min(b.w, b.h * 1.16) : Math.min(b.h * 1.05, b.w * 1.02 / aspect);
         const drawW = drawH * aspect;
-        const drawY = -drawH * (b.poi ? 0.5 : 0.52);
-        const isCyber = this.faction.projectile.shell === '#28bde7';
-        const isAlien = this.faction.projectile.shell === '#b46adf';
+        const drawY = -drawH * (b.poi || round ? 0.5 : 0.52);
 
         // Volume-preserving Hit-Squash (1-2 frames on impact) + organic Alien hive breathing!
         const hitAmt = b.hitFlash > 0 ? Math.min(1, b.hitFlash * 6) * 0.055 : 0;
-        const bioBreath = isAlien && (b.kind === 'reactor' || b.kind === 'factory')
+        const bioBreath = isAlien && (organic || b.kind === 'reactor' || b.kind === 'factory')
           ? Math.sin(nowSec * 2.6 + b.id * 1.7) * 0.022
           : 0;
         const sx = 1 + hitAmt + bioBreath;
@@ -320,6 +491,9 @@ export class CanvasRenderer {
 
         ctx.save();
         ctx.scale(sx, sy);
+        if (!b.poi && (b.kind === 'radar' || b.kind === 'dome' || b.kind === 'factory' || round)) {
+          ctx.rotate((b.seed % 4) * Math.PI / 2);
+        }
         ctx.drawImage(sp, -drawW / 2, drawY, drawW, drawH);
 
         // Crisp subtle hit-flash overlay glint
@@ -356,7 +530,19 @@ export class CanvasRenderer {
             if (ring) ctx.drawImage(ring, -size / 2, -size / 2, size, size);
           }
         } else if (!isCyber && !isAlien) {
-          if (b.kind === 'command') {
+          if (b.kind === 'radar') {
+            const cy = drawY + drawH * 0.525;
+            const angle = nowSec * 2.3 + b.id;
+            ctx.beginPath(); ctx.moveTo(0, cy);
+            ctx.arc(0, cy, drawH * 0.24, angle - 0.75, angle);
+            ctx.fillStyle = '#04c9f957'; ctx.fill();
+            ctx.lineTo(0, cy); ctx.strokeStyle = '#67faff'; ctx.lineWidth = 1.5; ctx.stroke();
+            ctx.globalAlpha = 0.45 + 0.55 * Math.max(0, Math.sin(nowSec * 6 + b.id));
+            ctx.fillStyle = '#ff303b';
+            for (const x of [-0.30, 0.30]) for (const y of [0.20, 0.86]) {
+              ctx.beginPath(); ctx.arc(drawW * x, drawY + drawH * y, 2.6, 0, Math.PI * 2); ctx.fill();
+            }
+          } else if (b.kind === 'command') {
             // Rotating harbor radar sweep arc atop Command Hub
             ctx.save();
             ctx.translate(0, drawY + drawH * 0.46);
@@ -377,7 +563,23 @@ export class CanvasRenderer {
             ctx.restore();
           }
         } else if (isCyber) {
-          if (b.kind === 'reactor' || b.kind === 'tower') {
+          if (b.kind === 'silo' || b.kind === 'dome') {
+            ctx.strokeStyle = '#a4ffff'; ctx.lineWidth = 3;
+            ctx.lineCap = 'round';
+            for (let i = 0; i < 3; i++) {
+              const a = nowSec * 2.6 + b.id + i * 2 * Math.PI / 3;
+              ctx.beginPath(); ctx.arc(0, 0, drawH * 0.18, a, a + 0.68); ctx.stroke();
+            }
+          } else if (b.kind === 'radar') {
+            const pulse = 0.5 + 0.5 * Math.sin(nowSec * 4 + b.id);
+            const size = drawH * (0.25 + pulse * 0.10);
+            ctx.globalAlpha = 0.44 + pulse * 0.5;
+            ctx.strokeStyle = '#63ffff'; ctx.lineWidth = 2;
+            ctx.strokeRect(-size / 2, -size / 2, size, size);
+            ctx.rotate(Math.PI / 4);
+            ctx.strokeStyle = '#ff67f4';
+            ctx.strokeRect(-size / 2, -size / 2, size, size);
+          } else if (b.kind === 'reactor' || b.kind === 'tower') {
             // Pulsing holographic quantum core aura synchronized with cyber grid
             const pulse = 0.5 + 0.5 * Math.sin(nowSec * 3.4 + b.id * 1.3);
             const r = (b.kind === 'reactor' ? 24 : 16) + pulse * 5;
@@ -392,12 +594,19 @@ export class CanvasRenderer {
             ctx.arc(0, drawY + drawH * 0.48, r, 0, Math.PI * 2);
             ctx.fill();
           }
-        } else if (isAlien && (b.kind === 'reactor' || b.kind === 'factory')) {
+        } else if (isAlien && (organic || b.kind === 'reactor' || b.kind === 'factory')) {
           // Bio-luminescent spore aura & drifting emerald spore motes
           const pulse = 0.5 + 0.5 * Math.sin(nowSec * 2.8 + b.id * 1.9);
-          const r = (b.kind === 'reactor' ? 28 : 20) + pulse * 6;
+          const r = (organic ? 38 : b.kind === 'reactor' ? 28 : 20) + pulse * 6;
           const ag = ctx.createRadialGradient(0, drawY + drawH * 0.48, 2, 0, drawY + drawH * 0.48, r);
-          ag.addColorStop(0, `rgba(134, 239, 172, ${(0.32 * pulse).toFixed(3)})`);
+          ag.addColorStop(0, `rgba(134, 255, 172, ${(0.54 * pulse).toFixed(3)})`);
+          if (b.kind === 'silo') {
+            ctx.strokeStyle = '#beffa4aa'; ctx.lineWidth = 1.3;
+            for (let i = 0; i < 4; i++) {
+              const u = (nowSec * 0.6 + i * 0.28) % 1;
+              ctx.beginPath(); ctx.arc(19 * Math.sin(i * 5), 14 - u * 36, u * 3.6, 0, Math.PI * 2); ctx.stroke();
+            }
+          }
           ag.addColorStop(1, 'rgba(34, 197, 94, 0)');
           ctx.fillStyle = ag;
           ctx.beginPath();
@@ -505,19 +714,21 @@ export class CanvasRenderer {
       ctx.stroke();
     }
 
-    if (b.poi) {
-      const sprite = spriteRegistry.get(`hd_poi_${b.poi}`);
-      if (sprite) {
-        ctx.globalAlpha = 0.68;
-        for (let i = 0; i < 6; i++) {
-          ctx.rotate(1.0472);
-          ctx.drawImage(sprite, (i % 3) * sprite.width / 3, i < 3 ? 0 : sprite.height * 2 / 3,
-            sprite.width / 3, sprite.height / 3, rad * (0.22 + 0.05 * i), -rad * 0.24, rad * 0.43, rad * 0.41);
-        }
+    const sprite = this.buildingSprite(b);
+    if (sprite) {
+      ctx.save();
+      ctx.globalAlpha = 0.78;
+      const burst = 1 - b.collapseTimer / 0.35;
+      for (let i = 0; i < 8; i++) {
+        ctx.rotate(Math.PI / 4);
+        const source = (i + b.seed) % 9;
+        const size = rad * (0.62 - 0.22 * burst);
+        ctx.drawImage(sprite, (source % 3) * sprite.width / 3, Math.floor(source / 3) * sprite.height / 3,
+          sprite.width / 3, sprite.height / 3, rad * (0.12 + burst * (0.14 + 0.12 * (i % 3))), -size / 2, size, size);
       }
       ctx.restore();
-      return;
     }
+    if (b.poi) { ctx.restore(); return; }
 
     // 3. Biome-native shattered structural debris (chitin shards / cyber server plates / steel-concrete rubble)
     if (isAlien) {
@@ -785,7 +996,7 @@ export class CanvasRenderer {
       this.drawFloatingCoreOrb(0, 0, r, d.color, d.tier, d.golden, false, skin);
       ctx.restore();
 
-      // 6. Redundant micro shape tick at top of color ring (triangle=red, twin-bar=yellow, shield-diamond=blue)
+      // 6. Redundant micro shape tick at top of color ring (triangle=red, twin-bar=yellow, shield crest / blue bolt)
       ctx.save();
       ctx.translate(0, -(r + 5.5));
       ctx.fillStyle = pal.light;
@@ -797,6 +1008,13 @@ export class CanvasRenderer {
       } else if (d.color === 'yellow' || d.color === 'green') {
         ctx.fillRect(-4.5, -2.5, 3, 5.5); ctx.strokeRect(-4.5, -2.5, 3, 5.5);
         ctx.fillRect(1.5, -2.5, 3, 5.5); ctx.strokeRect(1.5, -2.5, 3, 5.5);
+      } else if (d.color === 'blue') {
+        ctx.beginPath(); ctx.moveTo(3, -6); ctx.lineTo(-4, 1); ctx.lineTo(0, 1);
+        ctx.lineTo(-2, 6); ctx.lineTo(5, -1); ctx.lineTo(1, -1); ctx.closePath();
+        ctx.fill(); ctx.stroke();
+      } else if (d.color === 'shield') {
+        ctx.beginPath(); ctx.moveTo(-5, -4); ctx.lineTo(5, -4); ctx.lineTo(4, 2);
+        ctx.lineTo(0, 5); ctx.lineTo(-4, 2); ctx.closePath(); ctx.fill(); ctx.stroke();
       } else {
         ctx.beginPath(); ctx.moveTo(0, -4.5); ctx.lineTo(4.2, 0); ctx.lineTo(0, 4.5); ctx.lineTo(-4.2, 0); ctx.closePath();
         ctx.fill(); ctx.stroke();
@@ -806,7 +1024,7 @@ export class CanvasRenderer {
       // Always-upright crisp 2-char faction role badge directly below the supply pod!
       const tag = d.source === 'boss' ? 'BOSS ' : d.source === 'vault' ? '金库 ' : d.source === 'spire' ? '尖塔 ' : '';
       const shortLabel = getSerpentShortLabel(skin, d.color);
-      const role = tag && drops.length > 4 ? '' : shortLabel;
+      const role = d.color === 'shield' ? '盾核' : d.color === 'blue' ? '电弧' : tag && drops.length > 4 ? '' : shortLabel;
       const badgeText = (tag + (d.golden ? `★${d.tier} ` : '') + role).trim();
       ctx.font = '900 13px system-ui, sans-serif';
       const bw = Math.max(44, ctx.measureText(badgeText).width + 14);
@@ -933,7 +1151,7 @@ export class CanvasRenderer {
         ctx.save();
         ctx.rotate(-0.62);
         const ts = r * (skin === 'industrial' ? 2.35 : 2.02);
-        ctx.drawImage(turretSp, -ts * 0.44, -ts / 2, ts, ts);
+        ctx.drawImage(turretSp, -ts * turretPivot(skin, color, 0.44), -ts / 2, ts, ts);
         ctx.restore();
       }
     } else {
@@ -1423,7 +1641,7 @@ export class CanvasRenderer {
       const turSp = tk ? (spriteRegistry.get(tk) ?? spriteRegistry.get(TURRET_SPRITE[incomingColor]!)) : null;
       if (turSp) {
         ctx.rotate(spineAngle);
-        ctx.drawImage(turSp, -gs * 0.44, -gs * 0.5, gs, gs);
+        ctx.drawImage(turSp, -gs * turretPivot(skin, incomingColor, 0.44), -gs * 0.5, gs, gs);
       }
       ctx.restore();
     }
@@ -1580,7 +1798,7 @@ export class CanvasRenderer {
         ctx.save();
         ctx.translate(icx, icy);
         ctx.rotate(-0.55);
-        ctx.drawImage(turSp, -sz * 0.44, -sz * 0.5, sz, sz);
+        ctx.drawImage(turSp, -sz * turretPivot(skin, target.resultColor, 0.44), -sz * 0.5, sz, sz);
         ctx.restore();
       }
     }

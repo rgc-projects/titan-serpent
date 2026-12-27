@@ -1,20 +1,25 @@
 import { GameEngine } from '../../core/GameEngine';
+import type { SerpentId } from '../../core/data/serpents';
 import { MAX_SEGMENTS, type SegmentSeed } from '../../core/systems/SerpentSystem';
-import type { BossArchetype, CoreColor, CoreTier, EnemyKind, PrimaryColor, SandboxRules, ThemeId } from '../../core/types';
+import type { BossArchetype, CoreColor, CoreTier, DifficultyTierId, EnemyKind, SandboxRules, StrategicPoi, ThemeId } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
 import { SoundEngine } from '../../render/SoundEngine';
 import { battlefieldViewport } from '../../shells/viewport';
 import { LabClock, resolveStageCssBox, syncRitualsIntoHistory, type DirectorSpeed } from './LabClock';
 import { loadCustomScenarios, loadLabPreferences, saveCustomScenarios, saveLabPreferences } from './LabState';
 import { OverlayRenderer } from './overlay/OverlayRenderer';
-import { BUILTIN_SCENARIOS, cloneScenario } from './scenarios/presets';
+import { BUILTIN_SCENARIOS, cloneScenario, DEFAULT_LAB_RULES, REAL_COMBAT_RULES } from './scenarios/presets';
 import {
   applyScenarioToEngine,
   clearBattlefieldInEngine,
+  detonateNearestSiloInEngine,
   spawnBossInEngine,
+  spawnBossFormationInEngine,
   spawnDummyInEngine,
   spawnEnemiesInEngine,
+  spawnPoiInEngine,
   triggerAirstrikeInEngine,
+  triggerOrbitalInEngine,
 } from './scenarios/runner';
 import type { LabPreferences, LabScenario, LabTelemetry, OverlayFlags, RitualTrackItem, ViewportPresetId } from './scenarios/types';
 
@@ -67,34 +72,12 @@ export class LabSession {
     this.rafId = requestAnimationFrame(this.loop);
   }
 
-  setRefreshListener(fn: (() => void) | null): void {
-    this.onUiRefresh = fn;
-  }
-
-  getAllScenarios(): LabScenario[] {
-    return [...BUILTIN_SCENARIOS, ...this.customScenarios];
-  }
-
-  persistPrefs(): void {
-    saveLabPreferences(this.prefs);
-  }
-
-  setSpeed(speed: DirectorSpeed): void {
-    this.clock.speed = speed;
-    this.clock.paused = false;
-    this.notifyUi();
-  }
-
-  togglePause(): void {
-    this.clock.paused = !this.clock.paused;
-    this.notifyUi();
-  }
-
-  stepOneTick(): void {
-    this.clock.stepOneTick((dt) => this.stepEngine(dt));
-    this.renderFrame();
-    this.notifyUi();
-  }
+  setRefreshListener(fn: (() => void) | null): void { this.onUiRefresh = fn; }
+  getAllScenarios(): LabScenario[] { return [...BUILTIN_SCENARIOS, ...this.customScenarios]; }
+  persistPrefs(): void { saveLabPreferences(this.prefs); }
+  setSpeed(speed: DirectorSpeed): void { this.clock.speed = speed; this.clock.paused = false; this.notifyUi(); }
+  togglePause(): void { this.clock.paused = !this.clock.paused; this.notifyUi(); }
+  stepOneTick(): void { this.clock.stepOneTick((dt) => this.stepEngine(dt)); this.renderFrame(); this.notifyUi(); }
 
   jumpToNextBurst(maxTicks = 120): boolean {
     this.clock.paused = true;
@@ -134,22 +117,74 @@ export class LabSession {
     if (!this.engine.unlockedThemes.includes(theme)) this.engine.unlockedThemes.push(theme);
     this.engine.themeId = theme;
     this.engine.trialThemeId = null;
+    if (this.scenario.arena !== 'empty') this.engine.combat.reset(this.engine.district, undefined, this.scenario.seed, theme);
     this.renderFrame();
     this.notifyUi();
   }
 
-  setRule<K extends keyof Required<SandboxRules>>(key: K, value: boolean): void {
-    this.scenario.rules[key] = value;
-    this.engine.devRules = { ...this.scenario.rules };
+  setSerpent(serpent: SerpentId): void {
+    this.scenario.serpent = serpent;
+    if (!this.engine.unlockedSerpents.includes(serpent)) this.engine.unlockedSerpents.push(serpent);
+    this.engine.setActiveSerpent(serpent);
+    this.renderFrame();
     this.notifyUi();
   }
 
-  setMuted(muted: boolean): void {
-    this.prefs.muted = muted;
-    this.sound.setMuted(muted);
-    this.persistPrefs();
+  setDifficulty(tier: DifficultyTierId): void {
+    this.scenario.difficulty = tier;
+    this.engine.armory.bestDistrict = Math.max(this.engine.armory.bestDistrict, 48);
+    this.engine.setDifficultyTier(tier);
+    this.renderFrame();
     this.notifyUi();
   }
+
+  isRealCombatMode(): boolean {
+    const r = this.scenario.rules;
+    return !r.playerInvincible && r.autoSpawn && r.autoSupply && r.autoBoss && r.playerWeapons && r.enemyWeapons;
+  }
+
+  toggleRealCombatMode(): void {
+    const nextReal = !this.isRealCombatMode();
+    this.scenario.rules = nextReal ? { ...REAL_COMBAT_RULES } : { ...DEFAULT_LAB_RULES };
+    this.engine.devRules = { ...this.scenario.rules };
+    this.engine.serpent.devInvincible = this.scenario.rules.playerInvincible;
+    if (nextReal) {
+      this.prefs.overlays.hud = true;
+      if (this.engine.combat.buildings.length === 0) this.clearBattlefield(true);
+      if (this.engine.phase === 'gameover') this.loadScenario(this.scenario);
+    }
+    this.renderFrame();
+    this.notifyUi();
+  }
+
+  triggerOrbital(mode: 'single' | 'barrage', count = 3): void {
+    if (this.clock.paused) this.clock.paused = false;
+    triggerOrbitalInEngine(this.engine, mode, count);
+    this.renderFrame();
+    this.notifyUi();
+  }
+
+  spawnPoi(kind: StrategicPoi): void { spawnPoiInEngine(this.engine, kind); this.renderFrame(); }
+  detonateSilo(): void { detonateNearestSiloInEngine(this.engine); this.renderFrame(); }
+  toggleControlMode(): void {
+    const next = this.engine.controlMode === 'manual' ? 'auto_cruise' : 'manual';
+    this.scenario.controlMode = next;
+    this.engine.setControlMode(next);
+    this.notifyUi();
+  }
+  reviveInPlace(): void {
+    if (this.engine.phase === 'gameover') { this.engine.reviveUsed = false; this.engine.reviveWithAd(); }
+    else { this.engine.serpent.headCoreHp = this.engine.serpent.headCoreMaxHp; this.engine.serpent.healAll(999, 1); }
+    this.renderFrame();
+    this.notifyUi();
+  }
+  setRule<K extends keyof Required<SandboxRules>>(key: K, value: boolean): void {
+    this.scenario.rules[key] = value;
+    this.engine.devRules = { ...this.scenario.rules };
+    this.engine.serpent.devInvincible = this.scenario.rules.playerInvincible;
+    this.notifyUi();
+  }
+  setMuted(muted: boolean): void { this.prefs.muted = muted; this.sound.setMuted(muted); this.persistPrefs(); this.notifyUi(); }
 
   loadScenario(next: LabScenario, seedOverride?: number): void {
     this.scenario = cloneScenario(next);
@@ -280,7 +315,7 @@ export class LabSession {
     this.insertAtGapLive(2, 'red', 1);
   }
 
-  spawnAirdrop(color: PrimaryColor, tier: 1 | 2): void {
+  spawnAirdrop(color: CoreColor, tier: 1 | 2): void {
     const s = this.engine.serpent;
     const drop = this.engine.spawnBattlefieldAirdrop(s.headX + 165, s.headY - 105, color);
     drop.tier = tier;
@@ -289,64 +324,30 @@ export class LabSession {
     this.notifyUi();
   }
 
-  spawnBoss(district = this.engine.district, hpMult = 1, archetype?: BossArchetype): void {
-    spawnBossInEngine(this.engine, district, hpMult, archetype);
-    this.renderFrame();
-    this.notifyUi();
-  }
-
-  spawnEnemyUnit(kind: Exclude<EnemyKind, 'boss'>, count = 1): void {
-    spawnEnemiesInEngine(this.engine, kind, count);
-    this.renderFrame();
-    this.notifyUi();
-  }
-
-  spawnDummy(): void {
-    this.dummyIds.add(spawnDummyInEngine(this.engine));
-    this.renderFrame();
-    this.notifyUi();
-  }
-
-  clearBattlefield(keepBuildings: boolean): void {
-    this.dummyIds.clear();
-    clearBattlefieldInEngine(this.engine, keepBuildings, this.scenario.seed);
-    this.renderFrame();
-    this.notifyUi();
-  }
-
-  triggerBossAirstrike(): void {
-    triggerAirstrikeInEngine(this.engine);
-    this.renderFrame();
-  }
+  spawnBoss(district = this.engine.district, hpMult = 1, archetype?: BossArchetype): void { spawnBossInEngine(this.engine, district, hpMult, archetype); this.renderFrame(); this.notifyUi(); }
+  spawnBossFormation(district: number, archetypes: readonly BossArchetype[], hpMult = 1): void { spawnBossFormationInEngine(this.engine, district, archetypes, hpMult); this.renderFrame(); this.notifyUi(); }
+  spawnEnemyUnit(kind: Exclude<EnemyKind, 'boss'>, count = 1): void { spawnEnemiesInEngine(this.engine, kind, count); this.renderFrame(); this.notifyUi(); }
+  spawnDummy(): void { this.dummyIds.add(spawnDummyInEngine(this.engine)); this.renderFrame(); this.notifyUi(); }
+  clearBattlefield(keepBuildings: boolean): void { this.dummyIds.clear(); clearBattlefieldInEngine(this.engine, keepBuildings, this.scenario.seed); this.renderFrame(); this.notifyUi(); }
+  triggerBossAirstrike(): void { triggerAirstrikeInEngine(this.engine); this.renderFrame(); }
 
   getTelemetry(): LabTelemetry {
     const now = this.engine.elapsedSec;
     this.damageSamples = this.damageSamples.filter((s) => now - s.t <= 5);
     const dmg5 = this.damageSamples.reduce((sum, s) => sum + s.dmg, 0);
-    const span = Math.max(0.25, Math.min(5, now));
     return {
-      fps: this.clock.fps,
-      tick: this.clock.tickCount,
-      elapsedSec: this.engine.elapsedSec,
-      segments: this.engine.serpent.segments.length,
-      enemies: this.engine.combat.enemies.length,
-      projectiles: this.engine.combat.projectiles.length,
-      vfx: this.engine.combat.vfx.length,
-      rituals: this.engine.combat.rituals.length,
-      hitstopMs: Math.round(this.engine.hitstopTimer * 1000),
-      trauma: Math.round(this.engine.cameraTrauma * 100),
-      liveDps: Math.round(dmg5 / span),
+      fps: this.clock.fps, tick: this.clock.tickCount, elapsedSec: now,
+      segments: this.engine.serpent.segments.length, enemies: this.engine.combat.enemies.length,
+      projectiles: this.engine.combat.projectiles.length, vfx: this.engine.combat.vfx.length,
+      rituals: this.engine.combat.rituals.length, hitstopMs: Math.round(this.engine.hitstopTimer * 1000),
+      trauma: Math.round(this.engine.cameraTrauma * 100), liveDps: Math.round(dmg5 / Math.max(0.25, Math.min(5, now))),
       totalDamage: Math.round(this.totalDamageTracked),
     };
   }
 
   resizeViewport(): void {
     const rect = this.stageEl.getBoundingClientRect();
-    const { cssW, cssH } = resolveStageCssBox(
-      this.prefs.viewport,
-      Math.max(240, Math.floor(rect.width)),
-      Math.max(220, Math.floor(rect.height)),
-    );
+    const { cssW, cssH } = resolveStageCssBox(this.prefs.viewport, Math.max(240, Math.floor(rect.width)), Math.max(220, Math.floor(rect.height)));
     const { width, height } = battlefieldViewport(cssW / Math.max(1, cssH));
     this.engine.setViewport(width, height);
     this.renderer.resize(width, height, window.devicePixelRatio || 1, cssW, cssH);
@@ -360,13 +361,7 @@ export class LabSession {
     a.click();
   }
 
-  dispose(): void {
-    this.disposed = true;
-    cancelAnimationFrame(this.rafId);
-    this.resizeObserver?.disconnect();
-    this.sound.dispose();
-    this.onUiRefresh = null;
-  }
+  dispose(): void { this.disposed = true; cancelAnimationFrame(this.rafId); this.resizeObserver?.disconnect(); this.sound.dispose(); this.onUiRefresh = null; }
 
   private bindEngineTelemetry(): void {
     const logAudio = (label: string) => {
@@ -380,6 +375,9 @@ export class LabSession {
     this.engine.events.on('boss:part_destroyed', (p) => logAudio(`Boss部位击破 ${p.part}`));
     this.engine.events.on('boss:enraged', () => logAudio('Boss过载狂暴'));
     this.engine.events.on('head:breath', () => logAudio('头部龙息喷火'));
+    this.engine.events.on('orbital:lock', (p) => logAudio(p.isBarrage ? `天基饱和齐射 ×${p.salvoCount ?? 3}` : '天基武器锁定'));
+    this.engine.events.on('orbital:calibrate', (p) => logAudio(p.step >= 4 ? '天基锁死确认' : `天基校准 ${p.step}/3`));
+    this.engine.events.on('orbital:impact', (p) => logAudio(`天基命中 (毁${p.coreDestroyed}/挡${p.shieldBlocked})`));
   }
 
   private sumEnemyHp(): number {
@@ -412,7 +410,7 @@ export class LabSession {
 
   renderFrame(): void {
     this.renderer.render(this.engine, this.clock.renderSec);
-    this.overlay.render(this.engine, this.clock.renderSec, this.prefs.overlays, this.selectedSegmentId);
+    this.overlay.render(this.engine, this.clock.renderSec, this.prefs.overlays, this.selectedSegmentId, this.prefs.muted);
   }
 
   private notifyUi(): void {

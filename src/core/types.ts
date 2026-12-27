@@ -3,9 +3,10 @@ export const WORLD_HEIGHT = 2400;
 export const CITY_BOUNDS = { left: 80, top: 80, right: 2320, bottom: 2320 } as const;
 
 export type PrimaryColor = 'red' | 'yellow' | 'blue';
-export type CoreColor = PrimaryColor | 'orange' | 'green' | 'purple';
+export type CoreColor = PrimaryColor | 'orange' | 'green' | 'purple' | 'shield';
 export type CoreTier = 1 | 2 | 3;
 export type ThemeId = 'industrial' | 'cyber' | 'alien';
+export type DifficultyTierId = 'easy' | 'normal' | 'hard' | 'hell';
 export type GamePhase = 'title' | 'playing' | 'paused' | 'district_clear' | 'gameover';
 export type UpgradeKey = 'armor' | 'overclock' | 'supply' | 'bounty';
 export type TechKey = 'starter' | 'forge' | 'repair' | 'hunter';
@@ -13,7 +14,7 @@ export type MetaLevels = Record<UpgradeKey, number>;
 export type TacticalTech = Record<TechKey, boolean>;
 export type BossTier = 1 | 2 | 3 | 4;
 export type ControlMode = 'auto_cruise' | 'manual';
-export type BuildingKind = 'tower' | 'factory' | 'command' | 'reactor';
+export type BuildingKind = 'tower' | 'factory' | 'command' | 'reactor' | 'silo' | 'cargo' | 'radar' | 'dome';
 export type EnemyKind =
   | 'humvee'
   | 'boom_truck'
@@ -77,11 +78,21 @@ export interface SandboxRules {
   enemyWeapons?: boolean;
 }
 
+export interface OrbitalAvoidThreat {
+  x: number;
+  y: number;
+  coreRadius: number;
+  outerRadius: number;
+  lockAge: number;
+  timeToImpact?: number;
+}
+
 export interface SteeringInput {
   steerTarget: { x: number; y: number } | null;
   steerDir: { x: number; y: number } | null;
   boost?: boolean;
   autoTarget?: { x: number; y: number } | null;
+  orbitalAvoid?: ReadonlyArray<OrbitalAvoidThreat> | null;
 }
 
 export interface BossEntranceState {
@@ -93,6 +104,22 @@ export interface BossEntranceState {
   elapsed: number;
   duration: number;
 }
+
+export interface ActiveShieldDome {
+  readonly segmentId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly tier: CoreTier;
+  readonly radius: number;
+  readonly maxHp: number;
+  readonly maxTimer: number;
+  hp: number;
+  timer: number;
+  hitTimer: number;
+  hitAngle: number;
+}
+
+export type PersonalShieldSource = 'green' | 'purple' | 'forge';
 
 export interface SerpentSegment {
   id: number;
@@ -106,9 +133,16 @@ export interface SerpentSegment {
   hp: number;
   maxHp: number;
   shieldHp: number;
-  blueShieldCapacity?: number;
+  shieldSource?: PersonalShieldSource;
+  dome?: ActiveShieldDome;
+  orbitalOverloadTimer?: number;
+  regenTimer?: number;
+  regenPool?: number;
   railShots?: number;
   shieldTimer: number;
+  /** Remaining directional shield-impact ripple flash (0.28s) and world impact angle */
+  shieldHitTimer?: number;
+  shieldHitAngle?: number;
   fireCooldown: number;
   recoil: number;
   mergeFlash: number;
@@ -116,6 +150,10 @@ export interface SerpentSegment {
   hurtFlash: number;
   /** Per-segment 0.9s repair cooldown shared across all green repair pods */
   repairLock?: number;
+  /** Remaining seconds of specialist-inflicted Heal Suppression (-55% / -65% heal received) */
+  healSuppressTimer?: number;
+  /** Remaining seconds of Green Repair Overload (-50% outgoing heal when an unshielded Green pod takes specialist hit) */
+  repairOverloadTimer?: number;
   /** Remaining duration while focused by a D5+ Prism Command Tank mark */
   markedTimer?: number;
   /** Cooldown preventing immediate re-marking of the same segment (6s) */
@@ -249,6 +287,49 @@ export interface DangerZone {
   sourceEnemyId?: number;
 }
 
+export interface OrbitalStrike {
+  id: number;
+  phase: 'detecting' | 'tracking' | 'calibrating' | 'locked' | 'implosion' | 'firing';
+  x: number;
+  y: number;
+  startX: number;
+  startY: number;
+  targetX: number;
+  targetY: number;
+  calibrateStep: number;
+  salvoId: number;
+  salvoCount: number;
+  salvoIndex: number;
+  coreRadius: number;
+  outerRadius: number;
+  elapsed: number;
+  /** Early-warning detection + suspense breath lead-in before ground reticles appear (s) */
+  detectDuration?: number;
+  trackDuration: number;
+  calibrateDuration: number;
+  lockDuration: number;
+  implosionDuration: number;
+  fireDuration: number;
+  /** Whether live ground coordinates have been acquired once `elapsed >= 0` */
+  acquired?: boolean;
+  forcedTarget?: boolean;
+  acquireNotified?: boolean;
+  calibrateNotifiedStep?: number;
+  lockedNotified?: boolean;
+  implosionNotified?: boolean;
+  impacted: boolean;
+  theme: ThemeId;
+  /** Accumulated target drift (px) during `tracking`, capped <= 100px before calibrating hard-lock */
+  trackDriftPx?: number;
+  /** Independent visual fire elapsed clock (advances cleanly even during hitstop so beam never stalls dark!) */
+  fireVisualSec?: number;
+  /** Unscaled real-time presentation clocks so 0.18x drag slow-mo never stretches large warning banners */
+  uiDetectSec?: number;
+  uiAcquireSec?: number;
+  /** True for the first single OR first barrage encounter in a run (tracked independently) */
+  isFirstEncounter?: boolean;
+}
+
 export interface AmbientCarrier {
   id: number;
   kind: 'heavy' | 'light';
@@ -269,7 +350,9 @@ export interface GroundDecal {
   y: number;
   radius: number;
   angle: number;
-  kind: 'crater' | 'scorch';
+  kind: 'crater' | 'scorch' | 'orbital_crater';
+  createdAtSec?: number;
+  theme?: ThemeId;
 }
 
 export interface WreckageChunk {
@@ -363,6 +446,8 @@ export interface Enemy {
   hitFlash: number;
   slowTimer: number;
   vulnerableTimer?: number;
+  arcVulnerableTimer?: number;
+  arcSlowTimer?: number;
   thermiteBurst?: number;
   burnTimer: number;
   burnDps: number;
@@ -435,6 +520,9 @@ export interface Projectile {
   denseVolley?: boolean;
   /** True for swarm air-wing strafe shots (counted against dedicated 12-bullet swarm cap) */
   swarmAirShot?: boolean;
+  /** True for specialist attacks (Prism Tank, Heavy Mech missiles) that inflict Heal Suppression on unshielded targets */
+  suppressesHeal?: boolean;
+  shieldBreak?: number;
   structureMult?: number;
   arcDamage?: number;
   burnDps?: number;
@@ -452,6 +540,7 @@ export interface Projectile {
 }
 
 export interface BeamFx {
+  arc?: boolean;
   emp?: boolean;
   playerLaser?: boolean;
   id: number;
@@ -466,7 +555,7 @@ export interface BeamFx {
 }
 
 export interface VfxBurst {
-  effect?: 'acid' | 'poi';
+  effect?: 'acid' | 'overload' | 'poi' | 'shield_hit' | 'shield_shatter';
   id: number;
   kind: 'explosion' | 'merge' | 'rubble' | 'heal' | 'shield' | 'shockwave' | 'floating_text';
   x: number;
@@ -516,8 +605,14 @@ export interface CoreEventMap {
   'run:started': { seed: number };
   'run:gameover': { score: number; district: number };
   'district:cleared': { district: number; score: number };
-  'boss:spawned': { district: number; bossId: number; name: string; archetype?: BossArchetype; tier?: BossTier };
-  'boss:dying': { district: number; bossId: number; archetype?: BossArchetype; x: number; y: number };
+  'boss:spawned': { district: number; bossId: number; name: string; archetype?: BossArchetype; tier?: BossTier; fleetCount?: number; fleetLabel?: string };
+  'boss:dying': { district: number; bossId: number; archetype?: BossArchetype; x: number; y: number; remainingBosses?: number; totalBosses?: number };
+  'orbital:lock': { x: number; y: number; theme: ThemeId; totalTelegraphSec: number; salvoId?: number; salvoCount?: number; salvoIndex?: number; isBarrage?: boolean };
+  'orbital:acquire': { x: number; y: number; theme: ThemeId; salvoId?: number; salvoCount?: number; isBarrage?: boolean };
+  'orbital:calibrate': { x: number; y: number; theme: ThemeId; step: number; salvoId?: number; salvoIndex?: number; salvoCount: number };
+  'orbital:implosion': { x: number; y: number; theme: ThemeId; duration: number; salvoId?: number; salvoIndex?: number; salvoCount?: number };
+  'orbital:impact': { x: number; y: number; theme: ThemeId; salvoId?: number; salvoIndex?: number; salvoCount?: number; distanceToHead?: number; coreDestroyed: number; shieldBlocked: number; headKilled: boolean; headBlocked: boolean };
+  'orbital:shield_block': { x: number; y: number; isHead: boolean; overloaded?: boolean };
   'boss:part_destroyed': { bossId: number; part: BossPartKey; x: number; y: number };
   'boss:enraged': { district: number; bossId: number };
   'elite:spawned': { kind: 'heavy_mech' | 'prism_tank'; name: string; x: number; y: number };
@@ -528,10 +623,14 @@ export interface CoreEventMap {
   'core:mixed': { chainDepth?: number; segmentId?: number; color: CoreColor; tier: CoreTier; sources?: [PrimaryColor, PrimaryColor]; x: number; y: number; participants?: RitualParticipant[] };
   'core:mix_unlocked': { district: number };
   'segment:destroyed': { id: number; index: number; x: number; y: number; color?: CoreColor; tier?: CoreTier };
+  'segment:severed': { frontId: number; backId?: number; x: number; y: number; lostCount: number; fromOrbital?: boolean };
+  'segment:magnet_pull': { x: number; y: number; lostCount: number };
+  'segment:reconnected': { x: number; y: number; lostCount: number };
   'serpent:collapsing': { x: number; y: number };
   'enemy:dismantled': { kind: EnemyKind; scale: 'small' | 'medium' | 'boss'; x: number; y: number };
   'loot:collected': { kind: LootPickup['kind']; value: number; x: number; y: number };
   'segment:ejected': { id: number; color: CoreColor; tier: CoreTier; x: number; y: number };
+  'segment:regenerating': { x: number; y: number };
   'segment:healed': { id: number; amount: number; hp: number };
   'head:breath': { x: number; y: number; angle: number };
   'weapon:fired': { segmentId: number; color: CoreColor; kind: Projectile['kind']; x: number; y: number };
@@ -547,9 +646,9 @@ export interface CoreEventMap {
   'raid:air_wing': { count: number; source: 'district' | 'carrier'; x: number; y: number };
   'enemy:beam_charge': { enemyId: number; x: number; y: number };
   'enemy:boom_lock': { enemyId: number; x: number; y: number };
-  'segment:shield_break': { id: number; x: number; y: number; blueCapacity?: number };
+  'segment:shield_break': { id: number; x: number; y: number; blueCapacity?: number; radius?: number };
   'serpent:milestone': { length: number };
-  'biome:pulse': { theme: ThemeId; kind: 'thermal' | 'boost' | 'bio_shield'; x: number; y: number };
+  'biome:pulse': { theme: ThemeId; kind: 'thermal' | 'boost' | 'bio_pulse'; x: number; y: number };
   'control:changed': { mode: ControlMode };
   'theme:changed': { theme: ThemeId; trial: boolean };
   'upgrade:purchased': { key: UpgradeKey; level: number; cost: number };

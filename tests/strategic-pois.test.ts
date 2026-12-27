@@ -1,4 +1,3 @@
-import { SeededRng } from '@rgc/game-kit/core';
 import { describe, expect, it } from 'vitest';
 import { GameEngine } from '../src/core/GameEngine';
 import { poiRewards } from '../src/core/data/coreRewards';
@@ -28,15 +27,12 @@ describe('strategic lots', () => {
       const c = e.combat;
       const seed = 1200 + d;
       c.reset(d, {}, seed, theme);
-      const rng = new SeededRng((seed ^ (d * 9187)) >>> 0);
+      const layout = c.buildings.map(b => [b.kind, b.seed, b.w, b.h]);
       expect(c.buildings).toHaveLength(72);
       const pois = c.buildings.filter(b => b.poi);
       expect(pois.filter(b => b.poi === 'core_vault')).toHaveLength(d < 4 ? 1 : d < 13 ? 2 : 3);
       expect(pois.filter(b => b.poi === 'prism_spire')).toHaveLength(d < 4 ? 0 : d < 25 ? 1 : 2);
       c.buildings.forEach((b, i) => {
-        const roll = rng.next();
-        expect(b.kind).toBe(roll < 0.5 ? 'tower' : roll < 0.7 ? 'factory' : roll < 0.84 ? 'command' : 'reactor');
-        expect(b.seed).toBe(Math.floor(rng.next() * 99999));
         expect([b.x, b.y]).toEqual([c.layout.lots[i].x, c.layout.lots[i].y]);
         if (!b.poi) return;
         expect(b.kind).not.toBe('reactor');
@@ -45,6 +41,7 @@ describe('strategic lots', () => {
         for (const other of pois) if (other !== b) expect(Math.hypot(b.x - other.x, b.y - other.y)).toBeGreaterThanOrEqual(550);
       });
       c.reset(d, {}, seed, theme);
+      expect(c.buildings.map(b => [b.kind, b.seed, b.w, b.h])).toEqual(layout);
       expect(c.buildings.filter(b => b.poi).map(b => b.id)).toEqual(pois.map(b => b.id));
     }
     const reactor = e.combat.buildings.find(b => b.kind === 'reactor')!;
@@ -83,8 +80,8 @@ describe('strategic lots', () => {
     expect(s.headCoreHp).toBeCloseTo(10 + 0.1 * s.headCoreMaxHp);
     expect(s.segments[0].hp).toBeCloseTo(10 + 0.1 * s.segments[0].maxHp);
     const rewards = e.airdrops.filter(d => d.source === 'vault');
-    expect([2, 3]).toContain(rewards.length);
-    for (const d of rewards) expect(['red', 'yellow', 'blue']).toContain(d.color);
+    expect([2, 3, 4]).toContain(rewards.length);
+    for (const d of rewards) expect(['red', 'yellow', 'blue', 'shield']).toContain(d.color);
   });
 
   it('respects the guard cap, activates spires at 320px and drops a mixed gold core exactly once', () => {
@@ -102,23 +99,28 @@ describe('strategic lots', () => {
     c.damageBuilding(b.id, b.maxHp);
     c.damageBuilding(b.id, b.maxHp);
     const rewards = e.airdrops.filter(d => d.source === 'spire');
-    expect(rewards).toHaveLength(1);
+    expect([1, 2]).toContain(rewards.length);
     expect(rewards[0].tier).toBe(2);
     expect(['purple', 'green', 'orange']).toContain(rewards[0].color);
+    if (rewards[1]) expect(rewards[1]).toMatchObject({ color: 'shield', tier: 2 });
   });
 
-  it('applies independent bonus and upgrade thresholds, including D7 and D13', () => {
+  it('applies independent bonus and upgrade thresholds, including D7, D9 and D13', () => {
     const rng = (v: number) => ({ next: () => v });
     const vault = (d: number, roll: number) => poiRewards('core_vault', d, rng(roll)).cores.map(c => c.tier);
-    expect(vault(1, 0.25)).toEqual([1, 1]);
-    expect(vault(1, 0.1)).toEqual([1, 1, 1]);
-    expect(vault(1, 0.099)).toEqual([2, 1, 1]);
-    expect(vault(12, 0.14)).toEqual([1, 1, 1]);
-    expect(vault(13, 0.14)).toEqual([2, 1, 1]);
-    expect(vault(13, 0.15)).toEqual([1, 1, 1]);
+    expect(vault(1, 0.35)).toEqual([1, 1]);
+    expect(vault(1, 0.25)).toEqual([1, 1, 1]);
+    expect(vault(1, 0.1)).toEqual([1, 1, 1, 1]);
+    expect(vault(1, 0.099)).toEqual([2, 1, 1, 1]);
+    expect(vault(9, 0.19)).toEqual([1, 1, 1, 2]);
+    expect(vault(12, 0.21)).toEqual([1, 1, 1, 1]);
+    expect(vault(13, 0.14)).toEqual([2, 1, 1, 2]);
+    expect(vault(13, 0.21)).toEqual([1, 1, 1, 1]);
     expect(poiRewards('prism_spire', 6, rng(0)).overdrive).toBe(false);
     expect(poiRewards('prism_spire', 7, rng(0.249)).overdrive).toBe(true);
     expect(poiRewards('prism_spire', 7, rng(0.25)).overdrive).toBe(false);
+    expect(poiRewards('prism_spire', 7, rng(0.14)).cores).toHaveLength(2);
+    expect(poiRewards('prism_spire', 7, rng(0.15)).cores).toHaveLength(1);
   });
 
   it('routes spire overdrive through events, refreshes to 8s and speeds up guns only', () => {
@@ -146,7 +148,7 @@ describe('strategic lots', () => {
     e.combat.spawnEnemy('tank', s.headX + 130, s.headY + 100, s);
     step(e);
     for (const seg of s.segments) {
-      const support = seg.color === 'blue' || seg.color === 'green';
+      const support = seg.color === 'shield' || seg.color === 'green';
       expect(seg.fireCooldown).toBeCloseTo(getWeaponSpec(seg.color, seg.tier).cooldown / (support ? 1 : 1.35));
     }
     s.update(8);

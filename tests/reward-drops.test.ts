@@ -112,12 +112,16 @@ describe('dual-pool drops', () => {
     const rng = new SeededRng(231);
     for (let d = 1; d <= 100; d++) {
       const cores = bossCoreShower(d, rng);
+      const expectedShieldTier = d >= 12 || (d >= 6 && d % 2 === 0) ? 2 : 1;
+      expect(cores.pop()).toEqual({ color: 'shield', tier: expectedShieldTier });
       expect(cores).toHaveLength(d < 4 ? 3 : d < 7 ? 4 : d < 10 ? 5 : 6);
       expect(cores.map(c => c.tier)).toEqual([1, 1, 2, 2, 2, 2].slice(0, cores.length));
       for (const c of cores.slice(0, 4)) expect(['red', 'blue', 'yellow']).toContain(c.color);
       for (const c of cores.slice(4)) expect(['orange', 'green', 'purple']).toContain(c.color);
       if (d >= 10) expect(cores[4].color).not.toBe(cores[5].color);
     }
+    // Odd D7 with an active ★2 shield pair upgrades the Boss shield reward to ★2!
+    expect(bossCoreShower(7, rng, true, true).at(-1)).toEqual({ color: 'shield', tier: 2 });
   });
 
   it('issues one batch only at dismantle completion across pause, revive and district reset', () => {
@@ -134,7 +138,7 @@ describe('dual-pool drops', () => {
     advance(e, 140);
     expect(e.district).toBe(2);
     expect(e.airdrops.filter(d => d.rewardBatchId === 'keep')).toHaveLength(6);
-    expect([...e.airdrops, ...e.rewardQueue].filter(d => d.source === 'boss')).toHaveLength(3);
+    expect([...e.airdrops, ...e.rewardQueue].filter(d => d.source === 'boss')).toHaveLength(4);
   });
 
   it('orders ultimate, chain, injured and ordinary triples, and requires opt-in for mixing', () => {

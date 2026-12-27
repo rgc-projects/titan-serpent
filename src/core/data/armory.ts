@@ -23,18 +23,19 @@ export interface ArmorySave {
   adDiscountSlot?: number;
   adDiscountPack?: boolean;
   freeRolls?: number;
+  shieldPity?: number;
 }
 
 export const START_CHAIN: SegmentSeed[] = [
-  { color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'orange', tier: 1 },
-  { color: 'green', tier: 1 }, { color: 'blue', tier: 1 },
+  { color: 'shield', tier: 1 }, { color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'orange', tier: 1 },
+  { color: 'green', tier: 1 },
 ];
-const ALL_COLORS: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple'];
+const ALL_COLORS: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield'];
 const PRIMARY_COLORS: readonly CoreColor[] = ['red', 'yellow', 'blue'];
 const PATTERNS: Record<ArmoryTemplate, CoreColor[]> = {
-  vanguard: ['blue', 'green', 'red', 'orange', 'yellow', 'green', 'blue', 'purple'],
-  firepower: ['red', 'orange', 'yellow', 'purple', 'green', 'red', 'orange', 'yellow', 'orange'],
-  balanced: ['red', 'green', 'blue', 'orange', 'yellow', 'green', 'blue', 'purple'],
+  vanguard: ['shield', 'green', 'red', 'orange', 'yellow', 'green', 'blue', 'purple'],
+  firepower: ['shield', 'red', 'orange', 'yellow', 'purple', 'green', 'red', 'orange', 'yellow', 'orange'],
+  balanced: ['shield', 'red', 'green', 'blue', 'orange', 'yellow', 'green', 'blue', 'purple'],
 };
 
 /** 8 expansion tiers of +5 slots each: 10->15->20->25->30->35->40->45->50 */
@@ -82,7 +83,7 @@ export function getCoreSellValue(color: CoreColor, tier: CoreTier): number {
 }
 
 export function isSupport(color: CoreColor): boolean {
-  return color === 'blue' || color === 'green';
+  return color === 'shield' || color === 'green';
 }
 
 export function generateArmoryTemplate(id: ArmoryTemplate, count: number, purpleUnlocked: boolean, reinforcedSlots: ReinforcedSlots): SegmentSeed[] {
@@ -146,6 +147,7 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
     reinforcedSlots: a.reinforcedSlots === 1 || a.reinforcedSlots === 2 ? a.reinforcedSlots : 0,
     dailyAdDate: isAdDate(a.dailyAdDate) ? a.dailyAdDate : '',
     slots: [],
+    shieldPity: Number.isInteger(a.shieldPity) ? Math.max(0, Math.min(10, a.shieldPity!)) : 0,
     pendingCore: isValidSegmentSeed(a.pendingCore) ? { color: a.pendingCore.color, tier: a.pendingCore.tier } : null,
     freeRolls: typeof a.freeRolls === 'number' && Number.isFinite(a.freeRolls) ? Math.max(0, Math.min(20, Math.floor(a.freeRolls))) : 0,
   };

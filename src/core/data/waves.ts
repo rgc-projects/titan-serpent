@@ -1,4 +1,4 @@
-import type { BossArchetype, BossTier, ThemeId, UpgradeKey } from '../types';
+import type { BossArchetype, BossTier, DifficultyTierId, ThemeId, UpgradeKey } from '../types';
 import { getDifficultyConfig } from './difficulty';
 import { getBossArchetypeForDistrict } from './enemies';
 import { BOSS_NAMES } from './factions';
@@ -25,9 +25,13 @@ export interface DistrictConfig {
   minPreBossSec: number;
 }
 
-export function getDistrictConfig(district: number, theme: ThemeId = 'industrial'): DistrictConfig {
+export function getDistrictConfig(
+  district: number,
+  theme: ThemeId = 'industrial',
+  tier: DifficultyTierId = 'easy',
+): DistrictConfig {
   const safe = Math.max(1, Math.floor(district));
-  const diff = getDifficultyConfig(safe);
+  const diff = getDifficultyConfig(safe, tier);
   const bossArchetype = getBossArchetypeForDistrict(safe, theme);
   return {
     district: safe,

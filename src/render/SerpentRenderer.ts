@@ -1,43 +1,26 @@
+import { POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR, getPodSpriteKey, getTurretSpriteKey } from '../core/data/coreSprites';
 import { SERPENTS } from '../core/data/serpents';
 import { getThemeProfile } from '../core/data/themes';
 import type { GameEngine } from '../core/GameEngine';
 import type { CoreColor, CoreRitualFx, SerpentSegment, ThemeId } from '../core/types';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
+import { SegmentBreakAnimator } from './SegmentBreakAnimator';
 
 export const CORE_PALETTE: Record<CoreColor, { main: string; light: string; dark: string; rim: string }> = {
   red: { main: '#eb454b', light: '#ff9692', dark: '#941b25', rim: '#ffd1cc' },
   yellow: { main: '#ffd039', light: '#fff2a6', dark: '#a86b08', rim: '#fff9d8' },
+  shield: { main: '#27cbeb', light: '#a0f7ff', dark: '#13558a', rim: '#dcffff' },
   blue: { main: '#388cf5', light: '#99e2ff', dark: '#1a4594', rim: '#d9f6ff' },
   orange: { main: '#ff812d', light: '#ffc985', dark: '#a63a0c', rim: '#ffebd1' },
   green: { main: '#35cb7e', light: '#9ff5c4', dark: '#166e43', rim: '#defce9' },
   purple: { main: '#a764f5', light: '#dfc2ff', dark: '#542194', rim: '#f1e3ff' },
 };
 
-export const POD_SPRITE_BY_COLOR: Record<CoreColor, SpriteKey> = {
-  red: 'hd_pod_red',
-  yellow: 'hd_pod_yellow',
-  blue: 'hd_pod_blue_shield',
-  orange: 'hd_pod_orange',
-  green: 'hd_pod_green_repair',
-  purple: 'hd_pod_purple',
-};
+export { POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR, getPodSpriteKey, getTurretSpriteKey };
 
-export const TURRET_SPRITE_BY_COLOR: Partial<Record<CoreColor, SpriteKey>> = {
-  red: 'hd_turret_red',
-  yellow: 'hd_turret_yellow',
-  orange: 'hd_turret_orange',
-  purple: 'hd_turret_purple',
-};
-
-export function getPodSpriteKey(skin: ThemeId, color: CoreColor): SpriteKey {
-  if (skin === 'industrial') return POD_SPRITE_BY_COLOR[color];
-  return `hd_pod_${skin}_${color}` as SpriteKey;
-}
-
-export function getTurretSpriteKey(skin: ThemeId, color: CoreColor): SpriteKey | undefined {
-  if (!TURRET_SPRITE_BY_COLOR[color]) return undefined;
-  if (skin === 'industrial') return TURRET_SPRITE_BY_COLOR[color];
-  return `hd_turret_${skin}_${color}` as SpriteKey;
+// Collar centers in the transparent 160px arc-turret cutouts, measured from the left.
+export function turretPivot(skin: ThemeId, color: CoreColor, fallback: number) {
+  return color !== 'blue' ? fallback : skin === 'cyber' ? 0.5 : skin === 'alien' ? 0.25 : 0.27;
 }
 
 const HEAD_SPRITE_BY_THEME: Record<ThemeId, SpriteKey> = {
@@ -59,6 +42,7 @@ export function headBarColor(engine: GameEngine): string {
 export class SerpentRenderer {
   private skin: ThemeId = 'industrial';
   private bounds!: GameEngine['visibleWorldRect'];
+  private readonly breakAnim = new SegmentBreakAnimator();
 
   private visible({ x, y }: { x: number; y: number }): boolean {
     const b = this.bounds;
@@ -73,11 +57,47 @@ export class SerpentRenderer {
     const themeId = this.skin = engine.activeSerpent;
     const theme = getThemeProfile(themeId);
     const segs = serpent.segments;
-    const tail = serpent.getTailNodes();
+    this.breakAnim.update(engine, nowSec);
+
+    const offsets = this.breakAnim.computeVisualOffsets(segs);
+    const visualPos = new Map<number, { x: number; y: number; angle: number }>();
+    let renderSegs: readonly SerpentSegment[] = segs;
+    let tail = serpent.getTailNodes();
+    if (offsets) {
+      const shifted: SerpentSegment[] = [];
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        const off = offsets[i];
+        if (Math.abs(off) > 0.2) {
+          const baseDist = serpent.getSegmentSpineDistance(seg.id);
+          if (baseDist !== undefined) {
+            const pose = serpent.sampleSpine(Math.max(serpent.headRadius + 8, baseDist + off));
+            visualPos.set(seg.id, { x: pose.x, y: pose.y, angle: pose.angle });
+            shifted.push({ ...seg, x: pose.x, y: pose.y, angle: pose.angle });
+            continue;
+          }
+        }
+        visualPos.set(seg.id, { x: seg.x, y: seg.y, angle: seg.angle });
+        shifted.push(seg);
+      }
+      renderSegs = shifted;
+      const lastOff = offsets[offsets.length - 1] ?? 0;
+      if (Math.abs(lastOff) > 0.5 && segs.length > 0) {
+        const lastBase = serpent.getSegmentSpineDistance(segs[segs.length - 1].id);
+        if (lastBase !== undefined) {
+          const tailBaseDist = lastBase + segs[segs.length - 1].radius + lastOff;
+          tail = tail.map((node, idx) => {
+            const extra = [12, 29, 47][idx] ?? 47;
+            const pose = serpent.sampleSpine(Math.max(serpent.headRadius + 12, tailBaseDist + extra));
+            return { ...node, x: pose.x, y: pose.y, angle: pose.angle };
+          });
+        }
+      }
+    }
 
     const parting = serpent.getPartingState();
-    this.drawGroundShadows(serpent.headX, serpent.headY, serpent.headRadius, segs, tail);
-    this.drawSpineLinks(serpent.headX, serpent.headY, segs, tail, theme.palette.visor, serpent.isBoosting, parting.gapIndex, parting.openPx, nowSec);
+    this.drawGroundShadows(serpent.headX, serpent.headY, serpent.headRadius, renderSegs, tail);
+    this.drawSpineLinks(serpent.headX, serpent.headY, renderSegs, tail, theme.palette.visor, serpent.isBoosting, parting.gapIndex, parting.openPx, nowSec);
     this.drawArticulatedTail(tail, serpent.isBoosting);
 
     const pendingBySeg = new Map<number, CoreRitualFx>();
@@ -85,12 +105,15 @@ export class SerpentRenderer {
       if (!r.burstFired && r.elapsed >= r.delay) pendingBySeg.set(r.targetSegmentId, r);
     }
 
-    for (let i = segs.length - 1; i >= 0; i -= 1) {
-      if (!this.visible(segs[i])) continue;
-      this.drawPowercoreSegment(segs[i], nowSec, pendingBySeg.get(segs[i].id));
+    for (let i = renderSegs.length - 1; i >= 0; i -= 1) {
+      if (!this.visible(renderSegs[i])) continue;
+      this.drawPowercoreSegment(renderSegs[i], nowSec, pendingBySeg.get(renderSegs[i].id));
     }
 
     this.drawSerpentHead(engine, themeId, theme.palette, nowSec);
+    if (this.breakAnim.hasActiveBreaks()) {
+      this.breakAnim.renderOverlay(this.ctx, engine, visualPos, nowSec);
+    }
   }
 
   private drawGroundShadows(
@@ -146,6 +169,7 @@ export class SerpentRenderer {
       const b = chain[i];
       if (!this.visible(a) && !this.visible(b)) continue;
       const isTailLink = i > segs.length;
+      if (!isTailLink && this.breakAnim.isSeveredLink(i, segs)) continue;
       const ang = Math.atan2(b.y - a.y, b.x - a.x);
       // Exposed telescoping chrome hydraulic rail when this spine joint parts open for docking!
       const isPartedJoint = !isTailLink && partingGapIndex === (i - 1) && partingOpenPx > 6;
@@ -428,7 +452,7 @@ export class SerpentRenderer {
       ctx.stroke();
     }
 
-    // 2. Independently Rotating Bespoke HD Weapon Turret (Offensive roles only; Blue/Green are dedicated support pods!)
+    // 2. Independently Rotating Bespoke HD Weapon Turret (Offensive roles only; Shield/Green are dedicated support pods!)
     const turretKey = getTurretSpriteKey(this.skin, seg.color);
     if (turretKey) {
       const turretSprite = spriteRegistry.get(turretKey) ?? spriteRegistry.get(TURRET_SPRITE_BY_COLOR[seg.color]!);
@@ -440,7 +464,8 @@ export class SerpentRenderer {
         const th = r * (this.skin === 'industrial' ? (seg.color === 'purple' ? 1.56 : 2.15) : 1.98);
         const tw = th * aspect;
         // Anchor turret collar at segment center so barrels extend cleanly forward (+X)!
-        const offsetX = this.skin === 'industrial' && seg.color === 'purple' ? -tw * 0.28 : -tw * 0.38;
+        const pivot = this.skin === 'industrial' && seg.color === 'purple' ? 0.28 : 0.38;
+        const offsetX = -tw * turretPivot(this.skin, seg.color, pivot);
         ctx.drawImage(turretSprite, offsetX - kick, -th / 2, tw, th);
       }
       ctx.restore();
@@ -503,6 +528,53 @@ export class SerpentRenderer {
       ctx.restore();
     }
 
+    // 5B. Specialist Heal-Suppression debuff ring (purple fractured hazard halo)
+    if (seg.healSuppressTimer && seg.healSuppressTimer > 0) {
+      ctx.save();
+      ctx.rotate(-nowSec * 2.4);
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 2.8;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.arc(0, 0, r + 5.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // 5C. Green Repair Overload spark ring (amber jagged discharge on overloaded green module)
+    if (seg.color === 'green' && seg.repairOverloadTimer && seg.repairOverloadTimer > 0) {
+      ctx.save();
+      ctx.rotate(nowSec * 5.2);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath(); ctx.arc(0, 0, r + 9.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (seg.color === 'shield' && seg.orbitalOverloadTimer) {
+      ctx.save();
+      ctx.rotate(nowSec * 2 + seg.id);
+      ctx.strokeStyle = '#b5f7ff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < 3; i++) {
+        const k = r + 3 * Math.sin(nowSec * 25 + i);
+        ctx.moveTo(k * 0.65, -7); ctx.lineTo(k + 4, -3);
+        ctx.lineTo(k - 2, 1); ctx.lineTo(k + 7, 8);
+        ctx.rotate(2 * Math.PI / 3);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (seg.shieldSource === 'forge' && seg.shieldTimer > 0 && seg.shieldHp > 0) {
+      ctx.save();
+      ctx.scale(1 / scaleX, 1 / scaleY);
+      const tone = '#ffd474';
+      this.personalShield(r + 9, tone, nowSec, seg.shieldHitTimer, seg.shieldHitAngle);
+      ctx.restore();
+    }
+
     // 6. Compact HP bar when damaged or shielded
     if (hpRatio < 0.7) {
       const bw = r * 1.55;
@@ -517,6 +589,28 @@ export class SerpentRenderer {
       }
     }
 
+    ctx.restore();
+  }
+
+  private personalShield(radius: number, tone: string, time: number, flash = 0, angle = 0) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    // Soft translucent glass highlight arcs (primary volumetric glow comes from GlowBatchRenderer.lightShield!)
+    ctx.strokeStyle = tone;
+    ctx.globalAlpha = 0.34;
+    ctx.lineWidth = 1.6;
+    for (let i = 0; i < 2; i += 1) {
+      const a = time * 0.9 + i * Math.PI;
+      ctx.beginPath(); ctx.arc(0, 0, radius - 0.5, a, a + 0.65); ctx.stroke();
+    }
+    if (flash > 0) {
+      ctx.globalAlpha = Math.min(1, flash / 0.28);
+      ctx.strokeStyle = '#efffff';
+      ctx.lineWidth = 3.6;
+      ctx.beginPath(); ctx.arc(0, 0, radius, angle - 0.72, angle + 0.72); ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -590,11 +684,16 @@ export class SerpentRenderer {
       ctx.restore();
     }
     if (serpent.headShieldTimer > 0 && serpent.headShieldHp > 0) {
-      const ring = spriteRegistry.get('shield_ring');
+      this.personalShield(r + 12, '#4bffae', nowSec, serpent.headShieldHitTimer, serpent.headShieldHitAngle);
+    }
+    if (serpent.headHealSuppressTimer > 0) {
       ctx.save();
-      ctx.rotate(-nowSec * 1.6);
-      ctx.globalAlpha = 0.8;
-      if (ring) ctx.drawImage(ring, -r * 1.48, -r * 1.48, r * 2.96, r * 2.96);
+      ctx.rotate(-nowSec * 2.6);
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 3.2;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath(); ctx.arc(0, 0, r + 10, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
       ctx.restore();
     }
 

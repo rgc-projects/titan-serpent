@@ -25,15 +25,15 @@ describe('structural survival', () => {
       expect(s.headBaseHp).toBe(Math.round(180 + 360 * (1 - Math.exp(-mass / 36))));
       expect(s.headCoreHp / s.headCoreMaxHp).toBeCloseTo(0.001, 12);
     };
-    s.insertCore(0, 'red', 1);
+    s.insertCore(1, 'red', 1);
     check(5);
-    s.insertCore(0, 'yellow', 2);
+    s.insertCore(1, 'yellow', 2);
     check(5);
     s.insertCore(0, 'green', 3);
     check(9);
     s.detachSegment(0);
     check(9);
-    const first = s.segments[0];
+    const first = s.segments[1];
     first.hp = 1;
     s.damageSegment(first.id, 5);
     check(7);

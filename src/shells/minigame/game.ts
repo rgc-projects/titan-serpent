@@ -106,18 +106,37 @@ async function bootstrapMiniGame(): Promise<void> {
   const bootStartMs = Date.now();
   const showToast = (text: string): void => { toast = text; toastTimer = 2.2; };
 
-  const persist = (bank = false, reason: 'gameover' | 'exit' = 'gameover'): void => {
+  const persist = (bank = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): void => {
     engine.applyToSave(save, bank, reason);
     localStore.save(save);
-    void cloudSync.push();
+    if (reason !== 'checkpoint') void cloudSync.push();
+  };
+  let lastAutoSaveAt = Date.now();
+  const checkpointPersist = (force = false): void => {
+    if (engine.phase !== 'playing' && engine.phase !== 'paused') return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastAutoSaveAt < 2000) return;
+    lastAutoSaveAt = nowMs;
+    persist(true, 'checkpoint');
   };
   const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
     if (save.settings.vibration) sdk.platform.vibrate(level);
   };
+  engine.events.on('run:started', () => {
+    checkpointPersist(true);
+  });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
   });
-  engine.events.on('core:merged', () => triggerVibrate('medium'));
+  engine.events.on('district:cleared', () => {
+    checkpointPersist(true);
+    void cloudSync.push();
+  });
+  engine.events.on('core:merged', () => {
+    triggerVibrate('medium');
+    checkpointPersist(false);
+  });
+  engine.events.on('core:mixed', () => checkpointPersist(false));
   engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
 
   const handleHide = (): void => {
@@ -127,8 +146,8 @@ async function bootstrapMiniGame(): Promise<void> {
     dragging = steering = false;
     if (engine.phase === 'playing') {
       engine.phase = 'paused';
-      persist(false);
     }
+    checkpointPersist(true);
   };
   const handleShow = (): void => {
     sound.resume();
@@ -177,10 +196,24 @@ async function bootstrapMiniGame(): Promise<void> {
       }
       return;
     }
+    if (action === 'resume_saved_run') {
+      if (save.activeRun && engine.resumeRun(save.activeRun)) {
+        modal = 'none';
+        checkpointPersist(true);
+        showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
+      }
+      return;
+    }
+    if (action === 'discard_saved_run') {
+      save.activeRun = null;
+      localStore.save(save);
+      showToast('已清除断点战局（已赚金币与最高战区已保留）');
+      return;
+    }
     if (action === 'reset_easy_only') {
       engine.armory.selectSector(1);
       persist(false);
-      showToast('✓ 已切回简单难度（第1区起步）');
+      showToast('✓ 已切回简单难度（1.0× 敌军）');
       return;
     }
     if (action.startsWith('select_sector:')) {
@@ -192,17 +225,33 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.armory.selectSector(sec);
       modal = 'none';
       persist(false);
-      if (sec >= 10) showToast('☠ 已切换至地狱难度（第10区起步），极高危险！');
-      else if (sec >= 7) showToast('⚠ 已切换至困难难度（第7区起步），敌军火力大幅强化！');
-      else if (sec >= 4) showToast('✓ 已切换至普通难度（第4区起步）');
-      else showToast('✓ 已切换至简单难度（第1区起步）');
+      if (sec >= 10) showToast('☠ 已切换：地狱难度');
+      else if (sec >= 7) showToast('⚠ 已切换：困难难度');
+      else if (sec >= 4) showToast('✓ 已切换：普通难度');
+      else showToast('✓ 已切换：简单难度');
       return;
+    }
+    if (action === 'start' && engine.phase === 'title' && save.activeRun) {
+      modal = 'confirm_overwrite_run';
+      return;
+    }
+    if (action === 'confirm_new_run_overwrite' && engine.phase === 'title') {
+      save.activeRun = null;
+      localStore.save(save);
+      if (engine.armory.selectedStartDistrict >= 7) {
+        modal = 'confirm_high_diff';
+        return;
+      }
+      modal = 'none';
+      return armoryAction('start');
     }
     if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
       modal = 'confirm_high_diff';
       return;
     }
     if (((action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') && engine.phase === 'title') || action.startsWith('armory:') || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
+    if (action === 'request_restart') { modal = 'confirm_restart'; return; }
+    if (action === 'confirm_restart_now') { persist(true, 'exit'); modal = 'none'; engine.startRun(); return; }
     if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); }
     else if (action === 'open_themes') modal = 'themes';
     else if (action === 'open_upgrades') modal = 'upgrades';
@@ -241,9 +290,22 @@ async function bootstrapMiniGame(): Promise<void> {
     }
     else if (action === 'toggle_control') { engine.toggleControlMode(); persist(false); }
     else if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); }
-    else if (action === 'pause') engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
+    else if (action === 'pause') {
+      engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
+      if (engine.phase === 'paused') checkpointPersist(true);
+    }
     else if (action === 'resume') engine.phase = 'playing';
-    else if (action === 'home') { persist(true, engine.phase === 'gameover' ? 'gameover' : 'exit'); engine.showTitle(); modal = 'none'; }
+    else if (action === 'home') {
+      if (engine.phase === 'gameover') {
+        persist(true, 'gameover');
+      } else {
+        persist(true, 'checkpoint');
+        void cloudSync.push();
+        showToast('✓ 战局已自动保存，可从主页继续作战');
+      }
+      engine.showTitle();
+      modal = 'none';
+    }
     else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded) engine.reviveWithAd(); }
     else if (action === 'double_coins_ad') {
       const res = await sdk.ads.showRewarded('double_coins');
@@ -331,6 +393,9 @@ async function bootstrapMiniGame(): Promise<void> {
     }
 
     if (toastTimer > 0) { toastTimer = Math.max(0, toastTimer - dt); if (toastTimer === 0) toast = ''; }
+    if (engine.phase === 'playing' && now - lastAutoSaveAt >= 8000) {
+      checkpointPersist(true);
+    }
     if (engine.phase === 'title') {
       engine.updateTitle(dt);
     } else {

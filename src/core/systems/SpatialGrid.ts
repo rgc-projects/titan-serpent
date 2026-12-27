@@ -47,11 +47,11 @@ export class SpatialGrid<T extends Target> {
     return out;
   }
 
-  nearest(x: number, y: number, range: number, skip?: T): T | null {
+  nearest(x: number, y: number, range: number, skip?: T, visited?: Pick<ReadonlySet<T>, 'has'>): T | null {
     let best = -1, bestSq = range * range;
     for (const idx of this.collect(x, y, range)) {
       const item = this.items[idx];
-      if (item.hp <= 0 || item === skip) continue;
+      if (item.hp <= 0 || item === skip || visited?.has(item)) continue;
       const d = (item.x - x) ** 2 + (item.y - y) ** 2;
       // Legacy acquisition favors the later target on a tie.
       if (d < bestSq || (d === bestSq && idx > best)) { best = idx; bestSq = d; }

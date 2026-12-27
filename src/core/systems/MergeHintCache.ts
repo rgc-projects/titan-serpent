@@ -93,7 +93,7 @@ export class MergeHintCache {
       if (step.count === 3) {
         kind = 'upgrade';
         label = `${spec.colorLabel}×3 → ★${step.tier} ${stepName}!`;
-        detail = step.tier === 3 ? '火力 ×10.7 · 终极重甲' : '火力 ×3.2 · 装甲翻倍';
+        detail = step.color === 'shield' ? '穹顶扩张 · 耐久提升' : step.tier === 3 ? '火力 ×10.7 · 终极重甲' : '火力 ×3.2 · 装甲翻倍';
       } else {
         kind = 'mix';
         label = `${spec.recipeText} → ${spec.colorLabel}·${stepName}!`;
@@ -121,7 +121,7 @@ export class MergeHintCache {
     this.checkRules(mix, serpentId);
     const cached = this.recommendations.get(tier);
     if (cached) return cached;
-    const colors: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple'];
+    const colors: CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield'];
     const damagedTriples: CoreColor[] = [];
     const triples: CoreColor[] = [];
     const mixes: CoreColor[] = [];

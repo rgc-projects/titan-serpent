@@ -1,3 +1,4 @@
+import { formationPower } from '../core/systems/ShieldFormation';
 import {
   ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue,
 } from '../core/data/armory';
@@ -8,7 +9,7 @@ import { getWeaponSpec } from '../core/data/weapons';
 import type { GameEngine } from '../core/GameEngine';
 import type { GameSaveV2 } from '../core/save';
 import type { CoreColor, CoreTier, ThemeId } from '../core/types';
-import { CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
+import { CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry } from './SpriteRegistry';
 import type { ArmoryDragState, HitRect, SafeAreaInsets, UiActionId } from './CanvasUiRenderer';
 
@@ -346,7 +347,7 @@ export class ArmoryHangarRenderer {
       ctx.save();
       ctx.rotate(-0.22);
       const tSize = r * (skin === 'industrial' ? 1.65 : 1.76);
-      ctx.drawImage(turret, -tSize * 0.45, -tSize / 2, tSize, tSize);
+      ctx.drawImage(turret, -tSize * turretPivot(skin, color, 0.45), -tSize / 2, tSize, tSize);
       ctx.restore();
     }
 
@@ -1373,10 +1374,12 @@ export class ArmoryHangarRenderer {
       ctx.textAlign = 'left';
       ctx.fillStyle = '#ffffff';
       ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
-      ctx.fillText(`第${host.armorySlot + 1}节 · ${selInfo.name} ★${selected.tier}${selInfo.mutated ? ' [本命]' : ''} · 回收价 ${refund}`, ix, pedY + pedH * 0.40, iw);
+      const resistance = formationPower(a.slots);
+      const protection = resistance === 3 ? '格挡' : resistance === 2 ? '半伤' : '击穿';
+      ctx.fillText(`蛇头天基 P${resistance}·${protection}  |  第${host.armorySlot + 1}节 · ${selInfo.name} ★${selected.tier}${selInfo.mutated ? ' [本命]' : ''} · 回收价 ${refund}`, ix, pedY + pedH * 0.40, iw);
       ctx.fillStyle = '#94a3b8';
       ctx.font = `700 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
-      ctx.fillText(`点下方「抽取星核」获取新核心 · 拖动蛇节可自由重排/合成或向下拖出卖出`, ix, pedY + pedH * 0.73, iw);
+      ctx.fillText(`独立盾核 7% · ${(a.shieldPity ?? 0) >= 10 ? '下抽必出盾核' : '保底进度 ' + (a.shieldPity ?? 0) + '/10'} · 同星三合一，不混色 · 下拖回收`, ix, pedY + pedH * 0.73, iw);
       ctx.restore();
     }
 

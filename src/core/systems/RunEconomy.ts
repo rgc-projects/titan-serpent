@@ -16,6 +16,15 @@ export interface RunSettlement {
   starterGuaranteeAwarded: boolean;
 }
 
+export interface RunEconomySnapshot {
+  committedDistrictBaseCoins: number;
+  bonusLootCoins: number;
+  currentDistrict: number;
+  difficultyCoinMult: number;
+  currentStats: DistrictEconomyStats;
+  settlement: RunSettlement;
+}
+
 export function createDistrictEconomyStats(): DistrictEconomyStats {
   return {
     buildings: 0,
@@ -53,6 +62,7 @@ export class RunEconomy {
   private committedDistrictBaseCoins = 0;
   private bonusLootCoins = 0;
   private currentDistrict = 1;
+  private difficultyCoinMult = 1;
   private currentStats: DistrictEconomyStats = createDistrictEconomyStats();
   settlement: RunSettlement = {
     baseCoinsEarned: 0,
@@ -61,10 +71,11 @@ export class RunEconomy {
     starterGuaranteeAwarded: false,
   };
 
-  reset(district = 1): void {
+  reset(district = 1, difficultyCoinMult = 1): void {
     this.committedDistrictBaseCoins = 0;
     this.bonusLootCoins = 0;
     this.currentDistrict = Math.max(1, Math.floor(district));
+    this.difficultyCoinMult = Math.max(1, difficultyCoinMult);
     this.currentStats = createDistrictEconomyStats();
     this.settlement = {
       baseCoinsEarned: 0,
@@ -119,19 +130,41 @@ export class RunEconomy {
 
   getTotalEarnedCoins(bountyLevel: number): number {
     const lv = Math.max(0, Math.min(8, Math.floor(bountyLevel)));
-    return Math.floor((this.getTotalBaseCoins() * (100 + lv * 4)) / 100);
+    return Math.floor(((this.getTotalBaseCoins() * (100 + lv * 4)) / 100) * this.difficultyCoinMult);
+  }
+
+  captureSnapshot(): RunEconomySnapshot {
+    return {
+      committedDistrictBaseCoins: this.committedDistrictBaseCoins,
+      bonusLootCoins: this.bonusLootCoins,
+      currentDistrict: this.currentDistrict,
+      difficultyCoinMult: this.difficultyCoinMult,
+      currentStats: { ...this.currentStats },
+      settlement: { ...this.settlement },
+    };
+  }
+
+  restoreSnapshot(snap: RunEconomySnapshot): void {
+    this.committedDistrictBaseCoins = Math.max(0, Math.floor(snap.committedDistrictBaseCoins));
+    this.bonusLootCoins = Math.max(0, Math.floor(snap.bonusLootCoins));
+    this.currentDistrict = Math.max(1, Math.floor(snap.currentDistrict));
+    this.difficultyCoinMult = Math.max(1, snap.difficultyCoinMult);
+    this.currentStats = { ...snap.currentStats };
+    this.settlement = { ...snap.settlement };
+    this.settlement.baseCoinsEarned = this.getTotalBaseCoins();
   }
 
   /**
-   * Idempotent wallet credit on gameover/exit:
-   * - Never double-pays coins after an ad revive.
+   * Idempotent wallet credit on gameover/exit/checkpoint:
+   * - Never double-pays coins across mid-run checkpoints or ad-revive retries.
    * - Grants starter top-up ONLY on the first natural gameover within the first 5 completed runs.
+   * - Increments run count ONLY on final gameover/exit (never on mid-run checkpoint).
    */
   settleIntoWallet(params: {
     walletBefore: number;
     completedRunsBefore: number;
     upgrades: MetaLevels;
-    reason: 'gameover' | 'exit';
+    reason: 'gameover' | 'exit' | 'checkpoint';
   }): { deltaCoins: number; topUp: number; incrementRunCount: boolean } {
     const totalEligible = this.getTotalEarnedCoins(params.upgrades.bounty);
     const baseDelta = Math.max(0, totalEligible - this.settlement.creditedCoins);
@@ -151,7 +184,7 @@ export class RunEconomy {
 
     const totalDelta = baseDelta + topUp;
     this.settlement.creditedCoins += baseDelta;
-    const incrementRunCount = !this.settlement.runCountRecorded;
+    const incrementRunCount = params.reason !== 'checkpoint' && !this.settlement.runCountRecorded;
     if (incrementRunCount) this.settlement.runCountRecorded = true;
     return { deltaCoins: totalDelta, topUp, incrementRunCount };
   }

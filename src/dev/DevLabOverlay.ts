@@ -31,15 +31,15 @@ const STAGE_PRESETS: readonly StagePreset[] = [
 function buildRealisticChain(count: number, t2Ratio: number, t3Ratio: number): SegmentSeed[] {
   if (count <= 5) {
     return [
+      { color: 'shield', tier: 1 },
       { color: 'red', tier: 1 },
       { color: 'red', tier: 1 },
       { color: 'orange', tier: 1 },
       { color: 'green', tier: 1 },
-      { color: 'blue', tier: 1 },
     ];
   }
-  // Realistic player build (~20% support, ~80% offense) with zero auto-merge conflicts!
-  const pattern: CoreColor[] = ['blue', 'orange', 'red', 'purple', 'yellow', 'green', 'red', 'orange', 'purple', 'yellow'];
+  // Realistic player build (~20% support, ~80% offense) with strict primary/secondary alternation (zero auto-merge conflicts!)
+  const pattern: CoreColor[] = ['shield', 'orange', 'red', 'purple', 'yellow', 'green', 'red', 'orange', 'blue', 'purple'];
   const out: SegmentSeed[] = [];
   const t3Count = Math.round(count * t3Ratio);
   const t2Count = Math.round(count * t2Ratio);
@@ -100,7 +100,7 @@ export function mountWaveTools(engine: GameEngine, prepare: (save?: GameSaveV2) 
     const target = engine.combat.buildings.filter(b => !b.poi && b.kind !== 'reactor')
       .sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y))[0];
     if (!target) return;
-    const mult = getDifficultyConfig(engine.district).buildingHpMult;
+    const mult = getDifficultyConfig(engine.district, engine.difficultyTier).buildingHpMult;
     const hp = Math.round(POI_SPECS[kind].hp * mult);
     Object.assign(target, {
       poi: kind, poiActivated: false, poiRewarded: false, destroyed: false,
@@ -120,7 +120,7 @@ export function mountWaveTools(engine: GameEngine, prepare: (save?: GameSaveV2) 
     };
     engine.startRun(37 + preset.district * 13);
     engine.district = preset.district;
-    const cfg = getDifficultyConfig(preset.district);
+    const cfg = getDifficultyConfig(preset.district, engine.difficultyTier);
     engine.combat.reset(preset.district, undefined, 37 + preset.district * 13, engine.trialThemeId ?? engine.themeId);
     engine.destructionTarget = cfg.targetDestruction;
     if (preset.preProgress) {
@@ -205,11 +205,21 @@ export function mountWaveTools(engine: GameEngine, prepare: (save?: GameSaveV2) 
   }, { battle: false, keepOpen: true });
   addBtn(ctrlGrid, '召唤本区 Boss', () => {
     if (!engine.combat.bossSpawned) {
-      const cfg = getDifficultyConfig(engine.district);
+      const cfg = getDifficultyConfig(engine.district, engine.difficultyTier);
       engine.combat.destruction = cfg.targetDestruction;
       engine.destruction = cfg.targetDestruction;
       engine.combat.districtElapsedSec = cfg.minPreBossSec;
       engine.combat.spawnBoss(engine.district, engine.serpent.headX, engine.serpent.headY);
+    }
+  });
+  addBtn(ctrlGrid, '⚡ 天基打击', () => {
+    if (engine.phase === 'playing' && engine.serpentCollapseTimer <= 0) {
+      engine.combat.triggerOrbitalStrike(engine.serpent);
+    }
+  });
+  addBtn(ctrlGrid, '☄ 饱和齐射 ×3', () => {
+    if (engine.phase === 'playing' && engine.serpentCollapseTimer <= 0) {
+      engine.combat.triggerOrbitalBarrage(engine.serpent, 3);
     }
   });
   addBtn(ctrlGrid, '上一战区 -1D', () => jumpDistrictDelta(-1), { battle: false });
@@ -234,7 +244,7 @@ export function mountWaveTools(engine: GameEngine, prepare: (save?: GameSaveV2) 
   const fxGrid = addSection('特殊事件与军械库');
   addBtn(fxGrid, '+30 节', () => {
     const s = engine.serpent;
-    const colors: CoreColor[] = ['red', 'green', 'blue', 'orange', 'yellow', 'purple'];
+    const colors: CoreColor[] = ['shield', 'red', 'green', 'blue', 'orange', 'yellow', 'purple'];
     for (let i = 0; i < 30 && s.segments.length < MAX_SEGMENTS; i++) {
       s.insertCore(s.segments.length, colors[i % colors.length], 2);
     }
@@ -244,7 +254,7 @@ export function mountWaveTools(engine: GameEngine, prepare: (save?: GameSaveV2) 
   addBtn(fxGrid, 'Ω 星核雨', () => {
     engine.rewardDrops.commit({
       id: 'lab' + ++serial, source: 'boss', committed: false,
-      cores: (['orange', 'purple', 'green', 'red', 'yellow', 'blue'] as const).map(color => ({ color, tier: 2 })),
+      cores: (['orange', 'purple', 'green', 'red', 'yellow', 'blue', 'shield'] as const).map(color => ({ color, tier: 2 })),
     });
     engine.serpent.activateOverdrive();
   });

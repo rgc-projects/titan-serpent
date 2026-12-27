@@ -1,3 +1,5 @@
+import { covers, orbitalPower } from './ShieldDomes';
+import { ORBITAL_BALANCE, orbitalSegmentDestructionCap } from './OrbitalTargeting';
 import { START_CHAIN } from '../data/armory';
 import type { TypedEventBus } from '@rgc/game-kit/core';
 import { CYBER_BOOST_MULTIPLIER, isOnBoostLane } from '../data/biomes';
@@ -7,15 +9,15 @@ import { computeHeadBaseHp, tickTimer } from '../data/survival';
 import { MergeHintCache } from './MergeHintCache';
 import { findNextMerge, type SegmentSeed } from './MergeResolver';
 import { SpineTrail } from './SpineTrail';
+import { HEAD_RADIUS, JOINT_GAP, TIER_RADIUS, bestShieldGap } from './ShieldFormation';
 import { getWeaponSpec, TIER_SEGMENT_HP } from '../data/weapons';
-import type { CoreColor, CoreEventMap, CoreTier, MergePreview, QuickDockPolicy, SerpentSegment, SteeringInput, ThemeId } from '../types';
+import type { ActiveShieldDome, PersonalShieldSource, CoreColor, CoreEventMap, CoreTier, MergePreview, OrbitalStrike, QuickDockPolicy, SerpentSegment, SteeringInput, ThemeId } from '../types';
 import { CITY_BOUNDS, WORLD_HEIGHT, WORLD_WIDTH } from '../types';
 
 export type { SegmentSeed } from './MergeResolver';
 export interface InsertResult { index: number; merged: number; mixed: number; chainDepth: number; }
 
-export const TIER_RADIUS: Record<CoreTier, number> = { 1: 21, 2: 26, 3: 32 };
-const JOINT_GAP = -3;
+export { TIER_RADIUS } from './ShieldFormation';
 export const MAX_SEGMENTS = 200;
 
 function clamp(v: number, min: number, max: number): number {
@@ -26,12 +28,18 @@ export class SerpentSystem {
   headX = WORLD_WIDTH * 0.5;
   headY = WORLD_HEIGHT * 0.54;
   headAngle = -Math.PI / 2;
-  headRadius = 29;
+  headRadius = HEAD_RADIUS;
   headCoreHp = 180;
   headCoreMaxHp = 180;
   headShieldHp = 0;
   headShieldTimer = 0;
+  headShieldHitTimer = 0;
+  headShieldHitAngle = 0;
   headRepairLock = 0;
+  headHealSuppressTimer = 0;
+  headRegenPool = 0;
+  headRegenTimer = 0;
+  healSuppressRatio = 0.55;
   headBiteTimer = 0;
   headJawOpen = 0.08;
   headBreathCooldown = 2.4;
@@ -79,6 +87,13 @@ export class SerpentSystem {
   private partingOpenPx = 0;
   private partingVel = 0;
   private partingTargetPx = 0;
+  private lastOrbitalSalvoId = -1;
+  private salvoHeadCoreResolved = false;
+  private salvoHeadHitInSalvo = false;
+  private salvoBodyCoreDestroyed = 0;
+  private salvoShockGraceTimer = 0;
+  private orbitalAvoidHoldTimer = 0;
+  private orbitalAvoidHeading = 0;
 
   constructor(private readonly events?: TypedEventBus<CoreEventMap>, initial?: SegmentSeed[]) {
     this.reset(initial);
@@ -101,7 +116,11 @@ export class SerpentSystem {
     this.reviveGrace = 0;
     this.headShieldHp = 0;
     this.headShieldTimer = 0;
+    this.headShieldHitTimer = 0;
+    this.headShieldHitAngle = 0;
     this.headRepairLock = 0;
+    this.headHealSuppressTimer = 0;
+    this.headRegenPool = this.headRegenTimer = 0;
     this.headBiteTimer = 0;
     this.headJawOpen = 0.08;
     this.headBreathCooldown = 1.25;
@@ -114,6 +133,13 @@ export class SerpentSystem {
     this.partingOpenPx = 0;
     this.partingVel = 0;
     this.partingTargetPx = 0;
+    this.lastOrbitalSalvoId = -1;
+    this.salvoHeadCoreResolved = false;
+    this.salvoHeadHitInSalvo = false;
+    this.salvoBodyCoreDestroyed = 0;
+    this.salvoShockGraceTimer = 0;
+    this.orbitalAvoidHoldTimer = 0;
+    this.orbitalAvoidHeading = -Math.PI / 2;
 
     this.trail.reset(this.headX, this.headY, this.headAngle);
     const initChain = initial.slice(0, MAX_SEGMENTS);
@@ -128,6 +154,7 @@ export class SerpentSystem {
     if (next !== this.headCoreMaxHp) {
       this.headCoreHp = (this.headCoreHp / this.headCoreMaxHp) * next;
       this.headCoreMaxHp = next;
+      this.headRegenPool = Math.min(this.headRegenPool, next * SERPENTS.alien.green.maxRatio);
     }
   }
 
@@ -154,6 +181,11 @@ export class SerpentSystem {
     if (this.boostCooldown > 0) this.boostCooldown = Math.max(0, this.boostCooldown - dt);
     if (this.headBiteTimer > 0) this.headBiteTimer = Math.max(0, this.headBiteTimer - dt);
     if (this.headRepairLock > 0) this.headRepairLock = tickTimer(this.headRepairLock, dt);
+    if (this.headRegenTimer > 0) this.tickRegen(dt);
+    if (this.headHealSuppressTimer > 0) this.headHealSuppressTimer = tickTimer(this.headHealSuppressTimer, dt);
+    if (this.salvoShockGraceTimer > 0) this.salvoShockGraceTimer = tickTimer(this.salvoShockGraceTimer, dt);
+    if (this.orbitalAvoidHoldTimer > 0) this.orbitalAvoidHoldTimer = tickTimer(this.orbitalAvoidHoldTimer, dt);
+    if (this.headShieldHitTimer > 0) this.headShieldHitTimer = Math.max(0, this.headShieldHitTimer - dt);
     if (this.headShieldTimer > 0) {
       this.headShieldTimer = Math.max(0, this.headShieldTimer - dt);
       if (this.headShieldTimer === 0) this.headShieldHp = 0;
@@ -162,6 +194,7 @@ export class SerpentSystem {
     const laneMult = isOnBoostLane(theme, this.headX, this.headY) ? CYBER_BOOST_MULTIPLIER : 1;
     const speed = (this.isBoosting ? 290 : 178) * laneMult * profile.speedMult;
     let desiredAngle = this.headAngle;
+    const hasManual = Boolean(input?.steerTarget) || Boolean(input?.steerDir && (Math.abs(input.steerDir.x) > 0.01 || Math.abs(input.steerDir.y) > 0.01));
     if (input?.steerTarget) {
       const dx = input.steerTarget.x - this.headX;
       const dy = input.steerTarget.y - this.headY;
@@ -180,6 +213,78 @@ export class SerpentSystem {
     if (this.headX < CITY_BOUNDS.left + margin || this.headX > CITY_BOUNDS.right - margin
       || this.headY < CITY_BOUNDS.top + margin || this.headY > CITY_BOUNDS.bottom - margin) {
       desiredAngle = Math.atan2(WORLD_HEIGHT * 0.5 - this.headY, WORLD_WIDTH * 0.5 - this.headX);
+    }
+
+    // Upgraded 24-direction trajectory-aware auto-cruise orbital avoidance:
+    // simulates real turning & speed over upcoming 2.4s, holds chosen escape heading for 0.18s to prevent oscillation,
+    // and weights head survival > core loss > front-12 body risk > outer shockwave!
+    const threats = !hasManual && input?.orbitalAvoid
+      ? input.orbitalAvoid.filter((oa) => oa.lockAge >= 0.25)
+      : [];
+    if (threats.length > 0) {
+      const aheadX = this.headX + Math.cos(this.headAngle) * 185;
+      const aheadY = this.headY + Math.sin(this.headAngle) * 185;
+      const needsEvade = threats.some((oa) => {
+        const dist = Math.hypot(oa.x - this.headX, oa.y - this.headY);
+        const aheadDist = Math.hypot(oa.x - aheadX, oa.y - aheadY);
+        return dist <= oa.outerRadius + 56 || aheadDist <= oa.outerRadius + 16;
+      });
+      if (needsEvade) {
+        if (this.orbitalAvoidHoldTimer > 0) {
+          desiredAngle = this.orbitalAvoidHeading;
+        } else {
+          const turnCap = (this.isBoosting ? 4.8 : 4.1) * profile.turnRateMult;
+          let bestAng = this.headAngle;
+          let bestScore = -Infinity;
+          const frontBodyCount = Math.min(12, this.segments.length);
+          for (let step = 0; step < 24; step += 1) {
+            const candAng = (step * Math.PI) / 12;
+            let sx = this.headX;
+            let sy = this.headY;
+            let sang = this.headAngle;
+            let penalty = 0;
+            let minClear = Infinity;
+            const simSteps = 12;
+            const simDt = 0.20;
+            for (let k = 1; k <= simSteps; k += 1) {
+              const tSim = k * simDt;
+              const dA = this.shortestAngle(sang, candAng);
+              sang += clamp(dA, -turnCap * simDt, turnCap * simDt);
+              sx = clamp(sx + Math.cos(sang) * speed * simDt, CITY_BOUNDS.left + 32, CITY_BOUNDS.right - 32);
+              sy = clamp(sy + Math.sin(sang) * speed * simDt, CITY_BOUNDS.top + 32, CITY_BOUNDS.bottom - 32);
+              for (const oa of threats) {
+                const tti = oa.timeToImpact ?? 2.0;
+                const d = Math.hypot(sx - oa.x, sy - oa.y);
+                const nearImpact = Math.abs(tSim - tti) <= 0.45;
+                if (nearImpact && d < minClear) minClear = d;
+                const weight = nearImpact ? 2.6 : 0.7;
+                if (d < oa.coreRadius + 38) penalty += (oa.coreRadius + 38 - d) * 4.8 * weight;
+                else if (d < oa.outerRadius + 24) penalty += (oa.outerRadius + 24 - d) * 1.35 * weight;
+              }
+            }
+            // Account for front-12 body swing risk toward threat cores
+            if (frontBodyCount > 0) {
+              const bx = this.headX + Math.cos(candAng) * 95;
+              const by = this.headY + Math.sin(candAng) * 95;
+              for (const oa of threats) {
+                const bd = Math.hypot(bx - oa.x, by - oa.y);
+                if (bd < oa.coreRadius + 32) penalty += (oa.coreRadius + 32 - bd) * 1.4;
+              }
+            }
+            const wallPad = Math.min(sx - CITY_BOUNDS.left, CITY_BOUNDS.right - sx, sy - CITY_BOUNDS.top, CITY_BOUNDS.bottom - sy);
+            const wallScore = wallPad < 90 ? (wallPad - 90) * 3.6 : Math.min(150, wallPad);
+            const turnPenalty = Math.abs(this.shortestAngle(this.headAngle, candAng)) * 22;
+            const score = Math.min(360, minClear === Infinity ? 360 : minClear) * 1.45 + wallScore - penalty - turnPenalty;
+            if (score > bestScore) {
+              bestScore = score;
+              bestAng = candAng;
+            }
+          }
+          this.orbitalAvoidHeading = bestAng;
+          this.orbitalAvoidHoldTimer = 0.18;
+          desiredAngle = bestAng;
+        }
+      }
     }
 
     const turnRate = (this.isBoosting ? 4.8 : 4.1) * profile.turnRateMult;
@@ -207,15 +312,26 @@ export class SerpentSystem {
       seg.mergeFlash = Math.max(0, seg.mergeFlash - dt);
       seg.spawnAnim = Math.max(0, seg.spawnAnim - dt * 2.5);
       seg.hurtFlash = Math.max(0, seg.hurtFlash - dt);
+      if (seg.regenTimer) this.tickRegen(dt, seg);
+      if (seg.orbitalOverloadTimer) seg.orbitalOverloadTimer = tickTimer(seg.orbitalOverloadTimer, dt);
+      if (seg.color !== 'shield' || seg.orbitalOverloadTimer) seg.dome = undefined;
       if (seg.repairLock && seg.repairLock > 0) seg.repairLock = tickTimer(seg.repairLock, dt);
+      if (seg.healSuppressTimer && seg.healSuppressTimer > 0) seg.healSuppressTimer = tickTimer(seg.healSuppressTimer, dt);
+      if (seg.repairOverloadTimer && seg.repairOverloadTimer > 0) seg.repairOverloadTimer = tickTimer(seg.repairOverloadTimer, dt);
       if (seg.markedTimer && seg.markedTimer > 0) {
         seg.markedTimer = Math.max(0, seg.markedTimer - dt);
         if (seg.markedTimer === 0) seg.markedByEnemyId = undefined;
       }
       if (seg.markImmunity && seg.markImmunity > 0) seg.markImmunity = Math.max(0, seg.markImmunity - dt);
+      if (seg.dome) {
+        seg.dome.timer = Math.max(0, seg.dome.timer - dt);
+        seg.dome.hitTimer = Math.max(0, seg.dome.hitTimer - dt);
+        if (!seg.dome.timer) seg.dome = undefined;
+      }
+      if (seg.shieldHitTimer && seg.shieldHitTimer > 0) seg.shieldHitTimer = Math.max(0, seg.shieldHitTimer - dt);
       if (seg.shieldTimer > 0) {
         seg.shieldTimer = Math.max(0, seg.shieldTimer - dt);
-        if (seg.shieldTimer === 0) { seg.shieldHp = 0; seg.blueShieldCapacity = undefined; }
+        if (seg.shieldTimer === 0) { seg.shieldHp = 0; seg.shieldSource = undefined; }
       }
       // Carry sub-frame overshoot into the next salvo without banking idle time.
       seg.fireCooldown = seg.fireCooldown > 0 ? seg.fireCooldown - dt : 0;
@@ -225,6 +341,18 @@ export class SerpentSystem {
         seg.turretAngle += this.shortestAngle(seg.turretAngle, patrol) * Math.min(1, dt * 3);
       }
     }
+    if (this.detached) {
+      const ds = this.detached.segment;
+      if (ds.regenTimer) this.tickRegen(dt, ds);
+      if (ds.orbitalOverloadTimer) ds.orbitalOverloadTimer = tickTimer(ds.orbitalOverloadTimer, dt);
+      if (ds.repairLock && ds.repairLock > 0) ds.repairLock = tickTimer(ds.repairLock, dt);
+      if (ds.healSuppressTimer && ds.healSuppressTimer > 0) ds.healSuppressTimer = tickTimer(ds.healSuppressTimer, dt);
+      if (ds.repairOverloadTimer && ds.repairOverloadTimer > 0) ds.repairOverloadTimer = tickTimer(ds.repairOverloadTimer, dt);
+    }
+  }
+
+  setHealSuppressRatio(ratio: number): void {
+    this.healSuppressRatio = clamp(ratio, 0, 0.85);
   }
 
   setArmorMultiplier(mult: number): void {
@@ -533,8 +661,11 @@ export class SerpentSystem {
     return bestGap < 0 ? null : this.evaluateGapPreview(bestGap, color, tier);
   }
 
-  /** Scan from the tail so ties preserve the existing frontline. Never trade rank for proximity. */
+  /** Scan from the tail for weapons. Shield placement considers the displaced formation. */
   findBestAutoDockSlot(color: CoreColor, tier: CoreTier, policy: QuickDockPolicy = 'expand'): number | null {
+    if (color === 'shield') {
+      return bestShieldGap(this.segments, tier, MAX_SEGMENTS, this.headRadius);
+    }
     let best: number | null = null;
     let bestRank = 0;
     for (let i = this.segments.length; i >= 0; i--) {
@@ -602,6 +733,21 @@ export class SerpentSystem {
       const mid = consumed[Math.floor(consumed.length / 2)] ?? consumed[0];
       const midDist = participants[Math.floor(participants.length / 2)]?.spineDistance ?? (this.headRadius + (step.index + 1) * 39);
       const replacement = this.createSegment(step.color, step.tier, step.index);
+      // Anti-cleanse guardrail: carry over max remaining suppression, overload & repair-lock timers!
+      let maxSuppress = 0;
+      let maxOverload = 0;
+      let maxLock = 0;
+      for (const c of consumed) {
+        maxSuppress = Math.max(maxSuppress, c.healSuppressTimer ?? 0);
+        maxOverload = Math.max(maxOverload, c.repairOverloadTimer ?? 0);
+        maxLock = Math.max(maxLock, c.repairLock ?? 0);
+      }
+      if (replacement.color === 'shield') {
+        replacement.orbitalOverloadTimer = Math.max(...consumed.map(c => c.orbitalOverloadTimer ?? 0));
+      }
+      if (maxSuppress > 0) replacement.healSuppressTimer = maxSuppress;
+      if (maxOverload > 0 && replacement.color === 'green') replacement.repairOverloadTimer = maxOverload;
+      if (maxLock > 0) replacement.repairLock = maxLock;
       replacement.x = mid?.x ?? this.headX;
       replacement.y = mid?.y ?? this.headY;
       replacement.angle = mid?.angle ?? this.headAngle;
@@ -617,6 +763,7 @@ export class SerpentSystem {
         if (this.forgeTechEnabled && !forgeShieldApplied && this.forgeShieldCooldown <= 0) {
           const curShield = replacement.shieldTimer > 0 ? replacement.shieldHp : 0;
           if (18 >= curShield) {
+            replacement.shieldSource = 'forge';
             replacement.shieldHp = 18;
             replacement.shieldTimer = 1.2;
           }
@@ -644,24 +791,79 @@ export class SerpentSystem {
     return this.hints.legalColors(this.segments, tier, this.colorMixUnlocked);
   }
 
-  damageSegment(segmentId: number, amount: number, shieldBreak = 1, shieldPierce = 0): boolean {
+  getActiveShieldDomes(): ActiveShieldDome[] {
+    const domes: ActiveShieldDome[] = [];
+    for (const { color, dome, orbitalOverloadTimer } of this.segments) {
+      if (color !== 'shield' || orbitalOverloadTimer) continue;
+      if (dome && dome.timer > 0 && dome.hp > 0) domes.push(dome);
+    }
+    return domes;
+  }
+
+  private strongestDomeAt(x: number, y: number): ActiveShieldDome | undefined {
+    let best: ActiveShieldDome | undefined;
+    for (const { color, dome, orbitalOverloadTimer } of this.segments) {
+      if (color !== 'shield' || orbitalOverloadTimer) continue;
+      if (dome && dome.timer > 0 && dome.hp > (best?.hp ?? 0) && covers(dome, x, y)) best = dome;
+    }
+    return best;
+  }
+
+  getHeadShieldSummary() {
+    const dome = this.strongestDomeAt(this.headX, this.headY);
+    const personal = this.headShieldTimer > 0 ? this.headShieldHp : 0;
+    return { hp: personal + (dome?.hp ?? 0), maxHp: (dome?.maxHp ?? 0) + (personal ? Math.max(60, personal) : 0) };
+  }
+
+  damageDome(d: ActiveShieldDome, damage: number, angle: number): void {
+    if (d.hp <= 0 || d.timer <= 0) return;
+    d.hitTimer = 0.28;
+    d.hitAngle = angle;
+    d.hp = Math.max(0, d.hp - damage);
+    if (d.hp === 0) {
+      d.timer = 0;
+      const owner = this.segments.find(s => s.id === d.segmentId);
+      if (owner) owner.fireCooldown = getWeaponSpec('shield', owner.tier).cooldown;
+      this.events?.emit('segment:shield_break', {
+        id: d.segmentId, x: d.x, y: d.y, radius: d.radius, blueCapacity: d.maxHp,
+      });
+    }
+  }
+
+  absorbDomeDamage(x: number, y: number, damage: number): boolean {
+    const d = this.strongestDomeAt(x, y);
+    if (!d) return false;
+    this.damageDome(d, damage, Math.atan2(y - d.y, x - d.x));
+    return true;
+  }
+
+  private breakPersonalShield(seg: SerpentSegment): void {
+    seg.shieldHp = seg.shieldTimer = 0;
+    seg.shieldSource = undefined;
+    this.events?.emit('segment:shield_break', { id: seg.id, x: seg.x, y: seg.y, radius: seg.radius + 9 });
+  }
+
+  damageSegment(segmentId: number, amount: number, shieldBreak = 1, shieldPierce = 0, suppressesHeal = false): boolean {
     if (this.reviveGrace > 0 || (import.meta.env.DEV && this.devInvincible)) return false;
     const idx = this.segments.findIndex((s) => s.id === segmentId);
     if (idx < 0 || amount <= 0) return false;
     const seg = this.segments[idx];
+    if (this.absorbDomeDamage(seg.x, seg.y, amount * shieldBreak)) return false;
+    const hadShield = seg.shieldTimer > 0 && seg.shieldHp > 0;
     const hist = seg.damageHistory ?? (seg.damageHistory = []);
     const cappedAmount = capIncomingDamage(amount, TIER_SEGMENT_HP[seg.tier], this.combatTime, hist);
     if (cappedAmount <= 0) return false;
-    const activeShield = seg.shieldTimer > 0 ? seg.shieldHp : 0;
+    const activeShield = hadShield ? seg.shieldHp : 0;
     const { shieldLoss, hpDamage } = computeShieldDamage(cappedAmount, activeShield, shieldBreak, shieldPierce);
     if (shieldLoss > 0) {
       seg.shieldHp = Math.max(0, seg.shieldHp - shieldLoss);
-      if (seg.shieldHp <= 0.01) {
-        seg.shieldHp = 0;
-        seg.shieldTimer = 0;
-        const blueCapacity = seg.blueShieldCapacity;
-        seg.blueShieldCapacity = undefined;
-        this.events?.emit('segment:shield_break', { id: seg.id, x: seg.x, y: seg.y, blueCapacity });
+      if (seg.shieldHp <= 0.01) this.breakPersonalShield(seg);
+    }
+    // Any active shield pre-hit 100% blocks specialist Heal Suppression & Green Repair Overload!
+    if (suppressesHeal && !hadShield) {
+      seg.healSuppressTimer = Math.max(seg.healSuppressTimer ?? 0, 4.5);
+      if (seg.color === 'green') {
+        seg.repairOverloadTimer = Math.max(seg.repairOverloadTimer ?? 0, 2.5);
       }
     }
     if (hpDamage <= 0) { seg.hurtFlash = 0.08; return false; }
@@ -669,66 +871,300 @@ export class SerpentSystem {
     this.hints.damageChanged();
     seg.hurtFlash = 0.16;
     if (seg.hp > 0) return false;
+    const frontId = idx > 0 ? this.segments[idx - 1].id : 0;
+    const backId = idx + 1 < this.segments.length ? this.segments[idx + 1].id : undefined;
     this.segments.splice(idx, 1);
     this.events?.emit('segment:destroyed', { id: seg.id, index: idx, x: seg.x, y: seg.y, color: seg.color, tier: seg.tier });
+    this.events?.emit('segment:severed', { frontId, backId, x: seg.x, y: seg.y, lostCount: 1, fromOrbital: false });
     this.resolveMerges();
     this.positionSegmentsAlongTrail();
     return true;
   }
 
-  healLowest(amount: number, count: number, bioArmor = false): Array<{ x: number; y: number }> {
-    const out: Array<{ x: number; y: number }> = [];
-    const list: Array<{ ratio: number; apply: () => void; x: number; y: number }> = [];
-    if (this.headCoreHp > 0 && this.headCoreHp < this.headCoreMaxHp && this.headRepairLock <= 0) {
+  /** Exact real-time head orbital defense tier (0..3) using the unified ShieldDomes formula. */
+  getHeadOrbitalDefenseTier(): 0 | 1 | 2 | 3 {
+    const p = orbitalPower(this.getActiveShieldDomes(), this.headX, this.headY);
+    return Math.max(0, Math.min(3, p)) as 0 | 1 | 2 | 3;
+  }
+
+  applyOrbitalStrike(strike: OrbitalStrike) {
+    const outcome = {
+      coreDestroyed: 0, outerDestroyed: 0, shieldBlocked: 0, halfSurvived: 0,
+      headKilled: false, headBlocked: false, headOuterHit: false, grantHeadOspGrace: false,
+      overloadedDomes: 0,
+    };
+    if (this.reviveGrace > 0 || (import.meta.env.DEV && this.devInvincible)) return outcome;
+
+    if (strike.salvoId !== this.lastOrbitalSalvoId) {
+      this.lastOrbitalSalvoId = strike.salvoId;
+      this.salvoHeadCoreResolved = false;
+      this.salvoHeadHitInSalvo = false;
+      this.salvoBodyCoreDestroyed = 0;
+    }
+
+    const cap = orbitalSegmentDestructionCap(this.segments.length);
+    let strikeBodyCoreDestroyed = 0;
+
+    const dist = (x: number, y: number) => Math.hypot(x - strike.x, y - strike.y);
+    const falloff = (distance: number) =>
+      clamp((distance - strike.coreRadius) / Math.max(1, strike.outerRadius - strike.coreRadius), 0, 1);
+    const domes = this.getActiveShieldDomes();
+    const overloaded = new Set<ActiveShieldDome>();
+    const spills = new Map<ActiveShieldDome, number>();
+    const destroyed = new Set<number>();
+
+    // Keep the chain and coverage fixed until every target has resolved, including
+    // owners vaporized by the core and generators standing beyond the shockwave.
+    const targets = [...this.segments, null].map((seg, index) => {
+      const x = seg?.x ?? this.headX, y = seg?.y ?? this.headY;
+      const hp = seg?.hp ?? this.headCoreHp, maxHp = seg?.maxHp ?? this.headCoreMaxHp;
+      const timer = seg?.shieldTimer ?? this.headShieldTimer;
+      const personal = timer > 0 ? (seg?.shieldHp ?? this.headShieldHp) : 0;
+      return { seg, index, x, y, hp, maxHp, personal, distance: dist(x, y) };
+    }).filter(t => t.hp > 0 && t.distance <= strike.outerRadius);
+
+    const consume = (seg: SerpentSegment | null, remaining: number) => {
+      if (seg) {
+        if (remaining <= 0.01) this.breakPersonalShield(seg);
+        else seg.shieldHp = remaining;
+      } else if (remaining <= 0.01) {
+        this.headShieldHp = this.headShieldTimer = 0;
+        this.events?.emit('segment:shield_break', { id: 0, x: this.headX, y: this.headY, radius: this.headRadius + 12 });
+      } else this.headShieldHp = remaining;
+    };
+
+    const hit = ({ seg, hp, maxHp }: typeof targets[number], damage: number, core: boolean, breach = false) => {
+      if (damage <= 0 && !core) return;
+      if (seg) {
+        seg.hp = Math.max(0, hp - damage);
+        seg.hurtFlash = 0.22;
+        this.hints.damageChanged();
+        if (!seg.hp) {
+          destroyed.add(seg.id);
+          if (core) outcome.coreDestroyed++;
+          else outcome.outerDestroyed++;
+        }
+      } else {
+        const floor = !breach && hp >= maxHp * 0.50 ? maxHp * 0.15 : 0;
+        this.headCoreHp = Math.max(floor, hp - damage);
+        outcome.headKilled = this.headCoreHp <= 0;
+        outcome.headOuterHit = !core;
+        outcome.grantHeadOspGrace = floor > 0 && (core || this.headCoreHp <= floor + 0.01);
+        this.salvoHeadHitInSalvo = true;
+      }
+    };
+
+    let protectedHeadHp = 0;
+    for (const t of targets) {
+      if (t.distance > strike.coreRadius) continue;
+      // Same-salvo protection: head can only face ONE core lethal resolution per salvo!
+      if (!t.seg && this.salvoHeadCoreResolved) {
+        if (this.salvoShockGraceTimer <= 0) {
+          const reduced = t.maxHp * ORBITAL_BALANCE.outerDamageMax * ORBITAL_BALANCE.sameSalvoOuterMult;
+          hit(t, Math.min(reduced, Math.max(0, t.hp - 1)), false);
+        }
+        continue;
+      }
+      const power = orbitalPower(domes, t.x, t.y, overloaded);
+      if (t.personal > 0) consume(t.seg, 0);
+      if (!t.seg) {
+        this.salvoHeadCoreResolved = true;
+        if (power >= 2) protectedHeadHp = power === 2 ? Math.max(1, t.hp / 2) : t.hp;
+      }
+      if (power >= 3) {
+        outcome.shieldBlocked++;
+        if (!t.seg) {
+          outcome.headBlocked = true;
+          this.salvoShockGraceTimer = Math.max(this.salvoShockGraceTimer, ORBITAL_BALANCE.sameSalvoBlockGraceSec);
+        }
+        this.events?.emit('orbital:shield_block', { x: t.x, y: t.y, isHead: !t.seg, overloaded: true });
+      } else if (power === 2) {
+        hit(t, Math.min(t.hp * 0.5, t.hp - 1), true);
+        if ((t.seg?.hp ?? this.headCoreHp) > 0) outcome.halfSurvived++;
+      } else if (t.seg) {
+        // Long-serpent body catastrophe cap (head is NEVER capped — careless head play stays lethal!)
+        if (strikeBodyCoreDestroyed < cap.perStrike && this.salvoBodyCoreDestroyed < cap.perSalvo) {
+          strikeBodyCoreDestroyed += 1;
+          this.salvoBodyCoreDestroyed += 1;
+          hit(t, t.hp, true, true);
+        } else {
+          const surviveHp = Math.max(1, Math.round(t.maxHp * 0.10));
+          hit(t, Math.max(0, t.hp - surviveHp), true, false);
+          t.seg.hurtFlash = 0.28;
+        }
+      } else {
+        hit(t, t.hp, true, true);
+      }
+    }
+
+    outcome.overloadedDomes = overloaded.size;
+    for (const d of domes) {
+      const distance = dist(d.x, d.y);
+      const angle = Math.atan2(strike.y - d.y, strike.x - d.x);
+      if (overloaded.has(d)) {
+        const owner = this.segments.find(s => s.id === d.segmentId);
+        if (owner) owner.orbitalOverloadTimer = 6;
+        this.damageDome(d, d.hp, angle);
+      } else if (distance <= strike.coreRadius) {
+        this.damageDome(d, d.hp, angle);
+      } else if (distance - d.radius <= strike.outerRadius) {
+        const uDome = falloff(distance);
+        const damage = d.maxHp * (0.55 - 0.35 * uDome);
+        spills.set(d, clamp((damage - d.hp) / Math.max(1, damage), 0, 1));
+        this.damageDome(d, damage, angle);
+      }
+    }
+
+    for (const t of targets) {
+      if (t.distance <= strike.coreRadius) continue;
+      if (!t.seg && this.salvoShockGraceTimer > 0) continue;
+      const u = falloff(t.distance);
+      const ratio = ORBITAL_BALANCE.outerDamageMin +
+        (ORBITAL_BALANCE.outerDamageMax - ORBITAL_BALANCE.outerDamageMin) * Math.pow(1 - u, ORBITAL_BALANCE.outerFalloffPower);
+      const salvoScale = !t.seg && this.salvoHeadHitInSalvo ? ORBITAL_BALANCE.sameSalvoOuterMult : 1;
+      const raw = t.maxHp * ratio * salvoScale;
+      const suppressSec = ORBITAL_BALANCE.outerHealSuppressMin +
+        (ORBITAL_BALANCE.outerHealSuppressMax - ORBITAL_BALANCE.outerHealSuppressMin) * (1 - u);
+      let spill = Infinity;
+      for (const [d, spillRatio] of spills) {
+        if (covers(d, t.x, t.y)) spill = Math.min(spill, spillRatio);
+      }
+      if (spill !== Infinity) {
+        hit(t, raw * spill, false);
+      } else if (t.personal > 0) {
+        const { shieldLoss, hpDamage } = computeShieldDamage(raw, t.personal, 2.0 - 0.6 * u);
+        consume(t.seg, t.personal - shieldLoss);
+        hit(t, hpDamage, false);
+      } else {
+        if (t.seg) {
+          t.seg.healSuppressTimer = Math.max(t.seg.healSuppressTimer ?? 0, suppressSec);
+          if (t.seg.color === 'green') t.seg.repairOverloadTimer = Math.max(t.seg.repairOverloadTimer ?? 0, ORBITAL_BALANCE.repairOverloadSec);
+        } else this.headHealSuppressTimer = Math.max(this.headHealSuppressTimer, suppressSec);
+        hit(t, raw, false);
+      }
+    }
+
+    if (destroyed.size) {
+      // Group contiguous destroyed segments into physical severance runs before removing them!
+      const oldSegs = this.segments;
+      const runs: Array<{ frontId: number; backId?: number; x: number; y: number; lostCount: number }> = [];
+      let i = 0;
+      while (i < oldSegs.length) {
+        if (!destroyed.has(oldSegs[i].id)) { i += 1; continue; }
+        const start = i;
+        while (i < oldSegs.length && destroyed.has(oldSegs[i].id)) i += 1;
+        const end = i - 1;
+        const mid = oldSegs[Math.floor((start + end) / 2)];
+        runs.push({
+          frontId: start > 0 ? oldSegs[start - 1].id : 0,
+          backId: i < oldSegs.length ? oldSegs[i].id : undefined,
+          x: mid.x,
+          y: mid.y,
+          lostCount: end - start + 1,
+        });
+      }
+      this.segments = oldSegs.filter(seg => !destroyed.has(seg.id));
+      for (const { seg, index } of targets) {
+        if (seg && destroyed.has(seg.id)) this.events?.emit('segment:destroyed', {
+          id: seg.id, index, x: seg.x, y: seg.y, color: seg.color, tier: seg.tier,
+        });
+      }
+      for (const run of runs) {
+        this.events?.emit('segment:severed', { ...run, fromOrbital: true });
+      }
+      this.resolveMerges();
+      this.positionSegmentsAlongTrail();
+    }
+    // A shortened chain recalculates maximum HP. Preserve the resolved core hit across that change.
+    if (protectedHeadHp) this.headCoreHp = Math.min(this.headCoreMaxHp, protectedHeadHp);
+    return outcome;
+  }
+
+  private storeRegen(excess: number, seg?: SerpentSegment) {
+    if (excess <= 0) return;
+    const { conversion, seconds, maxRatio } = SERPENTS.alien.green;
+    if (seg) {
+      seg.regenPool = Math.min(seg.maxHp * maxRatio, (seg.regenPool ?? 0) + excess * conversion);
+      seg.regenTimer = seconds;
+    } else {
+      this.headRegenPool = Math.min(this.headCoreMaxHp * maxRatio, this.headRegenPool + excess * conversion);
+      this.headRegenTimer = seconds;
+    }
+  }
+
+  // Spend the reserve over real time, even while full. Split frames spanning a suppression expiry.
+  private tickRegen(dt: number, seg?: SerpentSegment) {
+    const timer = seg ? seg.regenTimer! : this.headRegenTimer;
+    const pool = seg ? (seg.regenPool ?? 0) : this.headRegenPool;
+    const duration = Math.min(dt, timer);
+    const remaining = tickTimer(timer, dt);
+    const rate = pool / timer;
+    const suppressed = Math.min(duration, seg ? seg.healSuppressTimer ?? 0 : this.headHealSuppressTimer);
+    const hp = seg?.hp ?? this.headCoreHp;
+    const amount = hp > 0 ? Math.min((seg?.maxHp ?? this.headCoreMaxHp) - hp,
+      rate * (duration - suppressed * this.healSuppressRatio)) : 0;
+    if (seg) {
+      seg.regenTimer = remaining;
+      seg.regenPool = rate * remaining;
+      if (amount > 0) {
+        seg.hp += amount;
+        this.hints.damageChanged();
+      }
+    } else {
+      this.headRegenTimer = remaining;
+      this.headRegenPool = rate * remaining;
+      if (amount > 0) this.headCoreHp += amount;
+    }
+    if (amount > 0 && Math.floor(timer * 3) !== Math.floor(remaining * 3)) {
+      this.events?.emit('segment:regenerating', { x: seg?.x ?? this.headX, y: seg?.y ?? this.headY });
+    }
+  }
+
+  healLowest(amount: number, count: number, symbiosis = false, sourceSegmentId?: number): Array<{ x: number; y: number; healedHp: number }> {
+    const out: Array<{ x: number; y: number; healedHp: number }> = [];
+    const sourceSeg = sourceSegmentId !== undefined ? this.segments.find((s) => s.id === sourceSegmentId) : undefined;
+    const sourceMult = (sourceSeg?.repairOverloadTimer ?? 0) > 0 ? 0.5 : 1;
+    const list: Array<{ ratio: number; apply: () => number; x: number; y: number }> = [];
+    if (this.headCoreHp > 0 && (symbiosis || this.headCoreHp < this.headCoreMaxHp) && this.headRepairLock <= 0) {
       list.push({
         ratio: this.headCoreHp / Math.max(1, this.headCoreMaxHp),
         x: this.headX, y: this.headY,
         apply: () => {
-          const actual = Math.min(this.headCoreMaxHp - this.headCoreHp, amount);
-          if (actual <= 0) return;
+          const recipMult = this.headHealSuppressTimer > 0 ? (1 - this.healSuppressRatio) : 1;
+          const effAmt = amount * sourceMult * recipMult;
+          const actual = Math.min(this.headCoreMaxHp - this.headCoreHp, effAmt);
           this.headCoreHp += actual;
           this.headRepairLock = 0.50;
-          if (bioArmor) {
-            const green = SERPENTS.alien.green;
-            const excess = Math.min((amount - actual) * green.conversion, this.headCoreMaxHp * green.maxRatio);
-            if (excess > this.headShieldHp) {
-              this.headShieldHp = excess;
-              this.headShieldTimer = green.seconds;
-            }
-          }
-          this.events?.emit('segment:healed', { id: 0, amount: actual, hp: this.headCoreHp });
+          if (symbiosis) this.storeRegen(effAmt - actual);
+          if (actual > 0) this.events?.emit('segment:healed', { id: 0, amount: actual, hp: this.headCoreHp });
+          return actual;
         },
       });
     }
     for (const seg of this.segments) {
-      if ((seg.hp < seg.maxHp || bioArmor) && (!seg.repairLock || seg.repairLock <= 0)) {
+      if ((seg.hp < seg.maxHp || symbiosis) && (!seg.repairLock || seg.repairLock <= 0)) {
         list.push({
           ratio: seg.hp / Math.max(1, seg.maxHp),
           x: seg.x, y: seg.y,
           apply: () => {
-            const actual = Math.min(seg.maxHp - seg.hp, amount);
-            if (bioArmor) {
-              const green = SERPENTS.alien.green;
-              const excess = Math.min((amount - actual) * green.conversion, seg.maxHp * green.maxRatio);
-              if (excess > seg.shieldHp) {
-                seg.shieldHp = excess;
-                seg.shieldTimer = green.seconds;
-                seg.blueShieldCapacity = undefined;
-              }
-            }
+            const recipMult = (seg.healSuppressTimer ?? 0) > 0 ? (1 - this.healSuppressRatio) : 1;
+            const effAmt = amount * sourceMult * recipMult;
+            const actual = Math.min(seg.maxHp - seg.hp, effAmt);
+            if (symbiosis) this.storeRegen(effAmt - actual, seg);
             seg.repairLock = 0.75;
-            if (actual <= 0) return;
+            if (actual <= 0) return 0;
             seg.hp += actual;
             this.hints.damageChanged();
             this.events?.emit('segment:healed', { id: seg.id, amount: actual, hp: seg.hp });
+            return actual;
           },
         });
       }
     }
     list.sort((a, b) => a.ratio - b.ratio);
     for (let i = 0; i < Math.min(count, list.length); i += 1) {
-      list[i].apply();
-      out.push({ x: list[i].x, y: list[i].y });
+      const healedHp = list[i].apply();
+      out.push({ x: list[i].x, y: list[i].y, healedHp });
     }
     return out;
   }
@@ -746,7 +1182,7 @@ export class SerpentSystem {
   }
 
   /** Weak shields CANNOT extend the timer of an existing stronger shield! */
-  applyShieldAround(sourceIdx: number, shieldHp: number, duration: number, maxTargets: number, blue = false): Array<{ x: number; y: number }> {
+  applyShieldAround(sourceIdx: number, shieldHp: number, duration: number, maxTargets: number, source: PersonalShieldSource = 'forge'): Array<{ x: number; y: number }> {
     const out: Array<{ x: number; y: number }> = [];
     for (const idx of [sourceIdx, sourceIdx - 1, sourceIdx + 1, sourceIdx - 2, sourceIdx + 2]) {
       if (out.length >= maxTargets) break;
@@ -765,7 +1201,7 @@ export class SerpentSystem {
       if (shieldHp >= cur) {
         seg.shieldHp = shieldHp;
         seg.shieldTimer = duration;
-        seg.blueShieldCapacity = blue ? shieldHp : undefined;
+        seg.shieldSource = source;
         out.push({ x: seg.x, y: seg.y });
       }
     }
@@ -786,9 +1222,10 @@ export class SerpentSystem {
       radius,
       hp: maxHp,
       maxHp,
+      regenPool: 0, regenTimer: 0, orbitalOverloadTimer: 0,
       shieldHp: 0,
       shieldTimer: 0,
-      fireCooldown: Math.min(0.42, getWeaponSpec(color, tier).cooldown * 0.5),
+      fireCooldown: color === 'shield' ? 0 : Math.min(0.42, getWeaponSpec(color, tier).cooldown * 0.5),
       recoil: 0,
       mergeFlash: 0,
       spawnAnim: 0,

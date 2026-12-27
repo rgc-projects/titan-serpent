@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { getDifficultyConfig } from '../src/core/data/difficulty';
 import { describe, expect, it } from 'vitest';
 
 import { GameEngine } from '../src/core/GameEngine';
@@ -6,7 +8,6 @@ import { migrateGameSave } from '../src/core/save';
 
 import {
   BIO_ENERGY_BONUS,
-  BIO_SHIELD_AMOUNT,
   CYBER_BOOST_MULTIPLIER,
   THERMAL_DAMAGE,
   getBiomeLayout,
@@ -264,7 +265,7 @@ describe('V3.0 biome mechanics', () => {
     );
   });
 
-  it('releases an alien shield pulse and bonus score once', () => {
+  it('awards alien reactor energy once without adding personal shields', () => {
     const engine = createEngine('alien');
 
     const reactor = engine.combat.buildings.find(
@@ -289,11 +290,8 @@ describe('V3.0 biome mechanics', () => {
     );
 
     for (const segment of engine.serpent.segments) {
-      expect(segment.shieldHp).toBe(
-        5 + BIO_SHIELD_AMOUNT,
-      );
-
-      expect(segment.shieldTimer).toBeGreaterThanOrEqual(3);
+      expect(segment.shieldHp).toBe(5);
+      expect(segment.shieldTimer).toBe(1);
     }
 
     expect(engine.score).toBe(
@@ -321,11 +319,11 @@ describe('V3.0 faction registry', () => {
 
       expect(
         Object.keys(faction.buildings),
-      ).toHaveLength(4);
+      ).toHaveLength(8);
 
       expect(
         Object.keys(faction.buildingSprites),
-      ).toHaveLength(4);
+      ).toHaveLength(8);
 
       for (const archetype of faction.bosses) {
         const rig = bossRig(archetype);
@@ -559,10 +557,9 @@ describe('V4.0 Differentiated Multi-Part Boss Rigs, Locomotion & Endless Swarms'
     engine.startRun(2026);
     expect(engine.tutorialStep).toBe(0);
 
-    // Step 0 -> Step 1 on first core insertion (same color as tail -> no immediate mix)
-    const tailColor = engine.serpent.segments[engine.serpent.segments.length - 1]?.color ?? 'red';
-    const nextColor = tailColor === 'red' ? 'yellow' : 'red';
-    engine.serpent.insertCore(engine.serpent.segments.length, tailColor, 1);
+    // Start with a primary behind the repair pod so yellow can mix with it.
+    const nextColor = 'yellow';
+    engine.serpent.insertCore(engine.serpent.segments.length, 'red', 1);
     expect(engine.tutorialStep).toBe(1);
 
     // Step 1 -> Step 2 on merge/mix
@@ -583,5 +580,58 @@ describe('V4.0 Differentiated Multi-Part Boss Rigs, Locomotion & Endless Swarms'
     expect(migrated.coins).toBe(before + 45);
     expect(engine.lastRunCoins).toBe(90);
     expect(engine.claimDoubleCoinsWithAd(migrated)).toBe(0);
+  });
+});
+
+describe('V2.3 city districts', () => {
+  it.each(THEMES)('uses balanced, distinct, locally spaced %s art', theme => {
+    const { combat: c } = createEngine(theme);
+    const sprites = BIOME_FACTIONS[theme].buildingSprites;
+    const unique = new Set(Object.values(sprites));
+    expect(unique.size).toBe({ industrial: 8, cyber: 7, alien: 6 }[theme]);
+    for (const sprite of unique) {
+      expect(existsSync(`public/sprites/hd/${sprite.slice(3)}.webp`)).toBe(true);
+    }
+    for (let seed = 1; seed <= 12; seed++) {
+      c.reset(5, {}, seed, theme);
+      const lots = c.buildings.filter(b => !b.poi);
+      expect(new Set(lots.map(b => sprites[b.kind]))).toEqual(unique);
+      for (const sprite of unique) {
+        const matches = lots.filter(b => sprites[b.kind] === sprite);
+        expect(matches.length).toBeLessThan(17);
+        for (const b of matches) {
+          expect(matches.some(o => o !== b && Math.hypot(o.x - b.x, o.y - b.y) <= 320)).toBe(false);
+        }
+      }
+    }
+  });
+
+  it.each(THEMES)('detonates %s silos once, ignores POIs, and caps damage to a boss', theme => {
+    const { combat: c, serpent: s } = createEngine(theme);
+    const silo = c.buildings.find(b => b.kind === 'silo' && !b.poi)!;
+    const { x, y } = silo;
+    s.headX = x;
+    s.headY = y;
+    const before = s.headCoreHp;
+    const near = c.spawnEnemy('tank', x + 155, y, s);
+    const far = c.spawnEnemy('tank', x + 156, y, s);
+    const boss = c.spawnBoss(1, x, y, undefined, false);
+    boss.x = x; boss.y = y;
+    near.hp = far.hp = 1000;
+    c.damageBuilding(silo.id, silo.maxHp);
+    c.damageBuilding(silo.id, silo.maxHp);
+    expect(near.hp).toBeCloseTo(1000 - 140 * getDifficultyConfig(1).buildingHpMult);
+    expect(far.hp).toBe(1000);
+    expect(s.headCoreHp).toBe(before);
+    expect(boss.hp).toBeLessThan(boss.maxHp);
+    expect(boss.hp).toBeGreaterThanOrEqual(boss.maxHp * 0.97 - 1e-6);
+    const label = { industrial: '油罐殉爆!', cyber: '超导过载!', alien: '酸池爆裂!' }[theme];
+    expect(c.vfx.filter(f => f.text === label)).toHaveLength(1);
+    expect(c.vfx.some(f => f.kind === 'shockwave' && f.radius === 155)).toBe(true);
+    const poi = c.buildings.find(b => b.poi)!;
+    poi.kind = 'silo';
+    poi.poiActivated = true;
+    c.damageBuilding(poi.id, poi.maxHp);
+    expect(c.vfx.filter(f => f.text === label)).toHaveLength(1);
   });
 });

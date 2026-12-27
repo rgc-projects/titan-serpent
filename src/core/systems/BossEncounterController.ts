@@ -1,7 +1,7 @@
 import { getDifficultyConfig, getEscortHp } from '../data/difficulty';
 import { ENEMY_SPECS } from '../data/enemies';
 import { bossRig } from '../data/factions';
-import type { Enemy, NonBossEnemyKind } from '../types';
+import type { DifficultyTierId, Enemy, NonBossEnemyKind } from '../types';
 import { WORLD_HEIGHT, WORLD_WIDTH } from '../types';
 
 export const ESCORT_INTERCEPT_RATIO = 0;
@@ -25,8 +25,8 @@ const AIR_WING_HP_RATIO: readonly [number, number, number, number] = [0.40, 0.44
  * Computes sector-calibrated swarm unit HP (survives high-speed entry long enough to strafe
  * cleanly while remaining crisp and satisfying to shoot down across all builds).
  */
-export function getSwarmHp(kind: NonBossEnemyKind, district: number): number {
-  const cfg = getDifficultyConfig(district);
+export function getSwarmHp(kind: NonBossEnemyKind, district: number, tier: DifficultyTierId = 'easy'): number {
+  const cfg = getDifficultyConfig(district, tier);
   const ratio = kind === 'fighter_jet'
     ? AIR_WING_HP_RATIO[Math.min(3, Math.max(0, cfg.sector - 1))]
     : 0.44;
@@ -46,6 +46,7 @@ export function spawnVFormationAirWing(
   count: number,
   source: 'district' | 'carrier',
   bossId?: number,
+  tier: DifficultyTierId = 'easy',
 ): number {
   const activeSwarm = host.enemies.filter((e) => e.swarm && e.hp > 0 && !e.retreating).length;
   const budget = Math.max(0, MAX_ACTIVE_SWARM_UNITS - activeSwarm);
@@ -53,7 +54,7 @@ export function spawnVFormationAirWing(
   if (actual <= 0) return 0;
 
   const spec = ENEMY_SPECS.fighter_jet;
-  const hp = getSwarmHp('fighter_jet', district);
+  const hp = getSwarmHp('fighter_jet', district, tier);
   const bounty = Math.max(5, Math.round(spec.bounty * 0.32));
   const fx = Math.cos(heading);
   const fy = Math.sin(heading);
@@ -110,11 +111,14 @@ export function spawnVFormationAirWing(
  * - Alien Broodmother: rooted ground egg-sac gestation -> endless crawling beetle + sky-wing bio-swarms!
  */
 export class BossEncounterController {
-  bossId: number | null = null;
+  bossIds: number[] = [];
+  get bossId(): number | null { return this.bossIds[0] ?? null; }
+  set bossId(id: number | null) { this.bossIds = id === null ? [] : [id]; }
   bossElapsed = 0;
   firstWaveCleared = false;
   firstWaveEscortTotal = 0;
   lastEscortDeathSec = -99;
+  private escortHpScale = 1;
   private reinforceTriggered: boolean[] = [];
   private endlessWaveTimer = 0;
   private endlessWaveIndex = 0;
@@ -122,16 +126,21 @@ export class BossEncounterController {
   private deckBrokenNotified = false;
 
   reset(): void {
-    this.bossId = null;
+    this.bossIds = [];
     this.bossElapsed = 0;
     this.firstWaveCleared = false;
     this.firstWaveEscortTotal = 0;
     this.lastEscortDeathSec = -99;
+    this.escortHpScale = 1;
     this.reinforceTriggered = [];
     this.endlessWaveTimer = 0;
     this.endlessWaveIndex = 0;
     this.broodPendingRelease = false;
     this.deckBrokenNotified = false;
+  }
+
+  registerAdditionalBoss(bossId: number): void {
+    if (!this.bossIds.includes(bossId)) this.bossIds.push(bossId);
   }
 
   beginEncounter(
@@ -141,17 +150,21 @@ export class BossEncounterController {
     targetX: number,
     targetY: number,
     deployEscorts: boolean,
+    tier: DifficultyTierId = 'easy',
+    escortHpScale = 1,
+    extraBossIds: readonly number[] = [],
   ): void {
     this.reset();
-    this.bossId = boss.id;
-    const cfg = getDifficultyConfig(district);
+    this.bossIds = [boss.id, ...extraBossIds.filter((id) => id !== boss.id)];
+    this.escortHpScale = Math.max(1, escortHpScale);
+    const cfg = getDifficultyConfig(district, tier);
     this.reinforceTriggered = cfg.reinforcementSchedule.map(() => false);
     this.endlessWaveTimer = 2.8;
 
     let keptElite = false;
     let keptRegular = 0;
     for (const e of host.enemies) {
-      if (e.id === boss.id || e.kind === 'boss') continue;
+      if (e.kind === 'boss') continue;
       if (e.elite) {
         if (!keptElite) {
           keptElite = true;
@@ -173,11 +186,11 @@ export class BossEncounterController {
     }
 
     // 1. Deploy heavy tactical escort anchors (`isFirstEscortWave: true`)
-    this.spawnFormationWave(host, boss, district, cfg.escortComposition, targetX, targetY, true);
+    this.spawnFormationWave(host, boss, district, cfg.escortComposition, targetX, targetY, true, tier);
     this.firstWaveEscortTotal = cfg.escortComposition.length;
 
     // 2. Deploy cinematic opening swarm armada matched to each Boss's identity!
-    this.spawnOpeningSwarmArmada(host, boss, district, targetX, targetY);
+    this.spawnOpeningSwarmArmada(host, boss, district, targetX, targetY, tier);
 
     const rig = bossRig(boss.bossArchetype);
     if (rig === 'helicarrier') {
@@ -190,12 +203,12 @@ export class BossEncounterController {
   }
 
   notifyEscortKilled(host: BossEncounterHost, killed: Enemy): void {
-    if (killed.escortBossId === undefined || killed.escortBossId !== this.bossId) return;
+    if (killed.escortBossId === undefined || !this.bossIds.includes(killed.escortBossId)) return;
     if (killed.swarm) return;
     this.lastEscortDeathSec = this.bossElapsed;
     if (this.firstWaveCleared || !killed.isFirstEscortWave) return;
     const remainingFirstWave = host.enemies.some(
-      (e) => e.id !== killed.id && e.escortBossId === this.bossId && e.isFirstEscortWave && e.hp > 0,
+      (e) => e.id !== killed.id && e.escortBossId !== undefined && this.bossIds.includes(e.escortBossId) && e.isFirstEscortWave && e.hp > 0,
     );
     if (remainingFirstWave) return;
     this.firstWaveCleared = true;
@@ -210,9 +223,16 @@ export class BossEncounterController {
     targetY: number,
     allowReinforce: boolean,
     inBurstRespite: boolean,
+    tier: DifficultyTierId = 'easy',
   ): void {
-    if (this.bossId === null) return;
-    const boss = host.enemies.find((e) => e.id === this.bossId);
+    if (this.bossIds.length === 0) return;
+    // Prune dead bosses & seamlessly promote next surviving flagship to lead!
+    this.bossIds = this.bossIds.filter((id) => host.enemies.some((e) => e.id === id && e.hp > 0));
+    if (this.bossIds.length === 0) {
+      this.reset();
+      return;
+    }
+    const boss = host.enemies.find((e) => e.id === this.bossIds[0]);
     if (!boss) {
       this.reset();
       return;
@@ -220,7 +240,7 @@ export class BossEncounterController {
     this.bossElapsed += dt;
     if (!allowReinforce || inBurstRespite) return;
 
-    const cfg = getDifficultyConfig(district);
+    const cfg = getDifficultyConfig(district, tier);
     const rig = bossRig(boss.bossArchetype);
 
     // 1. EARTH HELICARRIER: Endless multi-angle V-formation fighter waves as long as Boss lives!
@@ -242,7 +262,7 @@ export class BossEncounterController {
           const deckHeading = Math.atan2(targetY - boss.y, targetX - boss.x);
           ox = boss.x + Math.cos(deckHeading) * 48;
           oy = boss.y + Math.sin(deckHeading) * 48;
-          const launched = spawnVFormationAirWing(host, district, ox, oy, deckHeading, wingSize, 'carrier', boss.id);
+          const launched = spawnVFormationAirWing(host, district, ox, oy, deckHeading, wingSize, 'carrier', boss.id, tier);
           if (launched > 0) {
             host.pushVfx('shockwave', boss.x, boss.y, 120, '#7dd3fc', 0.38);
           }
@@ -252,7 +272,7 @@ export class BossEncounterController {
           ox = Math.max(120, Math.min(WORLD_WIDTH - 120, targetX + Math.cos(bearing) * 560));
           oy = Math.max(120, Math.min(WORLD_HEIGHT - 120, targetY + Math.sin(bearing) * 560));
           const heading = Math.atan2(targetY - oy, targetX - ox);
-          spawnVFormationAirWing(host, district, ox, oy, heading, wingSize, 'carrier', boss.id);
+          spawnVFormationAirWing(host, district, ox, oy, heading, wingSize, 'carrier', boss.id, tier);
         }
       }
     }
@@ -272,7 +292,7 @@ export class BossEncounterController {
         const ox = Math.max(120, Math.min(WORLD_WIDTH - 120, targetX + Math.cos(bearing) * 520));
         const oy = Math.max(120, Math.min(WORLD_HEIGHT - 120, targetY + Math.sin(bearing) * 520));
         const heading = Math.atan2(targetY - oy, targetX - ox);
-        const launched = spawnVFormationAirWing(host, district, ox, oy, heading, bayDestroyed ? 4 : 6, 'carrier', boss.id);
+        const launched = spawnVFormationAirWing(host, district, ox, oy, heading, bayDestroyed ? 4 : 6, 'carrier', boss.id, tier);
         if (launched > 0) {
           host.pushVfx('shockwave', ox, oy, 92, '#56e7ff', 0.4);
         }
@@ -290,9 +310,9 @@ export class BossEncounterController {
         this.broodPendingRelease = false;
         const groundCount = sacsAlive === 2 ? 5 : sacsAlive === 1 ? 3 : 2;
         const airCount = sacsAlive === 2 ? 3 : sacsAlive === 1 ? 2 : 1;
-        this.spawnGroundSwarmRing(host, boss, district, 'humvee', groundCount, targetX, targetY);
+        this.spawnGroundSwarmRing(host, boss, district, 'humvee', groundCount, targetX, targetY, tier);
         const heading = Math.atan2(targetY - boss.y, targetX - boss.x);
-        spawnVFormationAirWing(host, district, boss.x, boss.y, heading, airCount, 'carrier', boss.id);
+        spawnVFormationAirWing(host, district, boss.x, boss.y, heading, airCount, 'carrier', boss.id, tier);
         host.pushVfx('shockwave', boss.x, boss.y, 165, '#4ade80', 0.52);
         host.pushVfx('floating_text', boss.x, boss.y - boss.radius - 20, 15, '#86efac', 1.05, `虫群孵化 ×${groundCount + airCount}！`);
       }
@@ -310,7 +330,7 @@ export class BossEncounterController {
       }
     }
 
-    const activeHeavyEscorts = host.enemies.filter((e) => e.escortBossId === boss.id && !e.swarm && e.hp > 0).length;
+    const activeHeavyEscorts = host.enemies.filter((e) => e.escortBossId !== undefined && this.bossIds.includes(e.escortBossId) && !e.swarm && e.hp > 0).length;
 
     for (let i = 0; i < cfg.reinforcementSchedule.length; i += 1) {
       if (this.reinforceTriggered[i]) continue;
@@ -327,11 +347,11 @@ export class BossEncounterController {
       if (!canReinforce) continue;
 
       this.reinforceTriggered[i] = true;
-      this.spawnFormationWave(host, boss, district, cfg.reinforcementComposition, targetX, targetY, false);
+      this.spawnFormationWave(host, boss, district, cfg.reinforcementComposition, targetX, targetY, false, tier);
       if (rig === 'kaiju_mech' || rig === 'cyber_arbiter' || rig === 'alien_colossus') {
-        this.spawnGroundSwarmRing(host, boss, district, 'scout_mech', 5, targetX, targetY);
+        this.spawnGroundSwarmRing(host, boss, district, 'scout_mech', 5, targetX, targetY, tier);
       } else if (rig === 'dreadnought') {
-        this.spawnGroundSwarmRing(host, boss, district, 'humvee', 5, targetX, targetY);
+        this.spawnGroundSwarmRing(host, boss, district, 'humvee', 5, targetX, targetY, tier);
       }
       host.pushVfx('floating_text', boss.x, boss.y - boss.radius - 18, 16, '#fde047', 1.15, '⚠ 敌方护卫增援抵达！');
       break;
@@ -344,6 +364,7 @@ export class BossEncounterController {
     district: number,
     targetX: number,
     targetY: number,
+    tier: DifficultyTierId = 'easy',
   ): void {
     const rig = bossRig(boss.bossArchetype);
     const heading = Math.atan2(targetY - boss.y, targetX - boss.x);
@@ -353,24 +374,24 @@ export class BossEncounterController {
     if (rig === 'helicarrier') {
       // Massive Multi-Angle Sky Armada: Twin flanking V-wings + cross-angle overhead squadron (14-16 jets!)
       const perWing = district >= 7 ? 7 : 6;
-      spawnVFormationAirWing(host, district, boss.x + rx * 175, boss.y + ry * 175, heading, perWing, 'carrier', boss.id);
-      spawnVFormationAirWing(host, district, boss.x - rx * 175, boss.y - ry * 175, heading, perWing, 'carrier', boss.id);
+      spawnVFormationAirWing(host, district, boss.x + rx * 175, boss.y + ry * 175, heading, perWing, 'carrier', boss.id, tier);
+      spawnVFormationAirWing(host, district, boss.x - rx * 175, boss.y - ry * 175, heading, perWing, 'carrier', boss.id, tier);
     } else if (rig === 'cyber_matrix') {
       // Twin Cyber Interceptor Wings flanking the Prism Fortress (10-12 jets!)
       const perWing = district >= 7 ? 6 : 5;
-      spawnVFormationAirWing(host, district, boss.x + rx * 165, boss.y + ry * 165, heading, perWing, 'carrier', boss.id);
-      spawnVFormationAirWing(host, district, boss.x - rx * 165, boss.y - ry * 165, heading, perWing, 'carrier', boss.id);
+      spawnVFormationAirWing(host, district, boss.x + rx * 165, boss.y + ry * 165, heading, perWing, 'carrier', boss.id, tier);
+      spawnVFormationAirWing(host, district, boss.x - rx * 165, boss.y - ry * 165, heading, perWing, 'carrier', boss.id, tier);
     } else if (rig === 'alien_broodmother') {
       // Living Zerg Brood Swarm: Crawling ground beetles + airborne bio-flyers erupting around the Hive!
-      this.spawnGroundSwarmRing(host, boss, district, 'humvee', 7, targetX, targetY);
-      spawnVFormationAirWing(host, district, boss.x + rx * 130, boss.y + ry * 130, heading, 5, 'carrier', boss.id);
+      this.spawnGroundSwarmRing(host, boss, district, 'humvee', 7, targetX, targetY, tier);
+      spawnVFormationAirWing(host, district, boss.x + rx * 130, boss.y + ry * 130, heading, 5, 'carrier', boss.id, tier);
     } else if (rig === 'kaiju_mech' || rig === 'cyber_arbiter' || rig === 'alien_colossus') {
-      this.spawnGroundSwarmRing(host, boss, district, 'scout_mech', district >= 6 ? 7 : 6, targetX, targetY);
-      spawnVFormationAirWing(host, district, boss.x + rx * 150, boss.y + ry * 150, heading, district >= 6 ? 5 : 4, 'carrier', boss.id);
+      this.spawnGroundSwarmRing(host, boss, district, 'scout_mech', district >= 6 ? 7 : 6, targetX, targetY, tier);
+      spawnVFormationAirWing(host, district, boss.x + rx * 150, boss.y + ry * 150, heading, district >= 6 ? 5 : 4, 'carrier', boss.id, tier);
     } else {
-      this.spawnGroundSwarmRing(host, boss, district, 'humvee', 6, targetX, targetY);
+      this.spawnGroundSwarmRing(host, boss, district, 'humvee', 6, targetX, targetY, tier);
       if (district >= 2) {
-        spawnVFormationAirWing(host, district, boss.x - rx * 150, boss.y - ry * 150, heading, 5, 'carrier', boss.id);
+        spawnVFormationAirWing(host, district, boss.x - rx * 150, boss.y - ry * 150, heading, 5, 'carrier', boss.id, tier);
       }
     }
   }
@@ -383,13 +404,14 @@ export class BossEncounterController {
     count: number,
     targetX: number,
     targetY: number,
+    tier: DifficultyTierId = 'easy',
   ): void {
     const activeSwarm = host.enemies.filter((e) => e.swarm && e.hp > 0 && !e.retreating).length;
     const actual = Math.min(count, Math.max(0, MAX_ACTIVE_SWARM_UNITS - activeSwarm));
     if (actual <= 0) return;
 
     const spec = ENEMY_SPECS[kind];
-    const hp = getSwarmHp(kind, district);
+    const hp = getSwarmHp(kind, district, tier);
     const bounty = Math.max(4, Math.round(spec.bounty * 0.35));
     const baseAng = Math.atan2(targetY - boss.y, targetX - boss.x);
 
@@ -436,8 +458,9 @@ export class BossEncounterController {
     targetX: number,
     targetY: number,
     isFirstWave: boolean,
+    tier: DifficultyTierId = 'easy',
   ): void {
-    const cfg = getDifficultyConfig(district);
+    const cfg = getDifficultyConfig(district, tier);
     const fwd = boss.angle;
     const fx = Math.cos(fwd);
     const fy = Math.sin(fwd);
@@ -457,7 +480,7 @@ export class BossEncounterController {
           : 90 + rank * 38;
       const ex = Math.max(120, Math.min(WORLD_WIDTH - 120, boss.x + fx * forwardOff + rx * lateral));
       const ey = Math.max(120, Math.min(WORLD_HEIGHT - 120, boss.y + fy * forwardOff + ry * lateral));
-      const hp = getEscortHp(kind, cfg);
+      const hp = getEscortHp(kind, cfg, this.escortHpScale);
       const ang = Math.atan2(targetY - ey, targetX - ex);
       host.enemies.push({
         id: host.allocGameplayId(),

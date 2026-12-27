@@ -1,6 +1,130 @@
-import type { BossComponent, BossPartKey, BossTier, DamageWindow, Enemy, EnemyKind, NonBossEnemyKind } from '../types';
+import type { BossArchetype, BossComponent, BossPartKey, BossTier, CoreTier, DamageWindow, DifficultyTierId, Enemy, EnemyKind, NonBossEnemyKind, ThemeId } from '../types';
+import type { StartSector } from './armory';
 import { getBossTierSpec } from './bossTiers';
 import { ENEMY_SPECS } from './enemies';
+
+export interface DifficultyTierSpec {
+  readonly id: DifficultyTierId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly badge: string;
+  readonly desc: string;
+  readonly rec: string;
+  readonly accent: string;
+  readonly unlockDistrict: StartSector;
+  /** Smooth D1 -> D2 -> D3 -> D4+ enemy & boss HP ramp (avoids dull D1 bullet-sponges on Hard/Hell!) */
+  readonly enemyHpByDistrict: readonly [number, number, number, number];
+  /** Restrained D1 -> D2 -> D3+ building HP ramp so early city-smashing stays snappy */
+  readonly buildingHpByDistrict: readonly [number, number, number];
+  readonly damageMult: number;
+  readonly shieldBreakMult: number;
+  readonly coinMult: number;
+  readonly orbitalUnlockDistrict: number;
+  readonly orbitalCooldown: number;
+  readonly orbitalBarrageCooldown: number;
+  readonly orbitalSalvoStagger: number;
+  readonly healSuppressRatio: number;
+}
+
+export const DIFFICULTY_TIERS: Record<DifficultyTierId, DifficultyTierSpec> = {
+  easy: {
+    id: 'easy',
+    name: '简单难度',
+    shortName: '简单',
+    badge: '新手推荐',
+    desc: '标准敌军血攻与节奏，第6区起开启天基预警打击',
+    rec: '收益 1.0× · 适合轻松发育',
+    accent: '#34d399',
+    unlockDistrict: 1,
+    enemyHpByDistrict: [1.00, 1.00, 1.00, 1.00],
+    buildingHpByDistrict: [1.00, 1.00, 1.00],
+    damageMult: 1.00,
+    shieldBreakMult: 1.00,
+    coinMult: 1.00,
+    orbitalUnlockDistrict: 6,
+    orbitalCooldown: 38,
+    orbitalBarrageCooldown: 78,
+    orbitalSalvoStagger: 0.50,
+    healSuppressRatio: 0.55,
+  },
+  normal: {
+    id: 'normal',
+    name: '普通难度',
+    shortName: '普通',
+    badge: '进阶挑战',
+    desc: '全程敌血 1.45× / 敌伤 1.18×，第5区起天基打击压制',
+    rec: '收益 1.35× · 推荐 8+ 节蛇身',
+    accent: '#38bdf8',
+    unlockDistrict: 4,
+    enemyHpByDistrict: [1.25, 1.35, 1.45, 1.45],
+    buildingHpByDistrict: [1.06, 1.09, 1.12],
+    damageMult: 1.18,
+    shieldBreakMult: 1.15,
+    coinMult: 1.35,
+    orbitalUnlockDistrict: 5,
+    orbitalCooldown: 32,
+    orbitalBarrageCooldown: 68,
+    orbitalSalvoStagger: 0.44,
+    healSuppressRatio: 0.55,
+  },
+  hard: {
+    id: 'hard',
+    name: '困难难度',
+    shortName: '困难',
+    badge: '⚠ 高危预警',
+    desc: '全程敌血 2.1× / 破盾 1.4×，第4区起高频天基打击',
+    rec: '收益 1.75× · 推荐 12+ 节含★2',
+    accent: '#c084fc',
+    unlockDistrict: 7,
+    enemyHpByDistrict: [1.55, 1.80, 2.10, 2.10],
+    buildingHpByDistrict: [1.12, 1.18, 1.25],
+    damageMult: 1.38,
+    shieldBreakMult: 1.40,
+    coinMult: 1.75,
+    orbitalUnlockDistrict: 4,
+    orbitalCooldown: 28,
+    orbitalBarrageCooldown: 58,
+    orbitalSalvoStagger: 0.40,
+    healSuppressRatio: 0.55,
+  },
+  hell: {
+    id: 'hell',
+    name: '地狱难度',
+    shortName: '地狱',
+    badge: '☠ 极高难度',
+    desc: '全程敌血 3.0× / 破盾 1.7× / 强减疗，第3区起天基轰炸',
+    rec: '收益 2.30× · 推荐 18+ 节高星',
+    accent: '#fb7185',
+    unlockDistrict: 10,
+    enemyHpByDistrict: [1.90, 2.40, 2.65, 3.00],
+    buildingHpByDistrict: [1.20, 1.30, 1.40],
+    damageMult: 1.60,
+    shieldBreakMult: 1.70,
+    coinMult: 2.30,
+    orbitalUnlockDistrict: 3,
+    orbitalCooldown: 24,
+    orbitalBarrageCooldown: 50,
+    orbitalSalvoStagger: 0.38,
+    healSuppressRatio: 0.65,
+  },
+};
+
+export const DIFFICULTY_ORDER: readonly DifficultyTierId[] = ['easy', 'normal', 'hard', 'hell'];
+
+export function sectorToDifficultyTier(sector: StartSector): DifficultyTierId {
+  if (sector >= 10) return 'hell';
+  if (sector >= 7) return 'hard';
+  if (sector >= 4) return 'normal';
+  return 'easy';
+}
+
+export function difficultyTierToSector(tier: DifficultyTierId): StartSector {
+  return DIFFICULTY_TIERS[tier].unlockDistrict;
+}
+
+export function isDifficultyTierUnlocked(tier: DifficultyTierId, bestDistrict: number): boolean {
+  return bestDistrict >= DIFFICULTY_TIERS[tier].unlockDistrict;
+}
 
 export type TacticalSquadId =
   | 'humvee_3'
@@ -19,6 +143,7 @@ export type EliteTierCode = 'E1' | 'E2' | 'E3' | 'E4' | 'E5' | 'E6';
 
 export interface DifficultyConfig {
   readonly district: number;
+  readonly tier: DifficultyTierId;
   readonly sector: number;
   readonly stageInSector: 0 | 1 | 2;
   readonly targetDestruction: number;
@@ -30,6 +155,15 @@ export interface DifficultyConfig {
   readonly bossDmgMult: number;
   readonly bossHp: number;
   readonly bossTier: BossTier;
+  readonly shieldBreakMult: number;
+  readonly coinMult: number;
+  readonly orbitalEnabled: boolean;
+  readonly orbitalCooldown: number;
+  readonly orbitalBarrageEnabled: boolean;
+  readonly orbitalBarrageCooldown: number;
+  readonly orbitalBarrageCount: number;
+  readonly orbitalSalvoStagger: number;
+  readonly healSuppressRatio: number;
   readonly spawnInterval: number;
   readonly timeRampRate: number;
   readonly maxNonBossEnemies: number;
@@ -145,7 +279,7 @@ export function isEliteDue(ratio: number, timeRatio: number, phase: number): boo
   return timeRatio >= ratio || (phase >= ratio && timeRatio >= ratio - 0.07);
 }
 
-export function getDifficultyConfig(district: number): DifficultyConfig {
+export function getDifficultyConfig(district: number, tier: DifficultyTierId = 'easy'): DifficultyConfig {
   const safe = Math.max(1, Math.floor(Number.isFinite(district) ? district : 1));
   const sector = Math.floor((safe - 1) / 3) + 1;
   const stageInSector = ((safe - 1) % 3) as 0 | 1 | 2;
@@ -153,22 +287,37 @@ export function getDifficultyConfig(district: number): DifficultyConfig {
   const clearRepairHp = isSectorFinale ? 22 : 8;
   const postSectorQuietSec = safe > 1 && stageInSector === 0 ? 2.5 : 0;
 
+  const tSpec = DIFFICULTY_TIERS[tier] ?? DIFFICULTY_TIERS.easy;
+  const tierEnemyHp = tSpec.enemyHpByDistrict[Math.min(3, safe - 1)];
+  const tierBldgHp = tSpec.buildingHpByDistrict[Math.min(2, safe - 1)];
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+
   if (safe <= ANCHORS.length) {
     const a = ANCHORS[safe - 1];
     const tierSpec = getBossTierSpec(a.bossTier, true);
     return {
       district: safe,
+      tier: tSpec.id,
       sector,
       stageInSector,
       targetDestruction: a.targetDestruction,
       minPreBossSec: a.minPreBossSec,
-      enemyHpMult: a.enemyHpMult,
+      enemyHpMult: round2(a.enemyHpMult * tierEnemyHp),
       escortHpMult: a.escortHpMult,
-      buildingHpMult: a.buildingHpMult,
-      enemyDmgMult: a.enemyDmgMult,
-      bossDmgMult: a.bossDmgMult,
-      bossHp: a.bossHp,
+      buildingHpMult: round2(a.buildingHpMult * tierBldgHp),
+      enemyDmgMult: round2(a.enemyDmgMult * tSpec.damageMult),
+      bossDmgMult: round2(a.bossDmgMult * tSpec.damageMult),
+      bossHp: 100 * Math.round((a.bossHp * tierEnemyHp) / 100),
       bossTier: a.bossTier,
+      shieldBreakMult: tSpec.shieldBreakMult,
+      coinMult: tSpec.coinMult,
+      orbitalEnabled: safe >= tSpec.orbitalUnlockDistrict,
+      orbitalCooldown: tSpec.orbitalCooldown,
+      orbitalBarrageEnabled: safe >= tSpec.orbitalUnlockDistrict + 1,
+      orbitalBarrageCooldown: tSpec.orbitalBarrageCooldown,
+      orbitalBarrageCount: safe >= tSpec.orbitalUnlockDistrict + 2 ? 3 : 2,
+      orbitalSalvoStagger: tSpec.orbitalSalvoStagger,
+      healSuppressRatio: tSpec.healSuppressRatio,
       spawnInterval: a.spawnInterval,
       timeRampRate: a.timeRampRate,
       maxNonBossEnemies: a.maxNonBossEnemies,
@@ -185,9 +334,13 @@ export function getDifficultyConfig(district: number): DifficultyConfig {
     };
   }
 
-  // Endless D13+ capped smoothly at D48 (n <= 36) to guarantee finite stats and stable mobile perf
+  // Endless D13+: softly-capped damage (ZERO stray-bullet oneshots!), accelerated D13-D15 HP catch-up
+  // (1.12/1.09 early -> 1.06/1.07 late), escalating shieldBreak & tighter Orbital Strike cadence!
   const n = Math.min(36, safe - 12);
-  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const early = Math.min(n, 3);
+  const late = Math.max(0, n - 3);
+  const bossGrowth = Math.pow(1.12, early) * Math.pow(1.06, late);
+  const enemyGrowth = Math.pow(1.09, early) * Math.pow(1.07, late);
   const tierSpec = getBossTierSpec(4, true);
   const dmgStage = [0.93, 0.975, 1][stageInSector];
   const bossDmgStage = [0.94, 0.98, 1][stageInSector];
@@ -196,17 +349,27 @@ export function getDifficultyConfig(district: number): DifficultyConfig {
 
   return {
     district: safe,
+    tier: tSpec.id,
     sector,
     stageInSector,
     targetDestruction: [180, 184, 188][stageInSector],
     minPreBossSec: [60, 63, 66][stageInSector],
-    enemyHpMult: round2(21.5 * Math.pow(1.04, n)),
+    enemyHpMult: round2(21.5 * enemyGrowth * tierEnemyHp),
     escortHpMult: round2(Math.max(6.0, 8.1 / Math.pow(1.025, n))),
-    buildingHpMult: round2(14.0 * Math.pow(1.025, n)),
-    enemyDmgMult: round2((6.10 + 4.80 * n / (n + 24)) * dmgStage),
-    bossDmgMult: round2((4.00 + 3.00 * n / (n + 24)) * bossDmgStage),
-    bossHp: 100 * Math.round(1380 * Math.pow(1.035, n) * hpStage),
+    buildingHpMult: round2(14.0 * Math.pow(1.025, n) * tierBldgHp),
+    enemyDmgMult: round2((6.10 + 4.80 * n / (n + 24)) * dmgStage * tSpec.damageMult),
+    bossDmgMult: round2((4.00 + 3.00 * n / (n + 24)) * bossDmgStage * tSpec.damageMult),
+    bossHp: 100 * Math.round(1380 * bossGrowth * hpStage * tierEnemyHp),
     bossTier: 4,
+    shieldBreakMult: round2(tSpec.shieldBreakMult + Math.min(0.60, 0.08 * Math.floor(n / 3))),
+    coinMult: tSpec.coinMult,
+    orbitalEnabled: true,
+    orbitalCooldown: Math.max(18, tSpec.orbitalCooldown - n),
+    orbitalBarrageEnabled: true,
+    orbitalBarrageCooldown: Math.max(38, tSpec.orbitalBarrageCooldown - n),
+    orbitalBarrageCount: 3,
+    orbitalSalvoStagger: tSpec.orbitalSalvoStagger,
+    healSuppressRatio: tSpec.healSuppressRatio,
     spawnInterval: round2(Math.max(1.12, baseInterval - 0.01 * Math.floor((n - 1) / 3))),
     timeRampRate: 0.011,
     maxNonBossEnemies: 34,
@@ -252,10 +415,133 @@ export function shouldSpawnBoss(elapsed: number, destruction: number, cfg: Diffi
 }
 
 /** Dedicated Boss Escort HP formula (keeps escorts alive 5–10s so dismantling formations matters!) */
-export function getEscortHp(kind: NonBossEnemyKind, cfg: DifficultyConfig): number {
+export function getEscortHp(kind: NonBossEnemyKind, cfg: DifficultyConfig, escortHpScale = 1): number {
   const baseHp = ENEMY_SPECS[kind].baseHp;
   const formationHp = 80 + 0.18 * (baseHp - 100);
-  return Math.max(60, Math.round(formationHp * cfg.enemyHpMult * cfg.escortHpMult));
+  return Math.max(60, Math.round(formationHp * cfg.enemyHpMult * cfg.escortHpMult * Math.max(1, escortHpScale)));
+}
+
+export interface LongSerpentAdaptiveScales {
+  readonly bossHpScale: number;
+  readonly enemyHpScale: number;
+  readonly escortHpScale: number;
+}
+
+/**
+ * D13+ Endless Long-Serpent Adaptive HP (ONLY scales enemy/Boss HP, ZERO damage increase!):
+ * - D1..D12 or <=35 segments: strictly 1.0x (never penalizes normal progression or low-star long snakes)
+ * - D13+ & >35 segments: scales smoothly by both extra length and ★2/★3 star density (up to +75% Boss / +25% Enemy / +15% Escort)
+ */
+export function computeLongSerpentAdaptiveScales(
+  district: number,
+  segments: ReadonlyArray<{ tier: CoreTier }>,
+): LongSerpentAdaptiveScales {
+  const len = segments.length;
+  if (district <= 12 || len <= 35) {
+    return { bossHpScale: 1, enemyHpScale: 1, escortHpScale: 1 };
+  }
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const lengthFactor = clamp01((len - 35) / 50);
+  let t2 = 0;
+  let t3 = 0;
+  for (const s of segments) {
+    if (s.tier === 2) t2 += 1;
+    else if (s.tier === 3) t3 += 1;
+  }
+  const starFactor = clamp01((t2 + 2 * t3) / Math.max(1, len * 1.34));
+  const districtFactor = clamp01((district - 12) / 3);
+  const power = lengthFactor * starFactor * districtFactor;
+  return {
+    bossHpScale: Number((1 + 0.75 * power).toFixed(4)),
+    enemyHpScale: Number((1 + 0.25 * power).toFixed(4)),
+    escortHpScale: Number((1 + 0.15 * power).toFixed(4)),
+  };
+}
+
+export interface BossFormationPlan {
+  readonly archetypes: readonly BossArchetype[];
+  readonly perBossHpRatio: number;
+  readonly label: string;
+}
+
+/**
+ * Multi-Boss Fleet Progression Plan across Industrial / Cyber / Alien biomes:
+ * - D1..D8 & D10..D11: Classic Single Flagship (100% HP)
+ * - D9 & D12 Sector Finales: Twin Mixed Boss Armada (62% HP each, 124% total)
+ * - D13..D17 Endless: Alternates Twin Same-Type (e.g. 2x Helicarrier) & Twin Mixed (62% HP each)
+ * - D18+ Deep Endless: Triple Ultimate Armada (3x Same-Type or 3-Way Mixed, 46% HP each, 138% total)
+ */
+export function getBossFormationPlan(district: number, theme: ThemeId, fallbackSingle: BossArchetype): BossFormationPlan {
+  const d = Math.max(1, Math.floor(district));
+  if (d <= 8 || d === 10 || d === 11) {
+    return { archetypes: [fallbackSingle], perBossHpRatio: 1, label: '' };
+  }
+  const mixedDuo: Record<ThemeId, readonly BossArchetype[]> = {
+    industrial: ['helicarrier', 'kaiju_mech'],
+    cyber: ['cyber_carrier', 'cyber_arbiter'],
+    alien: ['alien_leviathan', 'alien_matriarch'],
+  };
+  if (d === 9 || d === 12) {
+    return { archetypes: mixedDuo[theme], perBossHpRatio: 0.62, label: '双旗舰联合舰队' };
+  }
+  if (d <= 17) {
+    const idx = d - 13;
+    if (idx % 2 === 0) {
+      const twinPools: Record<ThemeId, ReadonlyArray<readonly BossArchetype[]>> = {
+        industrial: [['helicarrier', 'helicarrier'], ['kaiju_mech', 'kaiju_mech'], ['dreadnought', 'dreadnought']],
+        cyber: [['cyber_carrier', 'cyber_carrier'], ['cyber_arbiter', 'cyber_arbiter']],
+        alien: [['alien_leviathan', 'alien_leviathan'], ['alien_matriarch', 'alien_matriarch']],
+      };
+      const pool = twinPools[theme];
+      return { archetypes: pool[Math.floor(idx / 2) % pool.length], perBossHpRatio: 0.62, label: '双同型旗舰编队' };
+    }
+    return { archetypes: mixedDuo[theme], perBossHpRatio: 0.62, label: '双旗舰混编舰队' };
+  }
+  // D18+ Deep Endless: Triple Boss Armada (alternating triple same-type & triple mixed!)
+  const idx3 = d - 18;
+  const triplePools: Record<ThemeId, ReadonlyArray<{ archetypes: readonly BossArchetype[]; label: string }>> = {
+    industrial: [
+      { archetypes: ['helicarrier', 'helicarrier', 'helicarrier'], label: '三母舰空天舰队' },
+      { archetypes: ['helicarrier', 'kaiju_mech', 'dreadnought'], label: '海陆空三巨头联军' },
+      { archetypes: ['kaiju_mech', 'kaiju_mech', 'helicarrier'], label: '双天罚护航编队' },
+    ],
+    cyber: [
+      { archetypes: ['cyber_carrier', 'cyber_carrier', 'cyber_carrier'], label: '三棱镜矩阵舰队' },
+      { archetypes: ['cyber_carrier', 'cyber_carrier', 'cyber_arbiter'], label: '星网三核联军' },
+      { archetypes: ['cyber_arbiter', 'cyber_arbiter', 'cyber_carrier'], label: '双仲裁突袭舰队' },
+    ],
+    alien: [
+      { archetypes: ['alien_leviathan', 'alien_leviathan', 'alien_leviathan'], label: '三母体虫群天灾' },
+      { archetypes: ['alien_leviathan', 'alien_leviathan', 'alien_matriarch'], label: '双巢皇虫族联军' },
+      { archetypes: ['alien_matriarch', 'alien_matriarch', 'alien_leviathan'], label: '双晶蝎猎杀编队' },
+    ],
+  };
+  const pool = triplePools[theme];
+  const pick = pool[idx3 % pool.length];
+  return { archetypes: pick.archetypes, perBossHpRatio: 0.46, label: pick.label };
+}
+
+/**
+ * Computes per-Boss HP combining Multi-Boss split, Long-Serpent Adaptive HP, and deep-endless
+ * total-fleet HP soft ceiling (empirically calibrated so ★2 & ★3 long builds both clear in ~20–38s!).
+ */
+export function computeScaledBossHp(
+  baseSingleBossHp: number,
+  bossCount: number,
+  perBossHpRatio: number,
+  adaptiveBossScale: number,
+  playerOffensePower: number,
+  district: number,
+): number {
+  const count = Math.max(1, bossCount);
+  const splitFleetBase = baseSingleBossHp * count * perBossHpRatio;
+  let fleetHp = splitFleetBase * Math.max(1, adaptiveBossScale);
+  if (district >= 13 && (count >= 2 || district >= 18)) {
+    const powerCap = Math.max(4800, playerOffensePower) * 60;
+    const floor = Math.min(splitFleetBase, 180000 * count);
+    fleetHp = Math.min(fleetHp, Math.max(floor, powerCap));
+  }
+  return Math.max(1000, Math.round(fleetHp / count / 100) * 100);
 }
 
 /** Anti-oneshot sliding window damage cap (max 28% single hit, max 45% within any 0.60s window) */

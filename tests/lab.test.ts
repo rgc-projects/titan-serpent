@@ -2,7 +2,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { GameEngine } from '../src/core/GameEngine';
+import { hasAutoMergeConflict } from '../src/core/systems/MergeResolver';
 import { BUILTIN_SCENARIOS, validateScenarioJson } from '../src/dev/lab/scenarios/presets';
+import { applyScenarioToEngine, detonateNearestSiloInEngine, triggerOrbitalInEngine } from '../src/dev/lab/scenarios/runner';
 
 function walkFiles(dir: string): string[] {
   const out: string[] = [];
@@ -114,5 +116,44 @@ describe('Titan Dev Lab determinism, golden forge scenario, and modular guardrai
       const lines = readFileSync(file, 'utf8').split(/\r?\n/).length;
       expect(lines, `${file} exceeds 450-line modular budget (${lines})`).toBeLessThanOrEqual(450);
     }
+  });
+
+  it('supports Real Combat Simulation scenario, Orbital Barrage trigger, and Silo detonation inside Lab', () => {
+    const realD6 = BUILTIN_SCENARIOS.find((s) => s.id === 'combat.real_d6')!;
+    expect(realD6).toBeDefined();
+    expect(realD6.rules.playerInvincible).toBe(false);
+    expect(realD6.rules.autoSpawn).toBe(true);
+    expect(realD6.difficulty).toBe('normal');
+
+    const e = new GameEngine();
+    applyScenarioToEngine(e, realD6, { onBossSpawn: () => {}, onDummySpawn: () => {} });
+    expect(e.district).toBe(6);
+    expect(e.difficultyTier).toBe('normal');
+    expect(e.serpent.segments).toHaveLength(24);
+    expect(e.combat.buildings.some((b) => b.kind === 'silo')).toBe(true);
+
+    triggerOrbitalInEngine(e, 'barrage', 3);
+    expect(e.combat.orbitalStrikes).toHaveLength(3);
+    expect(detonateNearestSiloInEngine(e)).toBe(true);
+  });
+
+  it('keeps all preset chains conflict-free and supports quick_dock inside Lab real_d6', () => {
+    for (const sc of BUILTIN_SCENARIOS) {
+      expect(hasAutoMergeConflict(sc.chain, true), `${sc.id} has latent merge conflict`).toBe(false);
+    }
+    const realD6 = BUILTIN_SCENARIOS.find((s) => s.id === 'combat.real_d6')!;
+    const e = new GameEngine();
+    applyScenarioToEngine(e, realD6, { onBossSpawn: () => {}, onDummySpawn: () => {} });
+    e.rewardDrops.commit({
+      id: 'lab-vault-test',
+      source: 'vault',
+      cores: [{ color: 'yellow', tier: 1 }, { color: 'yellow', tier: 1 }],
+      committed: false,
+    });
+    expect(e.airdrops.length - e.rewardDrops.ambientCount).toBe(2);
+    expect(e.startQuickDockAll()).toBe(true);
+    for (let i = 0; i < 60; i += 1) e.update(1 / 60);
+    expect(e.airdrops.length - e.rewardDrops.ambientCount).toBe(0);
+    expect(e.serpent.segments.length).toBeGreaterThanOrEqual(25);
   });
 });

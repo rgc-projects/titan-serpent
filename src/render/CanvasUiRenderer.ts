@@ -1,7 +1,8 @@
+import { domeStats } from '../core/systems/ShieldDomes';
 import { getSerpentShortLabel, getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
 import { computeHeadBaseHp } from '../core/data/survival';
 import { getBossTierSpec } from '../core/data/bossTiers';
-import { getDifficultyConfig } from '../core/data/difficulty';
+import { DIFFICULTY_TIERS, getDifficultyConfig } from '../core/data/difficulty';
 import { bossRig, getBiomeDistrictName } from '../core/data/factions';
 import { getCheapestAvailableCoreUpgrade, getMetaStats, CORE_UPGRADE_LIST, TACTICAL_TECH_LIST } from '../core/data/metaTech';
 import { THEME_PROFILES } from '../core/data/themes';
@@ -13,11 +14,11 @@ import { findNextMerge } from '../core/systems/MergeResolver';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
 import type { BossEntranceState, CoreColor, CoreTier, PrimaryColor, TechKey, ThemeId, UpgradeKey } from '../core/types';
 import { ARMORY_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
-import { headBarColor, CORE_PALETTE, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
+import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
 
-export type UiModal = 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'difficulty' | 'confirm_high_diff';
+export type UiModal = 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -30,6 +31,9 @@ export type UiActionId =
   | 'start_confirmed'
   | 'reset_easy_start'
   | 'reset_easy_only'
+  | 'resume_saved_run'
+  | 'discard_saved_run'
+  | 'confirm_new_run_overwrite'
   | 'open_difficulty'
   | 'theme_step:-1'
   | 'theme_step:1'
@@ -53,6 +57,8 @@ export type UiActionId =
   | 'revive_ad'
   | 'double_coins_ad'
   | 'restart'
+  | 'request_restart'
+  | 'confirm_restart_now'
   | 'home'
   | 'boost'
   | 'toggle_control'
@@ -212,14 +218,25 @@ export class CanvasUiRenderer {
       this.drawTopHud(engine, w, h, isMuted);
       if (engine.phase === 'playing') {
         this.drawBottomControls(engine, w, h);
+        // Decouple Boss Entrance & Orbital Alert so an active/fading beam NEVER swallows Boss intro UI!
         if (engine.bossEntrance) {
           this.drawBossEntranceOverlay(engine.bossEntrance, w, h);
-        } else if (engine.drag?.active && !engine.drag.preview) {
-          this.drawDragRecipeRibbon(engine, w, h);
-        } else if (!engine.drag?.active && engine.tutorialStep < 3) {
-          this.drawTutorialGuide(engine, w, h);
-        } else if (!engine.drag?.active) {
-          this.drawCombatBanner(engine, w, h);
+        }
+        if (engine.combat.orbitalStrikes.length > 0) {
+          this.drawOrbitalStrategicAlert(engine.combat.orbitalStrikes, w, h, engine.elapsedSec, Boolean(engine.bossEntrance));
+        }
+        // High-priority Damage Crisis Broadcast: shows IMMEDIATELY after orbital hits or rapid segment loss!
+        if (engine.crisisBanner && !engine.bossEntrance) {
+          this.drawDamageCrisisBanner(engine, w, h);
+        }
+        if (!engine.bossEntrance && engine.combat.orbitalStrikes.length === 0) {
+          if (engine.drag?.active && !engine.drag.preview) {
+            this.drawDragRecipeRibbon(engine, w, h);
+          } else if (!engine.drag?.active && engine.tutorialStep < 3) {
+            this.drawTutorialGuide(engine, w, h);
+          } else if (!engine.drag?.active && !engine.crisisBanner) {
+            this.drawCombatBanner(engine, w, h);
+          }
         }
       }
     }
@@ -229,6 +246,8 @@ export class CanvasUiRenderer {
     if (modal === 'themes') this.drawThemeModal(engine, save, w, h);
     if (modal === 'difficulty') this.drawDifficultyModal(engine, w, h);
     if (modal === 'confirm_high_diff') this.drawHighDiffConfirmModal(engine, w, h);
+    if (modal === 'confirm_restart') this.drawConfirmRestartModal(engine, w, h);
+    if (modal === 'confirm_overwrite_run') this.drawConfirmOverwriteRunModal(save, w, h);
     if (modal === 'upgrades') this.drawUpgradeModal(engine, save, w, h);
     if (modal === 'recipes') this.drawRecipeModal(w, h, engine.activeSerpent);
     if (modal === 'settings') this.drawSettingsModal(save, w, h);
@@ -858,9 +877,11 @@ export class CanvasUiRenderer {
     const canStepTheme = engine.unlockedThemes.length > 1;
 
     // 4A. High-Difficulty Safety Warning Ribbon (unmistakably floats above Control Bar whenever 困难/地狱 is active!)
+    let topRibbonY = ctrlY;
     if (isHighDiff) {
       const warnH = Math.round((portrait ? 26 : 27) * s);
       const warnY = ctrlY - Math.round(8 * s) - warnH;
+      topRibbonY = warnY;
       const pulse = 0.72 + 0.28 * Math.sin(nowSec * 6.5);
       ctx.save();
       this.drawMattePill(
@@ -892,13 +913,67 @@ export class CanvasUiRenderer {
       ctx.fillStyle = activeSector >= 10 ? '#fecdd3' : '#f3e8ff';
       ctx.font = `900 ${Math.round((portrait ? 10.8 : 11.5) * s)}px system-ui, sans-serif`;
       const warnTxt = activeSector >= 10
-        ? `☠ 高难预警：当前【地狱难度·第10区】`
-        : `⚠ 高难预警：当前【困难难度·第7区】`;
+        ? '☠ 当前：地狱难度（极限生存）'
+        : '⚠ 当前：困难难度（高压挑战）';
       ctx.fillText(warnTxt, rowX + Math.round(12 * s), warnY + warnH * 0.67, resetX - rowX - Math.round(18 * s));
       ctx.restore();
 
       this.hitRects.push({ id: 'reset_easy_only', x: resetX - 4 * s, y: warnY - 3 * s, w: resetW + 10 * s, h: warnH + 6 * s });
       this.hitRects.push({ id: 'open_difficulty', x: rowX, y: warnY - 2 * s, w: resetX - rowX - 4 * s, h: warnH + 4 * s });
+    }
+
+    // 4A-2. Seamless Mid-Run Auto-Save Resume Card (appears whenever a saved unfinished run exists!)
+    if (save.activeRun) {
+      const ar = save.activeRun;
+      const resH = Math.round((portrait ? 42 : 44) * s);
+      const resY = topRibbonY - Math.round(9 * s) - resH;
+      const tierLabel: Record<string, string> = { easy: '简单', normal: '普通', hard: '困难', hell: '地狱' };
+      const pulse = 0.78 + 0.22 * Math.sin(nowSec * 4.5);
+
+      ctx.save();
+      this.drawMattePill(rowX, resY, rowW, resH, Math.round(13 * s), 'rgba(6, 46, 38, 0.95)', '#34d399');
+      ctx.globalAlpha = pulse;
+      ctx.strokeStyle = '#6ee7b7';
+      ctx.lineWidth = Math.max(1.8, 1.8 * s);
+      this.strokeRounded(rowX, resY, rowW, resH, Math.round(13 * s));
+      ctx.globalAlpha = 1;
+
+      const discW = Math.round((portrait ? 60 : 68) * s);
+      const discH = resH - Math.round(10 * s);
+      const discX = rowX + rowW - discW - Math.round(6 * s);
+      const discY = resY + Math.round(5 * s);
+      ctx.fillStyle = 'rgba(30, 41, 59, 0.92)';
+      this.fillRounded(discX, discY, discW, discH, Math.round(9 * s));
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = Math.max(1.1, s * 0.9);
+      this.strokeRounded(discX, discY, discW, discH, Math.round(9 * s));
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('清除', discX + discW / 2, discY + discH * 0.67);
+
+      const textMax = discX - rowX - Math.round(20 * s);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${Math.round((portrait ? 13 : 14) * s)}px system-ui, sans-serif`;
+      ctx.fillText(
+        `▶ 继续上次作战 · 第${ar.district}区 · ${ar.segments.length}节`,
+        rowX + Math.round(13 * s),
+        resY + Math.round(18.5 * s),
+        textMax,
+      );
+      ctx.fillStyle = '#a7f3d0';
+      ctx.font = `700 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+      ctx.fillText(
+        `${tierLabel[ar.difficultyTier] ?? '简单'}难度 · ${THEME_PROFILES[ar.themeId].name} · 能量 ${ar.score.toLocaleString('en-US')}`,
+        rowX + Math.round(13 * s),
+        resY + Math.round(34 * s),
+        textMax,
+      );
+      ctx.restore();
+
+      this.hitRects.push({ id: 'resume_saved_run', x: rowX, y: resY - 2 * s, w: discX - rowX - 4 * s, h: resH + 4 * s });
+      this.hitRects.push({ id: 'discard_saved_run', x: discX - 2 * s, y: resY - 2 * s, w: discW + 8 * s, h: resH + 4 * s });
     }
 
     // 4B. Left Pill: Direct Map Switcher (`< [swatch] 苍穹重工港 >`)
@@ -973,7 +1048,7 @@ export class CanvasUiRenderer {
         role: '续航长蛇', accent: '#4ade80', tint: 'rgba(74, 222, 128, 0.16)', tagBg: 'rgba(74, 222, 128, 0.20)',
         tags: [
           { col: '#ef4444', label: '孢毒弹幕' },
-          { col: '#22c55e', label: '共生寄生' },
+          { col: '#22c55e', label: '共生再生' },
           { col: '#38bdf8', label: '棘刺孢盾' },
         ],
       },
@@ -1238,18 +1313,28 @@ export class CanvasUiRenderer {
   private drawTopHud(engine: GameEngine, w: number, h: number, isMuted: boolean): void {
     const ctx = this.ctx;
     const compact = h > w;
-    const boss = engine.combat.enemies.find(e => e.kind === 'boss');
-    const ratio = Math.max(0, Math.min(1, boss ? boss.hp / boss.maxHp : engine.destruction / engine.destructionTarget));
+    const bosses = engine.combat.enemies.filter(e => e.kind === 'boss');
+    const boss = bosses[0];
+    const totalBossHp = bosses.reduce((s, b) => s + b.hp, 0);
+    const totalBossMaxHp = bosses.reduce((s, b) => s + b.maxHp, 0);
+    const ratio = Math.max(0, Math.min(1, boss ? totalBossHp / Math.max(1, totalBossMaxHp) : engine.destruction / engine.destructionTarget));
     const startSec = engine.armory.selectedStartDistrict;
     const diffTag = startSec >= 10 ? '☠地狱 · ' : startSec >= 7 ? '⚠困难 · ' : startSec >= 4 ? '普通 · ' : '';
     const districtLabel = diffTag + getBiomeDistrictName(engine.combat.layout.id, engine.district) + ' · 第' + engine.district + '区';
-    const diffCfg = getDifficultyConfig(engine.district);
+    const diffCfg = getDifficultyConfig(engine.district, engine.difficultyTier);
     const bossEta = !boss && engine.destruction >= engine.destructionTarget && engine.combat.districtElapsedSec < diffCfg.minPreBossSec
       ? Math.max(1, Math.ceil(diffCfg.minPreBossSec - engine.combat.districtElapsedSec))
       : 0;
     const bossTierTag = boss ? getBossTierSpec(boss.bossTier ?? 1, true).label : '';
-    const title = boss?.bossName
-      ? `⚠ ${boss.bossName} [${bossTierTag}]`
+    const multiBoss = bosses.length > 1 || (boss && engine.combat.bossFleetTotal > 1);
+    const sameArch = bosses.length > 1 && bosses.every((b) => b.bossArchetype === bosses[0].bossArchetype);
+    const fleetName = sameArch
+      ? `${boss?.bossName ?? '旗舰'} ×${bosses.length}`
+      : bosses.map((b) => (b.bossName ?? '旗舰').split('·')[0]).slice(0, 2).join('+');
+    const title = boss
+      ? multiBoss
+        ? `⚠ 联合舰队 [${bosses.length}/${Math.max(bosses.length, engine.combat.bossFleetTotal)}] · ${fleetName}`
+        : `⚠ ${boss.bossName} [${bossTierTag}]`
       : bossEta > 0
         ? `旗舰抵达倒计时 ${bossEta}s`
         : districtLabel;
@@ -1317,7 +1402,8 @@ export class CanvasUiRenderer {
 
     const segCount = engine.serpent.segments.length;
     const nearCap = segCount >= MAX_SEGMENTS - 10;
-    const showSegBadge = nearCap || (segCount >= 10 && barW >= 220);
+    const lossFlash = engine.segmentLossFlashTimer > 0 ? Math.min(1, engine.segmentLossFlashTimer / 0.42) : 0;
+    const showSegBadge = lossFlash > 0 || nearCap || (segCount >= 10 && barW >= 220);
     let badgeWidth = 0;
     if (showSegBadge) {
       const full = segCount >= MAX_SEGMENTS;
@@ -1326,14 +1412,23 @@ export class CanvasUiRenderer {
       badgeWidth = ctx.measureText(capLabel).width + 16;
       const cxCap = barX + barW - badgeWidth;
       const cyCap = barY + barH + 5;
-      ctx.fillStyle = full ? '#713f12ee' : '#101c2dde';
-      this.fillRounded(cxCap, cyCap, badgeWidth, compact ? 24 : 20, 8);
-      ctx.strokeStyle = full ? '#fde047' : '#7dd3fc';
-      ctx.lineWidth = 1.6;
-      this.strokeRounded(cxCap, cyCap, badgeWidth, compact ? 24 : 20, 8);
+      const badgeH = compact ? 24 : 20;
+      const pulseScale = lossFlash > 0 ? 1 + 0.32 * Math.sin(lossFlash * Math.PI) : 1;
+      ctx.save();
+      if (pulseScale !== 1) {
+        ctx.translate(cxCap + badgeWidth / 2, cyCap + badgeH / 2);
+        ctx.scale(pulseScale, pulseScale);
+        ctx.translate(-(cxCap + badgeWidth / 2), -(cyCap + badgeH / 2));
+      }
+      ctx.fillStyle = lossFlash > 0 ? '#b91c1cf2' : full ? '#713f12ee' : '#101c2dde';
+      this.fillRounded(cxCap, cyCap, badgeWidth, badgeH, 8);
+      ctx.strokeStyle = lossFlash > 0 ? '#fca5a5' : full ? '#fde047' : '#7dd3fc';
+      ctx.lineWidth = lossFlash > 0 ? 2.4 : 1.6;
+      this.strokeRounded(cxCap, cyCap, badgeWidth, badgeH, 8);
       ctx.textAlign = 'center';
-      ctx.fillStyle = full ? '#fef08a' : '#e0f2fe';
+      ctx.fillStyle = lossFlash > 0 ? '#fff1f2' : full ? '#fef08a' : '#e0f2fe';
       ctx.fillText(capLabel, cxCap + badgeWidth / 2, cyCap + (compact ? 17.5 : 14.5));
+      ctx.restore();
     }
 
     const titleMaxW = showSegBadge ? Math.max(80, barW - badgeWidth - 10) : barW * 0.9;
@@ -1449,6 +1544,622 @@ export class CanvasUiRenderer {
     ctx.fillStyle = '#bafaff';
     ctx.textAlign = 'center';
     ctx.fillText(text, w / 2, y + 23, width - 20);
+    ctx.restore();
+  }
+
+  /** Shared 4-tier presentation timing profile synced to the 2-wail (~2.0s) high-pitched detect alarm + real-time UI clocks. */
+  private getOrbitalUiTiming(lead: import('../core/types').OrbitalStrike) {
+    const isBarrage = lead.salvoCount > 1;
+    const isFirst = lead.isFirstEncounter !== false;
+    const detectDur = Math.max(0.5, lead.detectDuration ?? (isBarrage ? 2.95 : 2.85));
+    // Center plate stays locked across BOTH siren wails and fades cleanly with the 2nd wail's reverb tail (~1.72s->2.00s)!
+    const stampEnd = isBarrage ? (isFirst ? 1.98 : 1.92) : (isFirst ? 2.00 : 1.95);
+    const pillStart = stampEnd - 0.16;
+    const fullBannerEnd = isBarrage ? 2.45 : 2.25;
+    const detectUiT = Math.max(lead.uiDetectSec ?? 0, Math.max(0, lead.elapsed + detectDur));
+    const acquireUiT = Math.max(lead.uiAcquireSec ?? 0, Math.max(0, lead.elapsed));
+    return { isBarrage, isFirst, detectDur, stampEnd, pillStart, fullBannerEnd, detectUiT, acquireUiT };
+  }
+
+  /**
+   * Dedicated High-Urgency Damage Crisis Broadcast Strip:
+   * Fires immediately on Orbital Strikes hitting the serpent, rapid >=3-segment losses (3.5s window),
+   * or critical head core danger (<30% HP / OSP) without ever being swallowed by `firing` orbital beams!
+   */
+  private drawDamageCrisisBanner(engine: GameEngine, w: number, h: number): void {
+    const crisis = engine.crisisBanner;
+    if (!crisis || crisis.timer <= 0) return;
+    const strikes = engine.combat.orbitalStrikes;
+    // Defer only while the full top Orbital Beat-2 banner is actively occupying the top band
+    const lead = strikes[0];
+    let hasTopOrbitalPill = false;
+    if (lead && lead.phase !== 'firing') {
+      const tm = this.getOrbitalUiTiming(lead);
+      if (lead.elapsed >= 0 && tm.acquireUiT < tm.fullBannerEnd) {
+        return;
+      }
+      const hasTopDetectPill = lead.elapsed < 0 && tm.detectUiT >= tm.pillStart;
+      const hasTopActivePill = strikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0) && tm.acquireUiT >= tm.fullBannerEnd;
+      hasTopOrbitalPill = hasTopDetectPill || hasTopActivePill;
+    }
+    const ctx = this.ctx;
+    const portrait = h > w;
+    const elapsed = crisis.maxTimer - crisis.timer;
+    const enterP = Math.min(1, elapsed / 0.14);
+    const exitP = Math.min(1, crisis.timer / 0.28);
+    const alpha = enterP * exitP;
+    if (alpha <= 0.01) return;
+
+    const pulse = 0.5 + 0.5 * Math.sin(engine.elapsedSec * 16);
+    const baseY = (portrait ? 148 : 86) + this.safeArea.top + (hasTopOrbitalPill ? 46 : 0);
+    const slideY = (1 - enterP) * -10;
+    const y = baseY + slideY;
+    const hBox = portrait ? 38 : 36;
+
+    const palette = crisis.tone === 'block'
+      ? { bg: 'rgba(8, 38, 56, 0.94)', border: '#38f8ff', accent: '#fde047', text: '#ecfeff', notch: '#0ea5e9' }
+      : crisis.tone === 'warning'
+        ? { bg: 'rgba(64, 24, 8, 0.95)', border: '#fb923c', accent: '#fde047', text: '#fff7ed', notch: '#ea580c' }
+        : { bg: 'rgba(68, 8, 18, 0.96)', border: pulse > 0.5 ? '#fca5a5' : '#ef4444', accent: '#ef4444', text: '#fff1f2', notch: '#dc2626' };
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = `900 ${portrait ? 16 : 17.5}px system-ui, sans-serif`;
+    const width = Math.min(w - 28, Math.max(240, ctx.measureText(crisis.text).width + 54));
+    const x = (w - width) / 2;
+
+    // Armored dark crisis pill with dual crimson/amber tactical chevron side notches
+    ctx.fillStyle = palette.bg;
+    this.fillRounded(x, y, width, hBox, 9);
+    ctx.strokeStyle = palette.border;
+    ctx.lineWidth = 2.2;
+    this.strokeRounded(x, y, width, hBox, 9);
+
+    ctx.fillStyle = palette.notch;
+    ctx.fillRect(x + 7, y + 7, 5, hBox - 14);
+    ctx.fillRect(x + width - 12, y + 7, 5, hBox - 14);
+
+    ctx.fillStyle = palette.text;
+    ctx.textAlign = 'center';
+    ctx.fillText(crisis.text, w / 2, y + (portrait ? 24.5 : 23.5), width - 34);
+    ctx.restore();
+  }
+
+  /**
+   * Three-Stage Strategic Superweapon Broadcast (GPT P0+P1 Commercial Spec):
+   * - Stage 1 (Early Detection, `elapsed < 0`, 0 ground reticles): Armored military threat ID plate at `0.315h`
+   *   with 20px deep chamfers, 3 angled hazard stripes, same-source HD reticle emblem & gold `×3` count badge.
+   * - Stage 1.5 (Suspense Breath Gap, `detectUiT >= pillStart`): 40px high-legibility tactical radar telemetry pill
+   *   with custom rotating radar icon, full 0->100% progress bar, accurate `后瞄准` copy & 180ms handoff flash.
+   * - Stage 2 (Target Acquisition, `elapsed >= 0`): Slimmed 136px full-width crimson-black scrolling hazard tapes
+   *   with real-time duration cap (immune to 0.18x drag slow-mo!) -> retracts cleanly to accurate countdown pill.
+   */
+  private drawOrbitalStrategicAlert(
+    strikes: readonly import('../core/types').OrbitalStrike[],
+    w: number,
+    h: number,
+    nowSec: number,
+    suppressFullBanner = false,
+  ): void {
+    const lead = strikes[0];
+    if (!lead) return;
+    const ctx = this.ctx;
+
+    // 1. Restrained crisp impact flash (0.10s, 0.12 peak)
+    let maxFlash = 0;
+    let flashTheme = lead.theme;
+    let anyImploding = false;
+    let anyLocked = false;
+    let anyPreFire = false;
+    let anyDetecting = false;
+    let minRemaining = Infinity;
+    for (const s of strikes) {
+      const fireAt = s.trackDuration + s.calibrateDuration + s.lockDuration + s.implosionDuration;
+      if (s.phase === 'firing') {
+        const fe = Math.max(s.fireVisualSec ?? 0, Math.max(0, s.elapsed - fireAt));
+        if (fe < 0.10) {
+          const a = (1 - fe / 0.10) * 0.12;
+          if (a > maxFlash) { maxFlash = a; flashTheme = s.theme; }
+        }
+      } else if (s.elapsed >= 0) {
+        anyPreFire = true;
+        minRemaining = Math.min(minRemaining, Math.max(0, fireAt - s.elapsed));
+        if (s.phase === 'implosion') anyImploding = true;
+        if (s.phase === 'locked' || s.phase === 'implosion') anyLocked = true;
+      } else {
+        anyDetecting = true;
+      }
+    }
+    if (maxFlash > 0.005) {
+      const flashCol = flashTheme === 'cyber'
+        ? `rgba(165, 243, 252, ${maxFlash.toFixed(3)})`
+        : flashTheme === 'alien'
+          ? `rgba(187, 247, 208, ${maxFlash.toFixed(3)})`
+          : `rgba(255, 247, 214, ${maxFlash.toFixed(3)})`;
+      ctx.save();
+      ctx.fillStyle = flashCol;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+    if (!anyPreFire && !anyDetecting) return;
+
+    const compact = w < 640 || h > w;
+    const pulse = 0.55 + 0.45 * Math.sin(nowSec * (anyImploding ? 26 : anyLocked ? 14 : anyPreFire ? 8 : 6));
+    const tm = this.getOrbitalUiTiming(lead);
+    const { isBarrage, detectDur, stampEnd, pillStart, fullBannerEnd, detectUiT, acquireUiT } = tm;
+    const accent = lead.theme === 'cyber' ? '#38f8ff' : lead.theme === 'alien' ? '#4ade80' : '#fbbf24';
+    const spKey: SpriteKey = lead.theme === 'cyber'
+      ? 'hd_orbital_reticle_cyber'
+      : lead.theme === 'alien'
+        ? 'hd_orbital_reticle_alien'
+        : 'hd_orbital_reticle_industrial';
+    const reticleSp = spriteRegistry.get(spKey);
+
+    ctx.save();
+
+    // 2. Dramatic Crimson Perimeter Vignette (gentle during early detection -> escalates across lock & implosion)
+    const vigPeak = anyImploding ? 0.34 : anyLocked ? 0.25 : anyPreFire ? 0.20 : 0.13;
+    const vigEdge = vigPeak * (0.70 + pulse * 0.30);
+    const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.26, w / 2, h / 2, Math.max(w, h) * 0.70);
+    vig.addColorStop(0, 'rgba(220, 38, 38, 0)');
+    vig.addColorStop(1, `rgba(220, 38, 38, ${vigEdge.toFixed(3)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+
+    // 3A. EARLY-WARNING DETECTION & SUSPENSE GAP (`elapsed < 0`, BEFORE ground reticles drop!)
+    if (!anyPreFire && anyDetecting) {
+      const toAcquire = Math.max(0, -lead.elapsed);
+
+      if (!suppressFullBanner && detectUiT < stampEnd) {
+        // Mechanical spring settle: 0-80ms 108%->98.5%, 80-150ms 98.5%->100%, last 260ms silky lift matching 2nd wail reverb tail!
+        const enterAlpha = Math.min(1, detectUiT / 0.08);
+        const exitRem = Math.max(0, stampEnd - detectUiT);
+        const exitP = Math.min(1, exitRem / 0.26);
+        const alpha = enterAlpha * exitP;
+        let stampScale = 1;
+        if (detectUiT < 0.08) {
+          stampScale = 1.08 - (detectUiT / 0.08) * 0.095;
+        } else if (detectUiT < 0.15) {
+          stampScale = 0.985 + ((detectUiT - 0.08) / 0.07) * 0.015;
+        } else if (exitP < 1) {
+          stampScale = 0.97 + exitP * 0.03;
+        }
+        const exitLiftY = exitP < 1 ? -(1 - exitP) * 8 : 0;
+
+        const cy = Math.round(h * (compact ? 0.30 : 0.315)) + exitLiftY;
+        const boxW = Math.min(w - 28, compact ? 346 : 510);
+        const boxH = compact ? 72 : 82;
+        const bx = -boxW / 2;
+        const by = -boxH / 2;
+        const cut = compact ? 15 : 20;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(w / 2, cy);
+        ctx.scale(stampScale, stampScale);
+
+        // Brief horizontal lock flash on initial 0.22s arrival
+        if (detectUiT < 0.22) {
+          const flashA = (1 - detectUiT / 0.22) * 0.34;
+          const lg = ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
+          lg.addColorStop(0, 'rgba(240, 68, 68, 0)');
+          lg.addColorStop(0.5, `rgba(255, 188, 188, ${flashA.toFixed(3)})`);
+          lg.addColorStop(1, 'rgba(240, 68, 68, 0)');
+          ctx.fillStyle = lg;
+          ctx.fillRect(-w / 2, -12, w, 24);
+        }
+
+        const tracePlate = () => {
+          ctx.beginPath();
+          ctx.moveTo(bx + cut, by);
+          ctx.lineTo(bx + boxW, by);
+          ctx.lineTo(bx + boxW, by + boxH - cut);
+          ctx.lineTo(bx + boxW - cut, by + boxH);
+          ctx.lineTo(bx, by + boxH);
+          ctx.lineTo(bx, by + cut);
+          ctx.closePath();
+        };
+
+        // Outer heavy industrial black structural frame (matches game's bold mecha outline style)
+        tracePlate();
+        ctx.strokeStyle = '#100b12';
+        ctx.lineWidth = 7;
+        ctx.lineJoin = 'miter';
+        ctx.stroke();
+
+        // Dark crimson armored plate fill + subtle 4% micro-scanlines + single narrow diagonal sheen sweep (160-420ms)
+        tracePlate();
+        const plateGrad = ctx.createLinearGradient(bx, by, bx + boxW, by);
+        plateGrad.addColorStop(0, 'rgba(37, 7, 17, 0.95)');
+        plateGrad.addColorStop(0.5, 'rgba(87, 13, 27, 0.96)');
+        plateGrad.addColorStop(1, 'rgba(37, 7, 17, 0.95)');
+        ctx.fillStyle = plateGrad;
+        ctx.fill();
+
+        ctx.save();
+        tracePlate();
+        ctx.clip();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+        for (let sy = by + 4; sy < by + boxH; sy += 6) {
+          ctx.fillRect(bx, sy, boxW, 1.5);
+        }
+        if (detectUiT >= 0.16 && detectUiT <= 0.42) {
+          const sp = (detectUiT - 0.16) / 0.26;
+          const sx = bx - 80 + sp * (boxW + 160);
+          const sheen = ctx.createLinearGradient(sx - 36, by, sx + 36, by + boxH);
+          sheen.addColorStop(0, 'rgba(255, 248, 243, 0)');
+          sheen.addColorStop(0.5, 'rgba(255, 248, 243, 0.22)');
+          sheen.addColorStop(1, 'rgba(255, 248, 243, 0)');
+          ctx.fillStyle = sheen;
+          ctx.beginPath();
+          ctx.moveTo(sx - 18, by);
+          ctx.lineTo(sx + 22, by);
+          ctx.lineTo(sx - 8, by + boxH);
+          ctx.lineTo(sx - 48, by + boxH);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Crisp 1.6px metallic crimson inner rim + top specular bevel line (rock-steady, zero binary flicker!)
+        tracePlate();
+        ctx.strokeStyle = '#f04444';
+        ctx.lineWidth = 1.7;
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(255, 188, 188, 0.55)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(bx + cut + 4, by + 2.5);
+        ctx.lineTo(bx + boxW - 6, by + 2.5);
+        ctx.stroke();
+
+        // Three angled industrial hazard chevrons on left & right: slide inward over 80-260ms, then gently breathe in sync with the 2 siren wails!
+        const chevP = Math.min(1, Math.max(0, (detectUiT - 0.08) / 0.18));
+        const chevShift = (1 - chevP) * 14;
+        const wailCycle = (detectUiT * (isBarrage ? 1.04 : 1.00)) % 1.0;
+        const wailGlow = Math.sin(wailCycle * Math.PI);
+        const drawSideChevrons = (startX: number, dir: 1 | -1) => {
+          ctx.save();
+          ctx.fillStyle = wailGlow > 0.72 ? '#ff8b8b' : '#f04444';
+          ctx.globalAlpha = 0.35 + chevP * (0.45 + 0.20 * wailGlow);
+          const chH = compact ? 11 : 13;
+          const gap = compact ? 15 : 17;
+          const topY = -gap - chH / 2;
+          for (let k = 0; k < 3; k += 1) {
+            const x0 = startX - dir * chevShift;
+            const y0 = topY + k * gap;
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x0 + dir * 7, y0);
+            ctx.lineTo(x0 + dir * 13, y0 + chH);
+            ctx.lineTo(x0 + dir * 6, y0 + chH);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.restore();
+        };
+        drawSideChevrons(bx + (compact ? 14 : 18), 1);
+        drawSideChevrons(bx + boxW - (compact ? 14 : 18), -1);
+
+        // Left same-source HD orbital reticle emblem inside dark octagonal socket (replaces plain ☠!)
+        const embSize = compact ? 34 : 38;
+        const embCx = bx + (compact ? 56 : 68);
+        ctx.fillStyle = '#100b12';
+        this.fillRounded(embCx - embSize / 2 - 4, -embSize / 2 - 4, embSize + 8, embSize + 8, 8);
+        ctx.strokeStyle = 'rgba(240, 68, 68, 0.72)';
+        ctx.lineWidth = 1.3;
+        this.strokeRounded(embCx - embSize / 2 - 4, -embSize / 2 - 4, embSize + 8, embSize + 8, 8);
+        if (reticleSp) {
+          ctx.save();
+          ctx.translate(embCx, 0);
+          ctx.rotate(nowSec * 1.3);
+          ctx.drawImage(reticleSp, -embSize / 2, -embSize / 2, embSize, embSize);
+          ctx.restore();
+        }
+
+        // Right independent golden `×N` threat count badge for saturation barrages
+        const rightReserve = isBarrage ? (compact ? 64 : 84) : (compact ? 30 : 38);
+        if (isBarrage) {
+          const badgeCx = bx + boxW - (compact ? 48 : 60);
+          ctx.save();
+          ctx.textAlign = 'center';
+          ctx.font = `italic 900 ${compact ? 24 : 30}px system-ui, sans-serif`;
+          ctx.strokeStyle = '#100b12';
+          ctx.lineWidth = 4;
+          ctx.strokeText(`×${lead.salvoCount}`, badgeCx, compact ? 9 : 11);
+          ctx.fillStyle = '#ffcc56';
+          ctx.fillText(`×${lead.salvoCount}`, badgeCx, compact ? 9 : 11);
+          ctx.restore();
+        }
+
+        // Crisp title + concise tactical subtitle
+        const textLeft = embCx + embSize / 2 + (compact ? 12 : 16);
+        const textMaxW = (bx + boxW - rightReserve) - textLeft;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#fff8f3';
+        ctx.font = `italic 900 ${compact ? 21 : 28}px system-ui, sans-serif`;
+        ctx.fillText(
+          isBarrage ? '侦测到高轨饱和打击' : '侦测到在途天基打击',
+          textLeft,
+          by + (compact ? 35 : 41),
+          textMaxW,
+        );
+
+        ctx.fillStyle = '#ffbcbc';
+        ctx.font = `800 ${compact ? 12 : 13.5}px system-ui, sans-serif`;
+        ctx.fillText(
+          isBarrage ? 'ORBITAL BARRAGE // 提前预警 · 准备规避' : 'ORBITAL WARNING // 提前预警 · 准备规避',
+          textLeft,
+          by + (compact ? 57 : 65),
+          textMaxW,
+        );
+        ctx.restore();
+      }
+
+      // 3A-2. High-Legibility 40px Tactical Radar Telemetry Pill (`detectUiT >= pillStart`) with 180ms handoff!
+      if (detectUiT >= pillStart) {
+        const pillAlpha = Math.min(1, (detectUiT - pillStart) / 0.16);
+        const handoff = Math.min(1, Math.max(0, (0.18 - toAcquire) / 0.18));
+        const pillW = compact ? 272 : 326;
+        const pillH = compact ? 38 : 40;
+        const px = (w - pillW) / 2;
+        const py = (compact ? 142 : 86) + this.safeArea.top;
+        // Full 0% -> 100% progress from pill appearance to ground targeting!
+        const pillSpan = Math.max(0.25, detectDur - pillStart);
+        const prog = Math.min(1, Math.max(0, (detectDur - toAcquire - pillStart) / pillSpan));
+        const borderCol = handoff > 0.45 ? '#f04444' : '#f5b942';
+
+        ctx.save();
+        ctx.globalAlpha = pillAlpha;
+
+        // 180ms continuous handoff: dual short crimson hazard tabs expand outward right before Beat-2 tapes slam in!
+        if (handoff > 0.02) {
+          const wingW = handoff * (compact ? 42 : 76);
+          ctx.fillStyle = `rgba(240, 68, 68, ${(0.35 + handoff * 0.55).toFixed(3)})`;
+          ctx.fillRect(px - wingW - 4, py + pillH / 2 - 4, wingW, 8);
+          ctx.fillRect(px + pillW + 4, py + pillH / 2 - 4, wingW, 8);
+        }
+
+        // Bold industrial black outline + #100f17 95% tactical chassis + steady amber/crimson rim
+        ctx.strokeStyle = '#09080d';
+        ctx.lineWidth = 4;
+        this.strokeRounded(px, py, pillW, pillH, 10);
+        ctx.fillStyle = handoff > 0.45 ? 'rgba(42, 10, 18, 0.96)' : 'rgba(16, 15, 23, 0.95)';
+        this.fillRounded(px, py, pillW, pillH, 10);
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1.7;
+        this.strokeRounded(px, py, pillW, pillH, 10);
+
+        // Custom 22px Tactical Radar Icon (NO unreliable emoji!) — concentric rings + rotating sweep wedge (1.2s period)
+        const rCx = px + 24;
+        const rCy = py + pillH / 2 - 1;
+        const rRad = 10.5;
+        ctx.save();
+        ctx.translate(rCx, rCy);
+        ctx.fillStyle = 'rgba(10, 10, 16, 0.95)';
+        ctx.beginPath();
+        ctx.arc(0, 0, rRad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+        ctx.strokeStyle = handoff > 0.45 ? 'rgba(240, 68, 68, 0.45)' : 'rgba(245, 185, 66, 0.45)';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.arc(0, 0, rRad * 0.52, 0, Math.PI * 2);
+        ctx.stroke();
+        const sweepAng = nowSec * ((Math.PI * 2) / 1.2) * (1 + handoff * 1.4);
+        ctx.fillStyle = handoff > 0.45 ? 'rgba(240, 68, 68, 0.50)' : 'rgba(245, 185, 66, 0.48)';
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, rRad - 1, sweepAng - 0.85, sweepAng);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#fff8f3';
+        ctx.beginPath();
+        ctx.arc(0, 0, 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // High-contrast 3-part hierarchy: Label (15px) + Gold Countdown (19px) + Accurate `后瞄准` (14px)
+        const baseTextY = py + (compact ? 23 : 24);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#fff8f3';
+        ctx.font = `900 ${compact ? 14 : 15}px system-ui, sans-serif`;
+        const leftLabel = isBarrage ? `高轨齐射 ×${lead.salvoCount}` : '轨道炮调姿';
+        ctx.fillText(leftLabel, px + 44, baseTextY);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = `800 ${compact ? 13 : 14}px system-ui, sans-serif`;
+        ctx.fillText('后瞄准', px + pillW - 14, baseTextY);
+        const suffixW = ctx.measureText('后瞄准').width;
+
+        ctx.fillStyle = handoff > 0.45 ? '#fca5a5' : '#ffcc56';
+        ctx.font = `italic 900 ${compact ? 17.5 : 19}px system-ui, sans-serif`;
+        ctx.fillText(`${toAcquire.toFixed(1)}s`, px + pillW - 18 - suffixW, baseTextY + 0.5);
+
+        // Full 0% -> 100% 3.5px scan progress bar along bottom edge
+        const barX = px + 10;
+        const barWFull = pillW - 20;
+        const barY = py + pillH - 5.5;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.fillRect(barX, barY, barWFull, 3.5);
+        ctx.fillStyle = borderCol;
+        ctx.fillRect(barX, barY, Math.max(0, barWFull * prog), 3.5);
+
+        ctx.restore();
+      }
+
+      ctx.restore();
+      return;
+    }
+
+    // 3B. ACTIVE TARGET ACQUISITION & ORIGINAL FULL-WIDTH HAZARD BANNER (`elapsed >= 0`, ground reticles live!)
+    //     Preserves original thick 174px dual-ticker crimson-black hazard tapes + armored weapon card!
+    if (!suppressFullBanner && acquireUiT < fullBannerEnd) {
+      const enterP = Math.min(1, acquireUiT / 0.22);
+      const exitP = Math.min(1, Math.max(0, fullBannerEnd - acquireUiT) / 0.30);
+      const alpha = enterP * exitP;
+      const slideOff = (1 - enterP) * -34 + (1 - exitP) * 26;
+
+      const topTapeY = (compact ? 148 : 102) + this.safeArea.top;
+      const tapeH = compact ? 22 : 26;
+      const bandH = compact ? 106 : 122;
+      const bandY = topTapeY + tapeH;
+      const botTapeY = bandY + bandH;
+
+      ctx.globalAlpha = alpha;
+
+      // Full-screen atmospheric dark-crimson band between the two 100%-width warning tapes
+      const bandGrad = ctx.createLinearGradient(0, bandY, w, bandY);
+      bandGrad.addColorStop(0, 'rgba(18, 3, 8, 0.72)');
+      bandGrad.addColorStop(0.25, 'rgba(58, 7, 18, 0.86)');
+      bandGrad.addColorStop(0.5, 'rgba(76, 8, 22, 0.90)');
+      bandGrad.addColorStop(0.75, 'rgba(58, 7, 18, 0.86)');
+      bandGrad.addColorStop(1, 'rgba(18, 3, 8, 0.72)');
+      ctx.fillStyle = bandGrad;
+      ctx.fillRect(0, bandY, w, bandH);
+
+      // Full-width (0 -> w) high-urgency crimson-black scrolling hazard tapes with centered alert ticker!
+      const drawFullCrimsonTape = (ty: number, dir: number) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, ty, w, tapeH);
+        ctx.clip();
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(0, ty, w, tapeH);
+        ctx.fillStyle = '#09090b';
+        const stripeW = 24;
+        const shift = ((nowSec * 170 * dir) % (stripeW * 2) + stripeW * 2) % (stripeW * 2);
+        for (let x = -stripeW * 3 + shift; x < w + stripeW * 3; x += stripeW * 2) {
+          ctx.beginPath();
+          ctx.moveTo(x, ty);
+          ctx.lineTo(x + stripeW, ty);
+          ctx.lineTo(x + stripeW - 14, ty + tapeH);
+          ctx.lineTo(x - 14, ty + tapeH);
+          ctx.closePath();
+          ctx.fill();
+        }
+        const ticker = isBarrage
+          ? '☠ CODE RED // HIGH-ORBIT SATURATION BARRAGE // 最高级别天基饱和齐射 ☠'
+          : '☠ CODE RED // HIGH-ORBIT SUPERWEAPON LOCKED // 最高级别天基轨道打击 ☠';
+        ctx.font = `900 ${compact ? 11 : 12.5}px system-ui, sans-serif`;
+        const pillW = Math.min(w - 24, ctx.measureText(ticker).width + 28);
+        ctx.fillStyle = 'rgba(12, 3, 7, 0.94)';
+        ctx.fillRect((w - pillW) / 2, ty + 2, pillW, tapeH - 4);
+        ctx.strokeStyle = 'rgba(252, 165, 165, 0.85)';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect((w - pillW) / 2, ty + 2, pillW, tapeH - 4);
+        ctx.fillStyle = '#fef2f2';
+        ctx.textAlign = 'center';
+        ctx.fillText(ticker, w / 2, ty + tapeH * 0.72, pillW - 12);
+        ctx.restore();
+      };
+
+      drawFullCrimsonTape(topTapeY, 1);
+      drawFullCrimsonTape(botTapeY, -1);
+
+      // Armored Central Strategic Threat Card (original full visual weight!)
+      const cardW = Math.min(w - 28, compact ? 370 : 620);
+      const cardH = bandH - 16;
+      const cardX = (w - cardW) / 2 + slideOff;
+      const cardY = bandY + 8;
+
+      ctx.fillStyle = 'rgba(14, 5, 12, 0.94)';
+      this.fillRounded(cardX, cardY, cardW, cardH, 12);
+      ctx.strokeStyle = pulse > 0.65 ? '#fca5a5' : '#ef4444';
+      ctx.lineWidth = 2.4;
+      this.strokeRounded(cardX, cardY, cardW, cardH, 12);
+
+      // Left tactical scanner frame with rotating HD Orbital Reticle emblem + scanline
+      const embBox = compact ? 64 : 80;
+      const embX = cardX + 12;
+      const embY = cardY + (cardH - embBox) / 2;
+      ctx.fillStyle = 'rgba(46, 8, 18, 0.92)';
+      this.fillRounded(embX, embY, embBox, embBox, 9);
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.75)';
+      ctx.lineWidth = 1.6;
+      this.strokeRounded(embX, embY, embBox, embBox, 9);
+
+      if (reticleSp) {
+        ctx.save();
+        ctx.translate(embX + embBox / 2, embY + embBox / 2);
+        ctx.rotate(nowSec * 1.9);
+        const s = embBox * 0.84;
+        ctx.drawImage(reticleSp, -s / 2, -s / 2, s, s);
+        ctx.restore();
+      }
+      const scanY = embY + 4 + ((nowSec * 62) % (embBox - 8));
+      ctx.fillStyle = 'rgba(248, 113, 113, 0.45)';
+      ctx.fillRect(embX + 3, scanY, embBox - 6, 2);
+
+      // Right live T-minus doomsday countdown box
+      const timerW = compact ? 74 : 108;
+      const timerH = compact ? 54 : 66;
+      const timerX = cardX + cardW - timerW - 12;
+      const timerY = cardY + (cardH - timerH) / 2;
+      ctx.fillStyle = 'rgba(127, 29, 29, 0.72)';
+      this.fillRounded(timerX, timerY, timerW, timerH, 9);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.8;
+      this.strokeRounded(timerX, timerY, timerW, timerH, 9);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#fecaca';
+      ctx.font = `800 ${compact ? 10 : 11.5}px system-ui, sans-serif`;
+      ctx.fillText('打击倒计时', timerX + timerW / 2, timerY + (compact ? 18 : 22));
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `italic 900 ${compact ? 20 : 26}px system-ui, sans-serif`;
+      ctx.fillText(`${minRemaining.toFixed(1)}s`, timerX + timerW / 2, timerY + (compact ? 43 : 52));
+
+      // Center strategic callsign, bold title & survival cue
+      const tx = embX + embBox + 14;
+      const tMax = Math.max(120, timerX - tx - 12);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#fca5a5';
+      ctx.font = `800 ${compact ? 10.5 : 12}px system-ui, sans-serif`;
+      ctx.fillText(
+        isBarrage ? `ORBITAL CODE RED // 齐射编队 ×${lead.salvoCount}` : 'ORBITAL CODE RED // 最高危轨道武器',
+        tx,
+        cardY + (compact ? 22 : 26),
+        tMax,
+      );
+
+      const title = isBarrage
+        ? (lead.theme === 'cyber' ? `量子轨道齐射 ×${lead.salvoCount}` : lead.theme === 'alien' ? `虚空湮灭齐射 ×${lead.salvoCount}` : `宙斯天基齐射 ×${lead.salvoCount}`)
+        : (lead.theme === 'cyber' ? '量子轨道离子炮' : lead.theme === 'alien' ? '虚空母巢湮灭柱' : '宙斯天基轨道炮');
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `italic 900 ${compact ? 22 : 28}px system-ui, sans-serif`;
+      ctx.fillText(title, tx, cardY + (compact ? 50 : 58), tMax);
+
+      ctx.fillStyle = accent;
+      ctx.font = `800 ${compact ? 11.5 : 13.5}px system-ui, sans-serif`;
+      ctx.fillText(
+        isBarrage ? '高轨卫星正在多点校准 · 沿安全通道撤离红圈！' : '高轨主炮正在锁定坐标 · 迅速规避红色核心区！',
+        tx,
+        cardY + (compact ? 74 : 86),
+        tMax,
+      );
+    } else if (minRemaining < Infinity && (suppressFullBanner || acquireUiT >= fullBannerEnd)) {
+      // 4. Compact persistent top countdown pill after the main banner retracts (original style!)
+      const pillW = compact ? 186 : 210;
+      const pillH = 30;
+      const px = (w - pillW) / 2;
+      const py = (compact ? 144 : 88) + this.safeArea.top;
+      ctx.fillStyle = anyImploding ? 'rgba(127, 29, 29, 0.94)' : 'rgba(24, 10, 18, 0.88)';
+      this.fillRounded(px, py, pillW, pillH, 10);
+      ctx.strokeStyle = anyImploding ? '#ffffff' : '#f87171';
+      ctx.lineWidth = anyImploding ? 2.2 : 1.6;
+      this.strokeRounded(px, py, pillW, pillH, 10);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = anyImploding ? '#ffffff' : '#fecaca';
+      ctx.font = '900 13.5px system-ui, sans-serif';
+      const label = isBarrage
+        ? `⚠ 天基齐射 ×${lead.salvoCount} · ${minRemaining.toFixed(1)}s`
+        : `⚠ 天基打击 · ${minRemaining.toFixed(1)}s`;
+      ctx.fillText(label, w / 2, py + 20, pillW - 14);
+    }
+
     ctx.restore();
   }
 
@@ -1577,17 +2288,69 @@ export class CanvasUiRenderer {
     }
     ctx.restore();
     const hp = s.headCoreHp / s.headCoreMaxHp;
+    const shield = s.getHeadShieldSummary();
+    const hasHeadShield = shield.hp > 0;
+    const hasHeadSuppress = s.headHealSuppressTimer > 0;
     const left = 22 + this.safeArea.left;
     const color = headBarColor(engine);
+    const barW = 236;
     ctx.save();
-    ctx.fillStyle = '#101c2ded'; this.fillRounded(left, y - 27, 220, 54, 12);
+    ctx.fillStyle = '#101c2ded'; this.fillRounded(left, y - 30, barW, 60, 12);
     ctx.fillStyle = color;
-    ctx.textAlign = 'left'; ctx.font = '900 19px system-ui';
+    ctx.textAlign = 'left'; ctx.font = '900 18px system-ui';
     const status = engine.ospGrace > 0 ? '保护' : hp < 0.25 ? '危急' : hp <= 0.5 ? '坚韧' : '头甲';
-    ctx.fillText(status + '  ' + Math.ceil(s.headCoreHp) + ' / ' + s.headCoreMaxHp, left + 12, y - 1, 196);
-    ctx.fillRect(left + 12, y + 7, 196 * Math.max(0, hp), 10);
+    const hpText = `${status} ${Math.ceil(s.headCoreHp)}/${s.headCoreMaxHp}`;
+    ctx.fillText(hpText, left + 12, y - 4, barW - (hasHeadShield || hasHeadSuppress ? 82 : 24));
+    if (hasHeadSuppress && !hasHeadShield) {
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.34)';
+      this.fillRounded(left + barW - 54, y - 22, 44, 20, 7);
+      ctx.fillStyle = '#e9d5ff';
+      ctx.font = '900 12px system-ui';
+      ctx.textAlign = 'center';
+      ctx.fillText('减疗', left + barW - 32, y - 8);
+    } else if (hasHeadShield) {
+      // Crisp cyan vector shield pill (avoids monochrome system emoji outlines!)
+      const spW = 64;
+      const spX = left + barW - spW - 10;
+      const spY = y - 22;
+      ctx.fillStyle = 'rgba(14, 116, 144, 0.42)';
+      this.fillRounded(spX, spY, spW, 20, 7);
+      ctx.strokeStyle = '#38e8ff';
+      ctx.lineWidth = 1.4;
+      this.strokeRounded(spX, spY, spW, 20, 7);
+      // Mini vector shield crest
+      ctx.fillStyle = '#38e8ff';
+      ctx.beginPath();
+      ctx.moveTo(spX + 12, spY + 4);
+      ctx.lineTo(spX + 18, spY + 6.5);
+      ctx.lineTo(spX + 17, spY + 13);
+      ctx.lineTo(spX + 12, spY + 16.5);
+      ctx.lineTo(spX + 7, spY + 13);
+      ctx.lineTo(spX + 6, spY + 6.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#cffafe';
+      ctx.font = '900 12.5px system-ui';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${Math.ceil(shield.hp)}`, spX + 22, spY + 14.5, spW - 25);
+    }
+    const innerW = barW - 24;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillRect(left + 12, y + 6, innerW, 10);
+    ctx.fillStyle = color;
+    ctx.fillRect(left + 12, y + 6, innerW * Math.max(0, hp), 10);
+    // Dedicated cyan Head Shield bar right below HP bar so players always know if Head can tank Orbital Core!
+    if (hasHeadShield) {
+      const shieldRatio = Math.min(1, shield.hp / shield.maxHp);
+      ctx.fillStyle = '#38e8ff';
+      ctx.fillRect(left + 12, y + 18, innerW * shieldRatio, 5);
+    }
     if (engine.ospGrace > 0) {
-      ctx.strokeStyle = color; ctx.lineWidth = 4; this.strokeRounded(left, y - 27, 220, 54, 12);
+      ctx.strokeStyle = color; ctx.lineWidth = 4; this.strokeRounded(left, y - 30, barW, 60, 12);
+    } else if (hasHeadShield) {
+      ctx.strokeStyle = '#38e8ff'; ctx.lineWidth = 2.4; this.strokeRounded(left, y - 30, barW, 60, 12);
+    } else if (hasHeadSuppress) {
+      ctx.strokeStyle = '#c084fc'; ctx.lineWidth = 2.4; this.strokeRounded(left, y - 30, barW, 60, 12);
     }
     ctx.restore();
     const count = engine.airdrops.length - engine.rewardDrops.ambientCount;
@@ -1629,7 +2392,7 @@ export class CanvasUiRenderer {
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(-0.35);
-      ctx.drawImage(turret, -tw * 0.45, -th / 2, tw, th);
+      ctx.drawImage(turret, -tw * turretPivot(skin, color, 0.45), -th / 2, tw, th);
       ctx.restore();
     }
     ctx.restore();
@@ -1649,20 +2412,24 @@ export class CanvasUiRenderer {
     const mutated = Boolean(mut?.mutated);
     const name = mut?.name ?? spec.name;
     const cardNameMap: Record<CoreColor, string> = {
-      red: '重装导弹', yellow: '双联机炮', blue: '护盾发生',
+      red: '重装导弹', yellow: '双联机炮', blue: '电磁电弧', shield: '独立盾核',
       orange: '烈焰喷射', green: '纳米修复', purple: '棱镜激光',
     };
     const cardName = mut?.name
       ? mut.name.replace(/^重装/, '').slice(0, 4)
       : cardNameMap[color];
     let summary = spec.tagline;
-    if (spec.role === 'offense') {
+    if (spec.kind === 'arc') {
+      const extra = serpentId === 'cyber' ? 1 : 0;
+      summary = `连锁 ${spec.arcTargets! + extra} 目标 · 减速 25% · 首击 ${spec.damage} 伤害`;
+    } else if (spec.role === 'offense') {
       const rate = (1 / Math.max(0.05, spec.cooldown)).toFixed(1).replace(/\.0$/, '');
       summary = `${spec.tagline} · 伤害 ${spec.damage} · ${rate}发/秒`;
     } else if (spec.kind === 'shield') {
-      summary = `${spec.tagline} · 护盾 +${spec.shieldHp} · 覆及 ${spec.supportTargets} 节`;
+      const dome = domeStats(tier, serpentId);
+      summary = `${spec.tagline} · 盾值 ${Math.ceil(dome.maxHp)} · 半径 ${dome.radius}`;
     } else if (spec.kind === 'heal') {
-      summary = `${spec.tagline} · 每次回血 +${spec.healAmount} · 轻盾 +${spec.emergencyShield}`;
+      summary = `${spec.tagline} · 每次回血 +${spec.healAmount}`;
     }
     return { name, cardName, roleTag: spec.roleTag, summary, mutated };
   }
@@ -1962,17 +2729,17 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
-  /** Clean, scannable Difficulty Picker modal preventing accidental blind difficulty switches */
+  /** Minimalist, glanceable commercial Difficulty Picker (Brotato / Hades style — zero essay text!) */
   private drawDifficultyModal(engine: GameEngine, w: number, h: number): void {
     this.drawBackdrop(w, h);
     const portrait = h > w;
     const s = portrait ? Math.max(1, Math.min(1.65, w / 390)) : 1;
-    const mw = portrait ? w - Math.round(24 * s) : Math.min(540, w - 40);
+    const mw = portrait ? w - Math.round(28 * s) : Math.min(448, w - 40);
     const pad = Math.round(16 * s);
-    const cardH = Math.round((portrait ? 78 : 74) * s);
-    const cardGap = Math.round(10 * s);
-    const hdrH = Math.round(58 * s);
-    const mh = Math.min(h - Math.round(28 * s), hdrH + pad + cardH * 4 + cardGap * 3 + Math.round(22 * s));
+    const cardH = Math.round((portrait ? 60 : 58) * s);
+    const cardGap = Math.round(9 * s);
+    const hdrH = Math.round(50 * s);
+    const mh = Math.min(h - Math.round(28 * s), hdrH + pad + cardH * 4 + cardGap * 3 + Math.round(14 * s));
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
@@ -1983,15 +2750,12 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#f8fafc';
     ctx.font = `900 ${Math.round(18 * s)}px system-ui, sans-serif`;
-    ctx.fillText('选择出击难度', x + pad, y + Math.round(31 * s));
-    ctx.fillStyle = '#94a3b8';
-    ctx.font = `700 ${Math.round(11 * s)}px system-ui, sans-serif`;
-    ctx.fillText(`当前蛇身 ${engine.armory.state.slots.length} 节 · 最高抵达第 ${engine.armory.bestDistrict} 区`, x + pad, y + Math.round(49 * s));
+    ctx.fillText('选择难度', x + pad, y + Math.round(34 * s));
 
-    const closeW = Math.round(58 * s);
-    const closeH = Math.round(30 * s);
+    const closeW = Math.round(54 * s);
+    const closeH = Math.round(28 * s);
     const closeX = x + mw - pad - closeW;
-    const closeY = y + Math.round(14 * s);
+    const closeY = y + Math.round(13 * s);
     this.drawMattePill(closeX, closeY, closeW, closeH, Math.round(9 * s), 'rgba(30, 41, 59, 0.94)', 'rgba(148, 163, 184, 0.42)');
     ctx.fillStyle = '#f1f5f9';
     ctx.font = `800 ${Math.round(12 * s)}px system-ui, sans-serif`;
@@ -2001,22 +2765,22 @@ export class CanvasUiRenderer {
 
     const tiers: ReadonlyArray<{
       sector: StartSector;
-      title: string;
-      badge: string;
-      desc: string;
-      rec: string;
+      name: string;
+      stars: number;
+      tag: string;
+      coins: string;
       accent: string;
       bg: string;
     }> = [
-      { sector: 1, title: '简单难度 · 第1区起步', badge: '新手推荐', desc: '标准敌军火力与节奏，轻松发育体验合成乐趣', rec: '适合所有编队', accent: '#34d399', bg: 'rgba(16, 185, 129, 0.14)' },
-      { sector: 4, title: '普通难度 · 第4区起步', badge: '进阶挑战', desc: '敌方装甲与精英编队提速，高产金币与高阶掉落', rec: '推荐 8+ 节蛇身', accent: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)' },
-      { sector: 7, title: '困难难度 · 第7区起步', badge: '⚠ 高危预警', desc: '重装机甲与密集弹幕压制，走位失误极易暴毙', rec: '推荐 12+ 节含★2', accent: '#c084fc', bg: 'rgba(168, 85, 247, 0.16)' },
-      { sector: 10, title: '地狱难度 · 第10区起步', badge: '☠ 极高难度', desc: '开局即迎终极旗舰级火力覆盖，仅限满配老手', rec: '推荐 18+ 节高星', accent: '#fb7185', bg: 'rgba(244, 63, 94, 0.18)' },
+      { sector: 1, name: '简单', stars: 1, tag: '标准节奏', coins: '金币 ×1.0', accent: '#34d399', bg: 'rgba(16, 185, 129, 0.16)' },
+      { sector: 4, name: '普通', stars: 2, tag: '敌军强化', coins: '金币 ×1.35', accent: '#38bdf8', bg: 'rgba(56, 189, 248, 0.16)' },
+      { sector: 7, name: '困难', stars: 3, tag: '高压挑战', coins: '金币 ×1.75', accent: '#c084fc', bg: 'rgba(168, 85, 247, 0.18)' },
+      { sector: 10, name: '地狱', stars: 4, tag: '极限生存', coins: '金币 ×2.3', accent: '#fb7185', bg: 'rgba(244, 63, 94, 0.20)' },
     ];
 
     const active = engine.armory.selectedStartDistrict;
     tiers.forEach((t, idx) => {
-      const cy = y + hdrH + Math.round(6 * s) + idx * (cardH + cardGap);
+      const cy = y + hdrH + Math.round(4 * s) + idx * (cardH + cardGap);
       const cx = x + pad;
       const cw = mw - pad * 2;
       const unlocked = t.sector <= engine.armory.bestDistrict;
@@ -2028,44 +2792,42 @@ export class CanvasUiRenderer {
         selected ? t.accent : unlocked ? t.accent + '44' : 'rgba(71, 85, 105, 0.35)',
       );
 
-      // Left accent bar
+      // Left accent indicator bar
       ctx.fillStyle = unlocked ? t.accent : '#475569';
-      this.fillRounded(cx + 2, cy + 10 * s, Math.max(3.5, 3.5 * s), cardH - 20 * s, 2 * s);
+      this.fillRounded(cx + 2, cy + 10 * s, Math.max(4, 4 * s), cardH - 20 * s, 2 * s);
 
-      const btnW = Math.round((portrait ? 74 : 84) * s);
-      const btnH = Math.round(32 * s);
+      const btnW = Math.round((portrait ? 74 : 80) * s);
+      const btnH = Math.round(30 * s);
       const btnX = cx + cw - btnW - Math.round(10 * s);
       const btnY = cy + (cardH - btnH) / 2;
       const textLeft = cx + Math.round(16 * s);
-      const textMaxW = btnX - textLeft - Math.round(10 * s);
 
-      // Title + Threat Badge
+      // Row 1: Bold Difficulty Name + Star Rating
       ctx.textAlign = 'left';
       ctx.fillStyle = unlocked ? '#ffffff' : '#64748b';
-      ctx.font = `900 ${Math.round((portrait ? 13.5 : 14.5) * s)}px system-ui, sans-serif`;
-      const titleW = Math.min(textMaxW * 0.68, ctx.measureText(t.title).width);
-      ctx.fillText(t.title, textLeft, cy + Math.round(25 * s), textMaxW * 0.68);
+      ctx.font = `900 ${Math.round((portrait ? 16 : 16.5) * s)}px system-ui, sans-serif`;
+      ctx.fillText(t.name, textLeft, cy + Math.round(27 * s));
 
-      ctx.font = `800 ${Math.round(9.8 * s)}px system-ui, sans-serif`;
-      const bw = ctx.measureText(t.badge).width + Math.round(12 * s);
-      const bh = Math.round(17 * s);
-      const bx = Math.min(btnX - bw - Math.round(6 * s), textLeft + titleW + Math.round(7 * s));
-      const by = cy + Math.round(11 * s);
-      ctx.fillStyle = unlocked ? t.accent + '28' : 'rgba(71, 85, 105, 0.25)';
-      this.fillRounded(bx, by, bw, bh, bh / 2);
-      ctx.fillStyle = unlocked ? t.accent : '#94a3b8';
-      ctx.textAlign = 'center';
-      ctx.fillText(t.badge, bx + bw / 2, by + bh * 0.72);
+      const starStr = '★'.repeat(t.stars) + '☆'.repeat(4 - t.stars);
+      ctx.fillStyle = unlocked ? t.accent : '#475569';
+      ctx.font = `900 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
+      ctx.fillText(starStr, textLeft + Math.round(46 * s), cy + Math.round(26 * s));
 
-      // Desc + Recommendation
-      ctx.textAlign = 'left';
-      ctx.fillStyle = unlocked ? '#cbd5e1' : '#64748b';
-      ctx.font = `700 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
-      ctx.fillText(t.desc, textLeft, cy + Math.round(46 * s), textMaxW);
+      // Row 2: Crisp 4-word mood tag + Gold multiplier pill (or short unlock hint)
+      if (unlocked) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
+        ctx.fillText(t.tag, textLeft, cy + Math.round(46 * s));
 
-      ctx.fillStyle = unlocked ? '#94a3b8' : '#475569';
-      ctx.font = `800 ${Math.round(10 * s)}px system-ui, sans-serif`;
-      ctx.fillText(unlocked ? t.rec : `🔒 抵达第 ${t.sector} 区后解锁`, textLeft, cy + Math.round(64 * s), textMaxW);
+        const coinX = textLeft + Math.round(62 * s);
+        ctx.fillStyle = '#fde047';
+        ctx.font = `800 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
+        ctx.fillText(`·  ${t.coins}`, coinX, cy + Math.round(46 * s));
+      } else {
+        ctx.fillStyle = '#64748b';
+        ctx.font = `700 ${Math.round(11 * s)}px system-ui, sans-serif`;
+        ctx.fillText(`🔒 抵达第 ${t.sector} 区解锁`, textLeft, cy + Math.round(46 * s));
+      }
 
       // Right action pill
       if (selected) {
@@ -2073,7 +2835,7 @@ export class CanvasUiRenderer {
         ctx.fillStyle = '#ffffff';
         ctx.font = `900 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
         ctx.textAlign = 'center';
-        ctx.fillText('✓ 已选择', btnX + btnW / 2, btnY + btnH * 0.66);
+        ctx.fillText('✓ 已选', btnX + btnW / 2, btnY + btnH * 0.66);
       } else if (unlocked) {
         this.drawMattePill(btnX, btnY, btnW, btnH, Math.round(9 * s), 'rgba(30, 41, 59, 0.94)', t.accent + '88');
         ctx.fillStyle = t.accent;
@@ -2098,8 +2860,8 @@ export class CanvasUiRenderer {
     this.drawBackdrop(w, h);
     const portrait = h > w;
     const s = portrait ? Math.max(1, Math.min(1.6, w / 390)) : 1;
-    const mw = portrait ? w - Math.round(32 * s) : Math.min(460, w - 40);
-    const mh = Math.round((portrait ? 248 : 236) * s);
+    const mw = portrait ? w - Math.round(32 * s) : Math.min(430, w - 40);
+    const mh = Math.round((portrait ? 228 : 216) * s);
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
@@ -2107,9 +2869,7 @@ export class CanvasUiRenderer {
     const sec = engine.armory.selectedStartDistrict;
     const isHell = sec >= 10;
     const accent = isHell ? '#fb7185' : '#c084fc';
-    const diffName = isHell ? '地狱难度（第10区起步）' : '困难难度（第7区起步）';
-    const recSegs = isHell ? 18 : 12;
-    const curSegs = engine.armory.state.slots.length;
+    const diffName = isHell ? '地狱难度' : '困难难度';
     const pad = Math.round(20 * s);
 
     ctx.save();
@@ -2126,36 +2886,24 @@ export class CanvasUiRenderer {
     ctx.fillText('✕', cxBtn + 14 * s, cyBtn + 18 * s);
     this.hitRects.push({ id: 'close_modal', x: cxBtn - 4 * s, y: cyBtn - 4 * s, w: 36 * s, h: 36 * s });
 
-    // Warning emblem + headline
+    // Warning emblem + concise headline
     ctx.textAlign = 'center';
     ctx.fillStyle = accent;
-    ctx.font = `900 ${Math.round(28 * s)}px system-ui, sans-serif`;
-    ctx.fillText(isHell ? '☠' : '⚠', x + mw / 2, y + Math.round(46 * s));
+    ctx.font = `900 ${Math.round(26 * s)}px system-ui, sans-serif`;
+    ctx.fillText(isHell ? '☠' : '⚠', x + mw / 2, y + Math.round(44 * s));
 
     ctx.fillStyle = '#ffffff';
     ctx.font = `900 ${Math.round(18 * s)}px system-ui, sans-serif`;
     ctx.fillText(`即将进入 ${diffName}`, x + mw / 2, y + Math.round(76 * s), mw - pad * 2);
 
-    ctx.fillStyle = '#e2e8f0';
-    ctx.font = `700 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('高难度敌军装甲厚、弹幕极其密集，极易开局战败！', x + mw / 2, y + Math.round(108 * s), mw - pad * 2);
-
-    const underPowered = curSegs < recSegs;
-    ctx.fillStyle = underPowered ? '#fde047' : '#a7f3d0';
-    ctx.font = `800 ${Math.round(12 * s)}px system-ui, sans-serif`;
-    ctx.fillText(
-      underPowered
-        ? `当前蛇身仅 ${curSegs} 节（建议 ${recSegs}+ 节含★2），推荐先切回简单难度`
-        : `当前蛇身 ${curSegs} 节（已达推荐规模），确认直接挑战吗？`,
-      x + mw / 2,
-      y + Math.round(134 * s),
-      mw - pad * 2,
-    );
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `700 ${Math.round(13 * s)}px system-ui, sans-serif`;
+    ctx.fillText('敌军火力大幅强化，确认直接挑战吗？', x + mw / 2, y + Math.round(108 * s), mw - pad * 2);
 
     // Dual buttons: Safe Emerald Primary (left) vs Danger Confirm (right)
     const btnGap = Math.round(10 * s);
     const btnW = (mw - pad * 2 - btnGap) / 2;
-    const btnH = Math.round(46 * s);
+    const btnH = Math.round(44 * s);
     const btnDepth = Math.round(4 * s);
     const btnY = y + mh - pad - btnH - btnDepth;
 
@@ -2178,8 +2926,143 @@ export class CanvasUiRenderer {
     );
     ctx.fillStyle = '#ffffff';
     ctx.font = `900 ${Math.round(14 * s)}px system-ui, sans-serif`;
-    ctx.fillText(isHell ? '坚持挑战地狱' : '坚持挑战困难', rBtnX + btnW / 2, btnY + btnH * 0.65, btnW - 10 * s);
+    ctx.fillText(isHell ? '挑战地狱' : '挑战困难', rBtnX + btnW / 2, btnY + btnH * 0.65, btnW - 10 * s);
     this.hitRects.push({ id: 'start_confirmed', x: rBtnX, y: btnY, w: btnW, h: btnH + btnDepth });
+    ctx.restore();
+  }
+
+  /** Mandatory 2-step anti-misclick confirmation before restarting a live run (Cancel on dominant right side!) */
+  private drawConfirmRestartModal(engine: GameEngine, w: number, h: number): void {
+    this.drawBackdrop(w, h);
+    const portrait = h > w;
+    const s = portrait ? Math.max(1, Math.min(1.6, w / 390)) : 1;
+    const mw = portrait ? w - Math.round(36 * s) : Math.min(410, w - 40);
+    const mh = Math.round((portrait ? 210 : 200) * s);
+    const x = (w - mw) / 2;
+    const y = (h - mh) / 2;
+    const pad = Math.round(20 * s);
+    const ctx = this.ctx;
+
+    ctx.save();
+    this.drawMattePill(x, y, mw, mh, Math.round(18 * s), 'rgba(20, 12, 20, 0.98)', '#fb7185');
+    ctx.fillStyle = '#fb7185';
+    this.fillRounded(x + mw * 0.32, y + 2, mw * 0.36, Math.max(3.5, 3.5 * s), 2 * s);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.round(19 * s)}px system-ui, sans-serif`;
+    ctx.fillText('确认重新开始？', x + mw / 2, y + Math.round(52 * s));
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `700 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText(`当前第 ${engine.district} 区（${engine.serpent.segments.length} 节）进度将重置`, x + mw / 2, y + Math.round(84 * s), mw - pad * 2);
+    ctx.fillStyle = '#a7f3d0';
+    ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('本局已赚取的金币会自动保留', x + mw / 2, y + Math.round(106 * s), mw - pad * 2);
+
+    const btnGap = Math.round(10 * s);
+    const btnW = (mw - pad * 2 - btnGap) / 2;
+    const btnH = Math.round(42 * s);
+    const btnDepth = Math.round(4 * s);
+    const btnY = y + mh - pad - btnH - btnDepth;
+
+    // Left (non-dominant): Muted crimson destructive confirm
+    this.drawModernButton(
+      x + pad, btnY, btnW, btnH, Math.round(11 * s), btnDepth,
+      '#be123c', '#881337', '#4c0519', 'rgba(254, 205, 211, 0.50)',
+    );
+    ctx.fillStyle = '#ffe4e6';
+    ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('确认重开', x + pad + btnW / 2, btnY + btnH * 0.65);
+    this.hitRects.push({ id: 'confirm_restart_now', x: x + pad, y: btnY, w: btnW, h: btnH + btnDepth });
+
+    // Right (dominant thumb): Safe Emerald Cancel -> return to Pause!
+    const rBtnX = x + pad + btnW + btnGap;
+    this.drawModernButton(
+      rBtnX, btnY, btnW, btnH, Math.round(11 * s), btnDepth,
+      '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.78)',
+    );
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('取消返回', rBtnX + btnW / 2, btnY + btnH * 0.65);
+    this.hitRects.push({ id: 'close_modal', x: rBtnX, y: btnY, w: btnW, h: btnH + btnDepth });
+    ctx.restore();
+  }
+
+  /** Prompts the player before overwriting an unfinished mid-run checkpoint from the Title screen. */
+  private drawConfirmOverwriteRunModal(save: GameSaveV2, w: number, h: number): void {
+    this.drawBackdrop(w, h);
+    const portrait = h > w;
+    const s = portrait ? Math.max(1, Math.min(1.6, w / 390)) : 1;
+    const mw = portrait ? w - Math.round(36 * s) : Math.min(420, w - 40);
+    const mh = Math.round((portrait ? 268 : 254) * s);
+    const x = (w - mw) / 2;
+    const y = (h - mh) / 2;
+    const pad = Math.round(20 * s);
+    const ctx = this.ctx;
+    const ar = save.activeRun;
+    const diffName = ar ? DIFFICULTY_TIERS[ar.difficultyTier].name : '';
+
+    ctx.save();
+    this.drawMattePill(x, y, mw, mh, Math.round(18 * s), 'rgba(15, 21, 34, 0.98)', '#fbbf24');
+    ctx.fillStyle = '#fbbf24';
+    this.fillRounded(x + mw * 0.32, y + 2, mw * 0.36, Math.max(3.5, 3.5 * s), 2 * s);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.round(19 * s)}px system-ui, sans-serif`;
+    ctx.fillText('存在未完成的战局', x + mw / 2, y + Math.round(48 * s));
+
+    ctx.fillStyle = '#fde68a';
+    ctx.font = `800 ${Math.round(13 * s)}px system-ui, sans-serif`;
+    ctx.fillText(
+      ar ? `上次进度：第 ${ar.district} 区 · ${ar.segments.length} 节（${diffName}）` : '上次战局进度将被覆盖',
+      x + mw / 2,
+      y + Math.round(80 * s),
+      mw - pad * 2,
+    );
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('新开游戏会覆盖该战局进度（已赚金币自动保留）', x + mw / 2, y + Math.round(103 * s), mw - pad * 2);
+
+    // Primary safe action: Resume unfinished run!
+    const fullW = mw - pad * 2;
+    const mainH = Math.round(44 * s);
+    const depth = Math.round(4 * s);
+    const mainY = y + Math.round(124 * s);
+    this.drawModernButton(
+      x + pad, mainY, fullW, mainH, Math.round(11 * s), depth,
+      '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.78)',
+    );
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${Math.round(14.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('▶ 继续上次作战', x + mw / 2, mainY + mainH * 0.64);
+    this.hitRects.push({ id: 'resume_saved_run', x: x + pad, y: mainY, w: fullW, h: mainH + depth });
+
+    // Bottom secondary row: Left destructive overwrite | Right neutral cancel
+    const btnGap = Math.round(10 * s);
+    const btnW = (fullW - btnGap) / 2;
+    const btnH = Math.round(40 * s);
+    const btnY = mainY + mainH + depth + Math.round(14 * s);
+
+    this.drawModernButton(
+      x + pad, btnY, btnW, btnH, Math.round(11 * s), Math.round(3 * s),
+      '#be123c', '#881337', '#4c0519', 'rgba(254, 205, 211, 0.50)',
+    );
+    ctx.fillStyle = '#ffe4e6';
+    ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('覆盖并新开', x + pad + btnW / 2, btnY + btnH * 0.65);
+    this.hitRects.push({ id: 'confirm_new_run_overwrite', x: x + pad, y: btnY, w: btnW, h: btnH + Math.round(3 * s) });
+
+    const rBtnX = x + pad + btnW + btnGap;
+    this.drawModernButton(
+      rBtnX, btnY, btnW, btnH, Math.round(11 * s), Math.round(3 * s),
+      '#334155', '#1e293b', '#0f172a', 'rgba(148, 163, 184, 0.45)',
+    );
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = `800 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
+    ctx.fillText('取消', rBtnX + btnW / 2, btnY + btnH * 0.65);
+    this.hitRects.push({ id: 'close_modal', x: rBtnX, y: btnY, w: btnW, h: btnH + Math.round(3 * s) });
     ctx.restore();
   }
 
@@ -2390,70 +3273,117 @@ export class CanvasUiRenderer {
     const compact = h > w;
     const isPaused = engine.phase === 'paused';
     const canDouble = !isPaused && !engine.doubleCoinsClaimed && engine.lastRunCoins > 0;
-    const mw = compact ? w - 34 : Math.min(480, w - 30);
+    const mw = isPaused
+      ? (compact ? w - 40 : Math.min(410, w - 32))
+      : (compact ? w - 34 : Math.min(480, w - 30));
     const mh = isPaused
-      ? (compact ? 630 : 522)
+      ? (compact ? 452 : 386)
       : (compact ? (canDouble ? 592 : 528) : (canDouble ? 496 : 444));
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
-    ctx.fillStyle = INK;
-    this.fillRounded(x, y, mw, mh, 14);
-    ctx.strokeStyle = engine.phase === 'gameover' ? '#ef4444' : '#38bdf8';
-    ctx.lineWidth = 3;
-    this.strokeRounded(x, y, mw, mh, 14);
+    ctx.fillStyle = isPaused ? 'rgba(11, 19, 34, 0.97)' : INK;
+    this.fillRounded(x, y, mw, mh, 16);
+    ctx.strokeStyle = engine.phase === 'gameover' ? '#ef4444' : 'rgba(56, 189, 248, 0.58)';
+    ctx.lineWidth = isPaused ? 2.2 : 3;
+    this.strokeRounded(x, y, mw, mh, 16);
     ctx.textAlign = 'center';
     ctx.fillStyle = '#fff';
-    ctx.font = `900 ${compact ? 30 : 24}px system-ui`;
-    ctx.fillText(engine.phase === 'gameover' ? '作战结算战报' : '战斗暂停', w / 2, y + (compact ? 52 : 44));
+    ctx.font = `900 ${compact ? 26 : 22}px system-ui`;
+    ctx.fillText(engine.phase === 'gameover' ? '作战结算战报' : '战斗暂停', w / 2, y + (compact ? 46 : 40));
 
     if (isPaused) {
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = `800 ${compact ? 18 : 14}px system-ui`;
-      ctx.fillText(`能量分 ${engine.score.toLocaleString('en-US')} · 第 ${engine.district} 战区`, w / 2, y + (compact ? 86 : 74));
-      ctx.fillText(`当前赏金 +${engine.runCoins || engine.lastRunCoins} · 累计金币 ${save.coins}`, w / 2, y + (compact ? 112 : 96));
+      // Compact 3-chip Battle Telemetry Bar (clean roguelite style — no text-wall formula clutter!)
+      const pad = 22;
+      const tierMap: Record<string, string> = { easy: '简单', normal: '普通', hard: '困难', hell: '地狱' };
+      const chipY = y + (compact ? 64 : 56);
+      const chipH = compact ? 52 : 44;
+      const chipGap = 8;
+      const chipW = (mw - pad * 2 - chipGap * 2) / 3;
+      const chips: ReadonlyArray<[string, string, string]> = [
+        ['当前战区', `第${engine.district}区 · ${tierMap[engine.difficultyTier] ?? '简单'}`, '#7dd3fc'],
+        ['蛇身规模', `${engine.serpent.segments.length} 节`, '#a7f3d0'],
+        ['本局能量', engine.score.toLocaleString('en-US'), '#fde047'],
+      ];
+      chips.forEach(([lbl, val, col], idx) => {
+        const cx = x + pad + idx * (chipW + chipGap);
+        ctx.fillStyle = 'rgba(20, 32, 54, 0.92)';
+        this.fillRounded(cx, chipY, chipW, chipH, 10);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)';
+        ctx.lineWidth = 1.2;
+        this.strokeRounded(cx, chipY, chipW, chipH, 10);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `700 ${compact ? 11.5 : 10.5}px system-ui`;
+        ctx.fillText(lbl, cx + chipW / 2, chipY + (compact ? 18 : 16));
+        ctx.fillStyle = col;
+        ctx.font = `900 ${compact ? 15 : 13.5}px system-ui`;
+        ctx.fillText(val, cx + chipW / 2, chipY + (compact ? 40 : 35), chipW - 10);
+      });
 
-      const boxX = x + 20;
-      const boxW = mw - 40;
-      const boxY = y + (compact ? 132 : 112);
-      const boxH = compact ? 142 : 106;
-      ctx.fillStyle = '#1e293b';
-      this.fillRounded(boxX, boxY, boxW, boxH, 10);
-      ctx.strokeStyle = 'rgba(253, 224, 71, 0.65)';
-      ctx.lineWidth = 1.6;
-      this.strokeRounded(boxX, boxY, boxW, boxH, 10);
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#fde047';
-      ctx.font = `900 ${compact ? 16 : 12.5}px system-ui, sans-serif`;
-      ctx.fillText('⚡ 合成公式速查（同色×3 升星质变）', boxX + 14, boxY + (compact ? 28 : 22), boxW - 28);
-      const skin = engine.activeSerpent;
-      const rLbl = getSerpentShortLabel(skin, 'red');
-      const yLbl = getSerpentShortLabel(skin, 'yellow');
-      const bLbl = getSerpentShortLabel(skin, 'blue');
-      const oName = getSerpentWeaponName(skin, 'orange');
-      const gName = getSerpentWeaponName(skin, 'green');
-      const pName = getSerpentWeaponName(skin, 'purple');
-      ctx.font = `800 ${compact ? 15.5 : 12}px system-ui, sans-serif`;
-      ctx.fillStyle = '#fdba74';
-      ctx.fillText(`• 红(${rLbl}) + 黄(${yLbl}) → 橙·${oName}（灼烧清场）`, boxX + 14, boxY + (compact ? 56 : 44), boxW - 28);
-      ctx.fillStyle = '#86efac';
-      ctx.fillText(`• 黄(${yLbl}) + 蓝(${bLbl}) → 绿·${gName}（回血+邻域轻盾）`, boxX + 14, boxY + (compact ? 84 : 65), boxW - 28);
-      ctx.fillStyle = '#d8b4fe';
-      ctx.fillText(`• 蓝(${bLbl}) + 红(${rLbl}) → 紫·${pName}（破甲+自保轻盾）`, boxX + 14, boxY + (compact ? 112 : 86), boxW - 28);
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = `700 ${compact ? 13.5 : 11}px system-ui, sans-serif`;
-      ctx.fillText('提示：含蓝混色保留轻型护盾（弱于纯蓝团队大盾）', boxX + 14, boxY + (compact ? 134 : 101), boxW - 28);
+      // Subtle auto-save reassurance line
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#6ee7b7';
+      ctx.font = `700 ${compact ? 12 : 11}px system-ui`;
+      ctx.fillText(`✓ 战局已自动保存 · 累计金币 ${save.coins.toLocaleString('en-US')}`, w / 2, chipY + chipH + (compact ? 22 : 19));
 
-      const btnTop = boxY + boxH + 16;
-      const bh = compact ? 50 : 42;
-      const step = compact ? 62 : 52;
-      const fs = compact ? 18 : 14.5;
-      this.addButton('resume', x + 32, btnTop, mw - 64, bh, '继续作战', '#4ade80', '#16a34a', '#ffffff', fs + 1);
-      const halfW = (mw - 74) / 2;
-      this.addButton('open_recipes', x + 32, btnTop + step, halfW, bh - 2, '武器配方', '#fde047', '#ca8a04', INK, fs - 1);
-      this.addButton('open_settings', x + 42 + halfW, btnTop + step, halfW, bh - 2, '⚙ 设置与存档', '#38bdf8', '#1d4ed8', '#ffffff', fs - 1);
-      this.addButton('restart', x + 32, btnTop + step * 2, mw - 64, bh - 2, '再来一局', '#fb923c', '#ea580c', '#ffffff', fs - 1);
-      this.addButton('home', x + 32, btnTop + step * 3, mw - 64, bh - 4, '返回主页', '#475569', '#1e293b', '#ffffff', fs - 1);
+      // 1. Dominant Hero CTA: Resume (large emerald button, impossible to miss!)
+      const resumeY = chipY + chipH + (compact ? 36 : 30);
+      const resumeH = compact ? 54 : 46;
+      const fs = compact ? 18 : 15;
+      this.drawModernButton(
+        x + pad, resumeY, mw - pad * 2, resumeH, 12, 4,
+        '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.78)',
+      );
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${fs + 2}px system-ui`;
+      ctx.fillText('▶  继续作战', w / 2, resumeY + resumeH * 0.64);
+      this.hitRects.push({ id: 'resume', x: x + pad, y: resumeY, w: mw - pad * 2, h: resumeH + 4 });
+
+      // 2. Secondary Utility Row: Recipes + Settings (clean neutral buttons)
+      const utilY = resumeY + resumeH + (compact ? 18 : 14);
+      const utilH = compact ? 44 : 38;
+      const halfW = (mw - pad * 2 - 10) / 2;
+      this.drawMattePill(x + pad, utilY, halfW, utilH, 10, 'rgba(30, 41, 59, 0.94)', 'rgba(250, 204, 21, 0.45)');
+      ctx.fillStyle = '#fef08a';
+      ctx.font = `800 ${fs - 1}px system-ui`;
+      ctx.fillText('武器配方', x + pad + halfW / 2, utilY + utilH * 0.64);
+      this.hitRects.push({ id: 'open_recipes', x: x + pad, y: utilY, w: halfW, h: utilH });
+
+      const setX = x + pad + halfW + 10;
+      this.drawMattePill(setX, utilY, halfW, utilH, 10, 'rgba(30, 41, 59, 0.94)', 'rgba(56, 189, 248, 0.45)');
+      ctx.fillStyle = '#e0f2fe';
+      ctx.font = `800 ${fs - 1}px system-ui`;
+      ctx.fillText('⚙ 设置与存档', setX + halfW / 2, utilY + utilH * 0.64);
+      this.hitRects.push({ id: 'open_settings', x: setX, y: utilY, w: halfW, h: utilH });
+
+      // 3. Safe Suspend-Quit Row: Save & Return Home (preserves mid-run resume card!)
+      const homeY = utilY + utilH + (compact ? 14 : 11);
+      const homeH = compact ? 44 : 38;
+      this.drawMattePill(x + pad, homeY, mw - pad * 2, homeH, 10, 'rgba(22, 36, 58, 0.96)', 'rgba(125, 211, 252, 0.45)');
+      ctx.fillStyle = '#bae6fd';
+      ctx.font = `800 ${fs - 0.5}px system-ui`;
+      ctx.fillText('保存并返回主页（可继续本局）', w / 2, homeY + homeH * 0.64);
+      this.hitRects.push({ id: 'home', x: x + pad, y: homeY, w: mw - pad * 2, h: homeH });
+
+      // 4. Isolated Low-Contrast Destructive Footer (separated by hairline + triggers 2-step confirmation!)
+      const divY = homeY + homeH + (compact ? 18 : 15);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x + pad + 12, divY);
+      ctx.lineTo(x + mw - pad - 12, divY);
+      ctx.stroke();
+
+      const rstW = compact ? 156 : 138;
+      const rstH = compact ? 34 : 30;
+      const rstX = (w - rstW) / 2;
+      const rstY = divY + (compact ? 14 : 11);
+      this.drawMattePill(rstX, rstY, rstW, rstH, 8, 'rgba(30, 18, 24, 0.72)', 'rgba(251, 113, 133, 0.34)');
+      ctx.fillStyle = '#fda4af';
+      ctx.font = `700 ${compact ? 13 : 12}px system-ui`;
+      ctx.fillText('放弃并重新开始', w / 2, rstY + rstH * 0.66);
+      this.hitRects.push({ id: 'request_restart', x: rstX, y: rstY, w: rstW, h: rstH });
     } else {
       // Rich 2×3 Commercial Battle Report Grid!
       const gridX = x + 20;
@@ -2583,7 +3513,7 @@ export class CanvasUiRenderer {
     this.addButton('replay_tutorial', x + 28 + halfW, cy, halfW, btnH, '重看新手引导', '#8b5cf6', '#6d28d9', '#ffffff', compact ? 16 : 13.5);
     cy += btnH + 14;
 
-    // Offline Save Code (RGC1) Cross-Device Backup Section
+    // Offline Save Code (RGC1) Cross-Device Backup Section + Auto-Save indicator
     const saveBoxH = compact ? 116 : 98;
     ctx.fillStyle = '#1e293b';
     this.fillRounded(x + 18, cy, mw - 36, saveBoxH, 10);
@@ -2592,8 +3522,8 @@ export class CanvasUiRenderer {
     this.strokeRounded(x + 18, cy, mw - 36, saveBoxH, 10);
     ctx.textAlign = 'left';
     ctx.fillStyle = '#fde047';
-    ctx.font = `900 ${compact ? 16 : 13.5}px system-ui`;
-    ctx.fillText('离线存档码（跨浏览器 / 换设备安全备份进度）', x + 30, cy + 26, mw - 60);
+    ctx.font = `900 ${compact ? 15.5 : 13.5}px system-ui`;
+    ctx.fillText('实时自动存档已开启（刷新不丢战局与金币）· 离线存档码备份', x + 30, cy + 26, mw - 60);
     const codeBtnY = cy + (compact ? 48 : 42);
     const codeBtnW = (mw - 70) / 2;
     this.addButton('export_save_code', x + 30, codeBtnY, codeBtnW, btnH - 2, '导出存档码', '#fde047', '#ca8a04', INK, compact ? 16 : 13.5);
@@ -2666,9 +3596,14 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#fde047';
     ctx.font = `900 ${compact ? 25 : 20}px system-ui, sans-serif`;
-    ctx.fillText('武器图鉴与合成公式', x + 20, y + (compact ? 42 : 36));
+    ctx.fillText('六色武器 + 独立盾核', x + 20, y + (compact ? 42 : 36), mw - 135);
     this.addButton('close_modal', x + mw - (compact ? 98 : 78), y + 12, compact ? 80 : 60, compact ? 42 : 34, '关闭', '#475569', '#1e293b', '#ffffff', compact ? 18 : 13);
 
+    const titleH = compact ? 64 : 54;
+    ctx.save();
+    ctx.translate(0, y + titleH);
+    ctx.scale(1, (mh - titleH) / ((compact ? 860 : 680) - titleH));
+    ctx.translate(0, -y - titleH);
     const ruleH = compact ? 80 : 62;
     const ruleY = y + (compact ? 64 : 54);
     ctx.fillStyle = '#1e293b';
@@ -2678,14 +3613,14 @@ export class CanvasUiRenderer {
     this.strokeRounded(x + 16, ruleY, mw - 32, ruleH, 10);
     ctx.fillStyle = '#fde047';
     ctx.font = `800 ${compact ? 16 : 13}px system-ui, sans-serif`;
-    ctx.fillText('① 同色同级 ×3 → 升星质变（★2 火力×3.2 / 装甲×2.3 ｜ ★3 火力×10.7 / 装甲×4.2）', x + 26, ruleY + (compact ? 30 : 24), mw - 52);
+    ctx.fillText('① 同种同星相邻三合一升星，最高 ★3。独立盾核不参与混色。', x + 26, ruleY + (compact ? 30 : 24), mw - 52);
     ctx.fillStyle = '#7dd3fc';
-    ctx.fillText('② 相邻两同级原色 → 自动融合进阶武器（含蓝混色保留轻型护盾，弱于纯蓝大盾）', x + 26, ruleY + (compact ? 60 : 48), mw - 52);
+    ctx.fillText('② 同星异色原色相邻自动融合。蓝色电磁电弧可连锁减速。', x + 26, ruleY + (compact ? 60 : 48), mw - 52);
 
     const primTitleY = ruleY + ruleH + (compact ? 30 : 24);
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `900 ${compact ? 17 : 13}px system-ui, sans-serif`;
-    ctx.fillText('基础三原色补给（空投掉落）', x + 20, primTitleY);
+    ctx.fillText('三原色武器  /  红爆破 · 黄连射 · 蓝电磁电弧', x + 20, primTitleY);
     const prims: PrimaryColor[] = ['red', 'yellow', 'blue'];
     const cardW = (mw - 48) / 3;
     const cardH = compact ? 156 : 126;
@@ -2760,10 +3695,19 @@ export class CanvasUiRenderer {
       ctx.fillText(resSpec.tagline, tx, ry + (compact ? 94 : 70), maxTw);
     });
 
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#cbd5e1';
+    const sy = secTitleY + rowStep * 3 + 12;
+    const sh = compact ? 74 : 56;
+    ctx.fillStyle = '#10344d';
+    this.fillRounded(x + 16, sy, mw - 32, sh, 10);
+    drawMiniPod(x + 52, sy + sh / 2, sh * 0.8, 'shield');
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#89edff';
+    ctx.font = `900 ${compact ? 18 : 15}px system-ui, sans-serif`;
+    ctx.fillText(`独立盾核 · ${getSerpentWeaponName(skin, 'shield')}`, x + 93, sy + sh * 0.42, mw - 122);
+    ctx.fillStyle = '#e2e8f0';
     ctx.font = `700 ${compact ? 15 : 12.5}px system-ui, sans-serif`;
-    ctx.fillText('提示：拖起空投进入慢动作并高亮可合成节段 · 轻点空投直接接尾 · 拖出蛇身可掷核心手雷', x + mw / 2, y + mh - 18, mw - 32);
+    ctx.fillText('不参与混色 · 同星三合一升星 · 轻点优先护头', x + 93, sy + sh * 0.8, mw - 122);
+    ctx.restore();
   }
 
   /**

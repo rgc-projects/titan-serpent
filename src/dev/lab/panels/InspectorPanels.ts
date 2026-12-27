@@ -1,7 +1,9 @@
+import { DIFFICULTY_ORDER, DIFFICULTY_TIERS } from '../../../core/data/difficulty';
+import { SERPENTS, type SerpentId } from '../../../core/data/serpents';
 import { getThemeProfile, THEME_PROFILES } from '../../../core/data/themes';
 import { getWeaponSpec } from '../../../core/data/weapons';
 import { MAX_SEGMENTS, type SegmentSeed } from '../../../core/systems/SerpentSystem';
-import type { CoreColor, CoreTier, PrimaryColor, ThemeId } from '../../../core/types';
+import type { CoreColor, CoreTier, DifficultyTierId, ThemeId } from '../../../core/types';
 import { CORE_PALETTE } from '../../../render/SerpentRenderer';
 import type { LabSession } from '../LabSession';
 import { validateScenarioJson } from '../scenarios/presets';
@@ -11,7 +13,8 @@ import { buildAudioPanel, buildBattlefieldPanel, renderBossPartsList, type Panel
 const ALL_COLORS: ReadonlyArray<{ color: CoreColor; label: string }> = [
   { color: 'red', label: '红·导弹' },
   { color: 'yellow', label: '黄·机炮' },
-  { color: 'blue', label: '蓝·护盾' },
+  { color: 'blue', label: '蓝·电弧' },
+  { color: 'shield', label: '独立盾核' },
   { color: 'orange', label: '橙·烈焰' },
   { color: 'green', label: '绿·修复' },
   { color: 'purple', label: '紫·激光' },
@@ -51,7 +54,7 @@ export class InspectorPanels {
         const idx = this.session.engine.serpent.segments.indexOf(sel) + 1;
         box.innerHTML = `
           <div class="tl-mono">#${idx} · ${spec.colorLabel}·${spec.name} ★${sel.tier}</div>
-          <div class="tl-mono">HP ${Math.ceil(sel.hp)}/${sel.maxHp} · 护盾 ${Math.ceil(sel.shieldHp)}</div>
+          <div class="tl-mono">HP ${Math.ceil(sel.hp)}/${sel.maxHp} · 穹顶 ${Math.ceil(sel.dome?.hp ?? 0)} · 过载 ${(sel.orbitalOverloadTimer ?? 0).toFixed(1)}s</div>
           <div class="tl-mono">伤害 ${spec.damage} · 冷却 ${spec.cooldown}s · 射程 ${spec.range}px</div>
         `;
       }
@@ -136,8 +139,8 @@ export class InspectorPanels {
     seedRow.append(seedIn, sameBtn, randBtn);
     scCard.append(sel, desc, seedRow);
 
-    // 2. Theme Switcher
-    const themeCard = this.card('战场主题热切');
+    // 2. Theme, Serpent & Difficulty Switcher
+    const themeCard = this.card('战场、巨蟒与难度热切');
     const themeRow = document.createElement('div');
     themeRow.className = 'tl-grid-3';
     for (const tid of Object.keys(THEME_PROFILES) as ThemeId[]) {
@@ -147,7 +150,25 @@ export class InspectorPanels {
         this.renderTab('serpent');
       }));
     }
-    themeCard.appendChild(themeRow);
+    const serpRow = document.createElement('div');
+    serpRow.className = 'tl-grid-3';
+    serpRow.style.marginTop = '6px';
+    for (const sid of ['industrial', 'cyber', 'alien'] as SerpentId[]) {
+      serpRow.appendChild(this.btn(SERPENTS[sid].name.slice(0, 4), `sm${s.engine.activeSerpent === sid ? ' gold' : ''}`, () => {
+        s.setSerpent(sid);
+        this.renderTab('serpent');
+      }));
+    }
+    const diffRow = document.createElement('div');
+    diffRow.className = 'tl-row';
+    diffRow.style.marginTop = '6px';
+    for (const dt of DIFFICULTY_ORDER as DifficultyTierId[]) {
+      diffRow.appendChild(this.btn(DIFFICULTY_TIERS[dt].shortName, `sm${s.engine.difficultyTier === dt ? ' danger' : ''}`, () => {
+        s.setDifficulty(dt);
+        this.renderTab('serpent');
+      }));
+    }
+    themeCard.append(themeRow, serpRow, diffRow);
 
     // 3. Chain Composer Palette
     const compCard = this.card('蛇身编排器', `<span class="tl-muted">${s.engine.serpent.segments.length}/${MAX_SEGMENTS}</span>`);
@@ -180,7 +201,7 @@ export class InspectorPanels {
     lenRow.style.marginTop = '6px';
     for (const count of [5, 12, 30, 60]) {
       lenRow.appendChild(this.btn(`${count}节`, 'sm', () => {
-        const colors: CoreColor[] = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
+        const colors: CoreColor[] = ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'shield'];
         const seeds: SegmentSeed[] = Array.from({ length: count }, (_, i) => ({
           color: colors[i % colors.length],
           tier: this.pickTier,
@@ -257,11 +278,11 @@ export class InspectorPanels {
         s.engine.serpent.headBreathActive = 1.25;
       }),
       this.btn('红1×3 → ★2', 'sm', () => {
-        s.applyChainSeeds([{ color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'blue', tier: 1 }]);
+        s.applyChainSeeds([{ color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'shield', tier: 1 }]);
         s.insertAtGapLive(1, 'red', 1);
       }),
       this.btn('红2×3 → ★3', 'sm', () => {
-        s.applyChainSeeds([{ color: 'red', tier: 2 }, { color: 'red', tier: 2 }, { color: 'blue', tier: 2 }]);
+        s.applyChainSeeds([{ color: 'red', tier: 2 }, { color: 'red', tier: 2 }, { color: 'shield', tier: 2 }]);
         s.insertAtGapLive(1, 'red', 2);
       }),
       this.btn('红+黄 → 橙烈焰', 'sm', () => {
@@ -286,11 +307,11 @@ export class InspectorPanels {
     const dropCard = this.card('精准空投投放器');
     const dGrid = document.createElement('div');
     dGrid.className = 'tl-grid-3';
-    for (const c of ['red', 'yellow', 'blue'] as PrimaryColor[]) {
-      dGrid.appendChild(this.btn(`${c === 'red' ? '红' : c === 'yellow' ? '黄' : '蓝'} ★1`, 'sm', () => s.spawnAirdrop(c, 1)));
+    for (const c of ['red', 'yellow', 'blue', 'shield'] as CoreColor[]) {
+      dGrid.appendChild(this.btn(`${c === 'red' ? '红' : c === 'yellow' ? '黄' : c === 'shield' ? '盾' : '蓝'} ★1`, 'sm', () => s.spawnAirdrop(c, 1)));
     }
-    for (const c of ['red', 'yellow', 'blue'] as PrimaryColor[]) {
-      dGrid.appendChild(this.btn(`${c === 'red' ? '红' : c === 'yellow' ? '黄' : '蓝'} ★2`, 'sm gold', () => s.spawnAirdrop(c, 2)));
+    for (const c of ['red', 'yellow', 'blue', 'shield'] as CoreColor[]) {
+      dGrid.appendChild(this.btn(`${c === 'red' ? '红' : c === 'yellow' ? '黄' : c === 'shield' ? '盾' : '蓝'} ★2`, 'sm gold', () => s.spawnAirdrop(c, 2)));
     }
     dropCard.appendChild(dGrid);
 

@@ -1,5 +1,5 @@
 import { MAX_SEGMENTS, type SegmentSeed } from '../../../core/systems/SerpentSystem';
-import type { CoreColor, CoreTier, PrimaryColor, SandboxRules, ThemeId } from '../../../core/types';
+import type { CoreColor, CoreTier, DifficultyTierId, SandboxRules, ThemeId } from '../../../core/types';
 import type { LabScenario } from './types';
 
 export const DEFAULT_LAB_RULES: Required<SandboxRules> = {
@@ -12,9 +12,19 @@ export const DEFAULT_LAB_RULES: Required<SandboxRules> = {
   enemyWeapons: true,
 };
 
-const VALID_COLORS: readonly CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple'];
-const VALID_PRIMARIES: readonly PrimaryColor[] = ['red', 'yellow', 'blue'];
+export const REAL_COMBAT_RULES: Required<SandboxRules> = {
+  autoSpawn: true,
+  autoSupply: true,
+  autoBoss: true,
+  autoAdvance: true,
+  playerInvincible: false,
+  playerWeapons: true,
+  enemyWeapons: true,
+};
+
+const VALID_COLORS: readonly CoreColor[] = ['red', 'yellow', 'blue', 'orange', 'green', 'purple', 'shield'];
 const VALID_THEMES: readonly ThemeId[] = ['industrial', 'cyber', 'alien'];
+const VALID_DIFFS: readonly DifficultyTierId[] = ['easy', 'normal', 'hard', 'hell'];
 
 function mkChain(count: number, pattern: SegmentSeed[]): SegmentSeed[] {
   const out: SegmentSeed[] = [];
@@ -28,6 +38,87 @@ function mkChain(count: number, pattern: SegmentSeed[]): SegmentSeed[] {
 export const BUILTIN_SCENARIOS: LabScenario[] = [
   {
     version: 1,
+    id: 'combat.real_d6',
+    name: '⚔ 真实实战模拟 · D6 天基战区',
+    description: '100% 真实对战（关无敌 + 全自动刷怪/补给/Boss/切区 + 天基打击与饱和齐射 + 实时 HUD）',
+    seed: 606,
+    district: 6,
+    theme: 'industrial',
+    serpent: 'industrial',
+    difficulty: 'normal',
+    upgradeLv: 4,
+    controlMode: 'auto_cruise',
+    chain: mkChain(24, [
+      { color: 'shield', tier: 2 }, { color: 'orange', tier: 2 }, { color: 'red', tier: 2 },
+      { color: 'purple', tier: 2 }, { color: 'blue', tier: 3 }, { color: 'green', tier: 2 },
+      { color: 'yellow', tier: 2 }, { color: 'orange', tier: 2 },
+    ]),
+    rules: { ...REAL_COMBAT_RULES },
+    arena: 'city',
+  },
+  {
+    version: 1,
+    id: 'combat.real_hell_d10',
+    name: '☠ 真实实战模拟 · D10 地狱高压',
+    description: '地狱难度 42 节满配实战，高频天基打击、多光柱饱和齐射与专家破盾减疗全开',
+    seed: 1010,
+    district: 10,
+    theme: 'cyber',
+    serpent: 'cyber',
+    difficulty: 'hell',
+    upgradeLv: 8,
+    controlMode: 'auto_cruise',
+    chain: mkChain(42, [
+      { color: 'shield', tier: 3 }, { color: 'purple', tier: 3 }, { color: 'orange', tier: 2 },
+      { color: 'green', tier: 2 }, { color: 'red', tier: 2 }, { color: 'yellow', tier: 3 },
+      { color: 'blue', tier: 2 }, { color: 'purple', tier: 2 },
+    ]),
+    rules: { ...REAL_COMBAT_RULES },
+    arena: 'city',
+  },
+  {
+    version: 1,
+    id: 'combat.orbital_shield_lab',
+    name: '⚡ 天基武器 & 蓝盾穹顶压测场',
+    description: '配备 ★1/★2/★3 独立盾核与电磁电弧塔，开局即触发 3 光柱饱和齐射验证三阶格挡',
+    seed: 707,
+    district: 7,
+    theme: 'industrial',
+    serpent: 'industrial',
+    difficulty: 'normal',
+    upgradeLv: 4,
+    controlMode: 'auto_cruise',
+    chain: [
+      { color: 'shield', tier: 3 }, { color: 'blue', tier: 2 }, { color: 'purple', tier: 2 },
+      { color: 'green', tier: 2 }, { color: 'shield', tier: 2 }, { color: 'orange', tier: 2 },
+      { color: 'shield', tier: 1 }, { color: 'yellow', tier: 2 }, { color: 'green', tier: 2 },
+      { color: 'purple', tier: 2 }, { color: 'red', tier: 2 }, { color: 'orange', tier: 2 },
+    ],
+    rules: { ...DEFAULT_LAB_RULES, playerInvincible: false, autoSpawn: true },
+    arena: 'city',
+    triggerOrbital: 'barrage',
+  },
+  {
+    version: 1,
+    id: 'combat.silo_city_showcase',
+    name: '🏢 三图新建筑与高能殉爆靶场',
+    description: '全图多样化建筑（油罐/货场/雷达/穹顶/冷却塔/酸池）与高能危化设施环境殉爆检验',
+    seed: 909,
+    district: 4,
+    theme: 'industrial',
+    serpent: 'alien',
+    difficulty: 'normal',
+    upgradeLv: 3,
+    controlMode: 'auto_cruise',
+    chain: mkChain(14, [
+      { color: 'shield', tier: 2 }, { color: 'orange', tier: 2 }, { color: 'red', tier: 2 },
+      { color: 'green', tier: 2 }, { color: 'yellow', tier: 2 }, { color: 'purple', tier: 2 },
+    ]),
+    rules: { ...DEFAULT_LAB_RULES, autoSpawn: true, autoSupply: true },
+    arena: 'city',
+  },
+  {
+    version: 1,
     id: 'serpent.starter',
     name: '5节标准开局',
     description: '正式开局阵型 + 双空投，快速测试常规拖拽与首轮三连',
@@ -35,8 +126,8 @@ export const BUILTIN_SCENARIOS: LabScenario[] = [
     district: 1,
     theme: 'industrial',
     chain: [
-      { color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'orange', tier: 1 },
-      { color: 'green', tier: 1 }, { color: 'blue', tier: 1 },
+      { color: 'shield', tier: 1 }, { color: 'red', tier: 1 }, { color: 'red', tier: 1 }, { color: 'orange', tier: 1 },
+      { color: 'green', tier: 1 },
     ],
     rules: { ...DEFAULT_LAB_RULES, autoSupply: true, autoSpawn: true },
     arena: 'city',
@@ -71,11 +162,11 @@ export const BUILTIN_SCENARIOS: LabScenario[] = [
     district: 1,
     theme: 'industrial',
     chain: [
-      { color: 'red', tier: 2 }, { color: 'blue', tier: 3 },
+      { color: 'red', tier: 2 }, { color: 'shield', tier: 3 },
       { color: 'orange', tier: 2 }, { color: 'purple', tier: 2 },
       { color: 'blue', tier: 2 }, { color: 'green', tier: 2 },
       { color: 'yellow', tier: 3 }, { color: 'orange', tier: 2 },
-      { color: 'blue', tier: 3 }, { color: 'purple', tier: 2 },
+      { color: 'shield', tier: 3 }, { color: 'purple', tier: 2 },
       { color: 'red', tier: 2 }, { color: 'yellow', tier: 3 },
     ],
     rules: { ...DEFAULT_LAB_RULES },
@@ -89,7 +180,7 @@ export const BUILTIN_SCENARIOS: LabScenario[] = [
     airdrops: [
       { color: 'red', tier: 1, dx: 10, dy: -158 },
       { color: 'yellow', tier: 1, dx: -195, dy: -60 },
-      { color: 'blue', tier: 2, dx: 60, dy: 260 },
+      { color: 'shield', tier: 2, dx: 60, dy: 260 },
     ],
   },
   {
@@ -153,8 +244,8 @@ export const BUILTIN_SCENARIOS: LabScenario[] = [
     district: 1,
     theme: 'cyber',
     chain: [
-      { color: 'red', tier: 2 }, { color: 'yellow', tier: 2 },
-      { color: 'orange', tier: 2 }, { color: 'purple', tier: 2 },
+      { color: 'red', tier: 2 }, { color: 'orange', tier: 2 },
+      { color: 'yellow', tier: 2 }, { color: 'purple', tier: 2 },
     ],
     rules: { ...DEFAULT_LAB_RULES, enemyWeapons: false },
     arena: 'empty',
@@ -216,7 +307,7 @@ export function validateScenarioJson(raw: string): { ok: true; scenario: LabScen
   const airdrops = Array.isArray(obj.airdrops)
     ? obj.airdrops.slice(0, 3).map((a) => {
         const rec = (a && typeof a === 'object' ? a : {}) as Record<string, unknown>;
-        const color: PrimaryColor = VALID_PRIMARIES.includes(rec.color as PrimaryColor) ? (rec.color as PrimaryColor) : 'red';
+        const color: CoreColor = VALID_COLORS.includes(rec.color as CoreColor) ? (rec.color as CoreColor) : 'red';
         return {
           color,
           tier: (Number(rec.tier) === 2 ? 2 : 1) as 1 | 2,
@@ -236,6 +327,10 @@ export function validateScenarioJson(raw: string): { ok: true; scenario: LabScen
       seed,
       district,
       theme,
+      serpent: VALID_THEMES.includes(obj.serpent as ThemeId) ? (obj.serpent as ThemeId) : undefined,
+      difficulty: VALID_DIFFS.includes(obj.difficulty as DifficultyTierId) ? (obj.difficulty as DifficultyTierId) : undefined,
+      upgradeLv: Number.isFinite(Number(obj.upgradeLv)) ? Math.max(0, Math.min(8, Math.floor(Number(obj.upgradeLv)))) : undefined,
+      controlMode: obj.controlMode === 'manual' ? 'manual' : obj.controlMode === 'auto_cruise' ? 'auto_cruise' : undefined,
       chain,
       rules,
       arena: obj.arena === 'empty' ? 'empty' : 'city',

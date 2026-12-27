@@ -63,14 +63,14 @@ describe('long serpent', () => {
     const after = s.evaluateGapPreview(1, 'red', 1)!;
     expect(after.worldY).not.toBe(before.worldY);
     expect(after.participantIds).toBe(before.participantIds);
-    s.damageSegment(1, 90);
-    s.damageSegment(1, 10);
+    s.damageSegment(2, 90);
+    s.damageSegment(2, 10);
     expect(s.damageRevision).toBeGreaterThan(0);
     expect(s.chainRevision).toBe(revision);
     expect(s.findLegalTripleColors(1).damagedTriples).toEqual(['red']);
     s.healAll(50);
     expect(s.findLegalTripleColors(1).damagedTriples).toEqual([]);
-    s.detachSegment(0);
+    s.detachSegment(1);
     expect(s.chainRevision).toBeGreaterThan(revision);
     expect(s.findLegalTripleColors(1).triples).not.toContain('red');
     s.restoreDetachedSegment();

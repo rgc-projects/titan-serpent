@@ -11,6 +11,10 @@ export const BASE_BUILDINGS = {
   factory: 'hd_bldg_factory',
   command: 'hd_bldg_command',
   reactor: 'hd_bldg_reactor',
+  silo: 'hd_bldg_earth_silo',
+  cargo: 'hd_bldg_earth_cargo',
+  radar: 'hd_bldg_earth_radar',
+  dome: 'hd_bldg_earth_dome',
 } as const satisfies Record<BuildingKind, string>;
 
 export const BASE_UNITS = {
@@ -91,9 +95,13 @@ function art(id: ThemeId): Pick<
   };
 
   if (id !== 'industrial') {
-    for (const kind of Object.keys(buildingSprites) as BuildingKind[]) {
+    for (const kind of ['tower', 'factory', 'command', 'reactor'] as const) {
       buildingSprites[kind] = `hd_bldg_${id}_${kind}`;
     }
+    buildingSprites.silo = id === 'cyber' ? 'hd_bldg_cyber_cooling' : 'hd_bldg_alien_pool';
+    buildingSprites.cargo = id === 'cyber' ? 'hd_bldg_cyber_datagrid' : 'hd_bldg_alien_synapse';
+    buildingSprites.radar = id === 'cyber' ? 'hd_bldg_cyber_holo' : 'hd_bldg_alien_command';
+    buildingSprites.dome = buildingSprites.silo;
 
     for (const kind of Object.keys(enemySprites) as NonBossEnemyKind[]) {
       enemySprites[kind] = `hd_enemy_${id}_${kind}`;
@@ -141,6 +149,7 @@ export const BIOME_FACTIONS: Record<ThemeId, BiomeFactionProfile> = {
       factory: '重工船坞',
       command: '港务中枢',
       reactor: '热核电站',
+      silo: '双联油罐', cargo: '集装箱货场', radar: '雷达站', dome: '生态穹顶馆',
     },
 
     enemies: {
@@ -188,6 +197,7 @@ export const BIOME_FACTIONS: Record<ThemeId, BiomeFactionProfile> = {
       factory: '光刻工坊',
       command: '路由中枢',
       reactor: '量子反应核',
+      silo: '超导冷却塔', cargo: '光纤数据阵', radar: '全息巨幕塔', dome: '冷却环',
     },
 
     enemies: {
@@ -221,7 +231,7 @@ export const BIOME_FACTIONS: Record<ThemeId, BiomeFactionProfile> = {
     ...art('alien'),
 
     name: '泽拉异星晶核',
-    subtitle: '击破母巢晶核，节段护盾 +14',
+    subtitle: '击破母巢晶核，释放生物脉冲',
 
     districts: [
       '孢雾浅滩',
@@ -234,6 +244,7 @@ export const BIOME_FACTIONS: Record<ThemeId, BiomeFactionProfile> = {
       factory: '虫茧育场',
       command: '群巢突触',
       reactor: '母巢晶核',
+      silo: '沸腾酸池', cargo: '神经菌毯', radar: '神经中枢', dome: '酸池',
     },
 
     enemies: {

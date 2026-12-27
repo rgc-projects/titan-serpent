@@ -21,6 +21,15 @@ export type SpriteKey =
   | 'hd_cyber_matrix_core' | 'hd_cyber_matrix_wing' | 'hd_cyber_matrix_turret' | 'hd_cyber_matrix_bay'
   | 'hd_cyber_arb_torso' | 'hd_cyber_arb_head' | 'hd_cyber_arb_katana' | 'hd_cyber_arb_leg'
   | 'hd_cyber_arb_lance' | 'hd_cyber_arb_funnel'
+  | 'hd_bldg_earth_silo'
+  | 'hd_bldg_earth_cargo'
+  | 'hd_bldg_earth_radar'
+  | 'hd_bldg_earth_dome'
+  | 'hd_bldg_cyber_holo'
+  | 'hd_bldg_cyber_cooling'
+  | 'hd_bldg_cyber_datagrid'
+  | 'hd_bldg_alien_pool'
+  | 'hd_bldg_alien_synapse'
   | 'hd_bldg_cyber_tower' | 'hd_bldg_cyber_factory' | 'hd_bldg_cyber_command' | 'hd_bldg_cyber_reactor'
   | 'hd_bldg_alien_tower' | 'hd_bldg_alien_factory' | 'hd_bldg_alien_command' | 'hd_bldg_alien_reactor'
   | 'hd_enemy_cyber_humvee' | 'hd_enemy_cyber_boom_truck' | 'hd_enemy_cyber_tank'
@@ -48,13 +57,23 @@ export type SpriteKey =
   | 'hd_enemy_sky_frigate' | 'hd_enemy_frigate_turret'
   | 'hd_enemy_assault_corvette' | 'hd_enemy_scout_mech' | 'hd_enemy_medium_mech'
   | 'hd_bldg_skyscraper' | 'hd_bldg_commercial' | 'hd_bldg_factory' | 'hd_bldg_command' | 'hd_bldg_reactor'
+  | 'hd_pod_arc_industrial'
+  | 'hd_turret_arc_industrial'
+  | 'hd_pod_cyber_arc'
+  | 'hd_turret_cyber_arc'
+  | 'hd_pod_alien_arc'
+  | 'hd_turret_alien_arc'
+  | 'hd_orbital_crater_industrial'
+  | 'hd_orbital_crater_cyber'
+  | 'hd_orbital_crater_alien'
   | 'hd_pod_red' | 'hd_pod_yellow' | 'hd_pod_orange' | 'hd_pod_purple' | 'hd_pod_blue_shield' | 'hd_pod_green_repair'
   | 'hd_turret_red' | 'hd_turret_yellow' | 'hd_turret_orange' | 'hd_turret_purple'
   | 'hd_pod_cyber_red' | 'hd_pod_cyber_yellow' | 'hd_pod_cyber_blue' | 'hd_pod_cyber_orange' | 'hd_pod_cyber_green' | 'hd_pod_cyber_purple'
   | 'hd_turret_cyber_red' | 'hd_turret_cyber_yellow' | 'hd_turret_cyber_orange' | 'hd_turret_cyber_purple'
   | 'hd_pod_alien_red' | 'hd_pod_alien_yellow' | 'hd_pod_alien_blue' | 'hd_pod_alien_orange' | 'hd_pod_alien_green' | 'hd_pod_alien_purple'
   | 'hd_turret_alien_red' | 'hd_turret_alien_yellow' | 'hd_turret_alien_orange' | 'hd_turret_alien_purple'
-  | 'hd_tail_link' | 'hd_tail_tip';
+  | 'hd_tail_link' | 'hd_tail_tip'
+  | 'hd_orbital_reticle_industrial' | 'hd_orbital_reticle_cyber' | 'hd_orbital_reticle_alien';
 
 const KENNEY_KEYS: readonly SpriteKey[] = [
   'crater_dark', 'crater_round',
@@ -103,6 +122,15 @@ const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
   ['hd_cyber_arb_leg', 'cyber_arb_leg'],
   ['hd_cyber_arb_lance', 'cyber_arb_lance'],
   ['hd_cyber_arb_funnel', 'cyber_arb_funnel'],
+  ['hd_bldg_earth_silo', 'bldg_earth_silo'],
+  ['hd_bldg_earth_cargo', 'bldg_earth_cargo'],
+  ['hd_bldg_earth_radar', 'bldg_earth_radar'],
+  ['hd_bldg_earth_dome', 'bldg_earth_dome'],
+  ['hd_bldg_cyber_holo', 'bldg_cyber_holo'],
+  ['hd_bldg_cyber_cooling', 'bldg_cyber_cooling'],
+  ['hd_bldg_cyber_datagrid', 'bldg_cyber_datagrid'],
+  ['hd_bldg_alien_pool', 'bldg_alien_pool'],
+  ['hd_bldg_alien_synapse', 'bldg_alien_synapse'],
   ['hd_bldg_cyber_tower', 'bldg_cyber_tower'],
   ['hd_bldg_cyber_factory', 'bldg_cyber_factory'],
   ['hd_bldg_cyber_command', 'bldg_cyber_command'],
@@ -173,6 +201,15 @@ const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
   ['hd_bldg_factory', 'bldg_factory'],
   ['hd_bldg_command', 'bldg_command'],
   ['hd_bldg_reactor', 'bldg_reactor'],
+  ['hd_pod_arc_industrial', 'pod_arc_industrial'],
+  ['hd_turret_arc_industrial', 'turret_arc_industrial'],
+  ['hd_pod_cyber_arc', 'pod_cyber_arc'],
+  ['hd_turret_cyber_arc', 'turret_cyber_arc'],
+  ['hd_pod_alien_arc', 'pod_alien_arc'],
+  ['hd_turret_alien_arc', 'turret_alien_arc'],
+  ['hd_orbital_crater_industrial', 'orbital_crater_industrial'],
+  ['hd_orbital_crater_cyber', 'orbital_crater_cyber'],
+  ['hd_orbital_crater_alien', 'orbital_crater_alien'],
   ['hd_pod_red', 'pod_red'],
   ['hd_pod_yellow', 'pod_yellow'],
   ['hd_pod_orange', 'pod_orange'],
@@ -205,6 +242,9 @@ const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
   ['hd_turret_alien_purple', 'turret_alien_purple'],
   ['hd_tail_link', 'tail_link'],
   ['hd_tail_tip', 'tail_tip'],
+  ['hd_orbital_reticle_industrial', 'orbital_reticle_industrial'],
+  ['hd_orbital_reticle_cyber', 'orbital_reticle_cyber'],
+  ['hd_orbital_reticle_alien', 'orbital_reticle_alien'],
 ];
 
 export interface SpriteLike { width: number; height: number; complete?: boolean; naturalWidth?: number; }

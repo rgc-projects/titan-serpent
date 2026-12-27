@@ -23,6 +23,7 @@ export class LabShell {
   private readonly panels: InspectorPanels;
   private readonly hudPill: HTMLElement;
   private readonly playBtn: HTMLButtonElement;
+  private readonly realCombatBtn: HTMLButtonElement;
   private readonly speedBtns = new Map<DirectorSpeed, HTMLButtonElement>();
   private readonly overlayBtns = new Map<keyof OverlayFlags, HTMLButtonElement>();
   private readonly tabBtns = new Map<LabTabId, HTMLButtonElement>();
@@ -44,7 +45,10 @@ export class LabShell {
     this.playBtn = this.mkBtn('⏸ 暂停', 'sm', () => this.session.togglePause());
     const stepBtn = this.mkBtn('+1f (.)', 'sm', () => this.session.stepOneTick());
     const resetBtn = this.mkBtn('↻ 重开', 'sm', () => this.session.loadScenario(this.session.scenario));
-    playGroup.append(this.playBtn, stepBtn, resetBtn);
+    this.realCombatBtn = this.mkBtn('⚔ 实战模式', 'sm', () => this.session.toggleRealCombatMode());
+    const orbBtn = this.mkBtn('⚡ 天基', 'sm danger', () => this.session.triggerOrbital('single'));
+    const barBtn = this.mkBtn('☄ 齐射×3', 'sm danger', () => this.session.triggerOrbital('barrage', 3));
+    playGroup.append(this.playBtn, stepBtn, resetBtn, this.realCombatBtn, orbBtn, barBtn);
     for (const sp of [1, 0.35, 0.15] as DirectorSpeed[]) {
       const b = this.mkBtn(`${sp}×`, 'sm', () => this.session.setSpeed(sp));
       this.speedBtns.set(sp, b);
@@ -70,7 +74,7 @@ export class LabShell {
       vpSel.appendChild(opt);
     }
 
-    for (const [key, label] of [['spine', '脊柱'], ['magnet', '磁吸'], ['combat', '碰撞']] as Array<[keyof OverlayFlags, string]>) {
+    for (const [key, label] of [['hud', 'HUD'], ['spine', '脊柱'], ['magnet', '磁吸'], ['combat', '碰撞']] as Array<[keyof OverlayFlags, string]>) {
       const b = this.mkBtn(label, 'sm', () => this.session.toggleOverlay(key));
       this.overlayBtns.set(key, b);
       rightGroup.appendChild(b);
@@ -89,9 +93,17 @@ export class LabShell {
     const stage = document.createElement('div');
     stage.className = 'tl-stage';
     const canvas = document.createElement('canvas');
+    const stageHudBar = document.createElement('div');
+    stageHudBar.className = 'tl-stage-hud-bar';
     this.hudPill = document.createElement('div');
     this.hudPill.className = 'tl-hud-pill';
-    stage.append(canvas, this.hudPill);
+    const stageOrbBtn = this.mkBtn('⚡ 天基', 'sm danger', () => this.session.triggerOrbital('single'));
+    const stageBarBtn = this.mkBtn('☄ 齐射×3', 'sm danger', () => this.session.triggerOrbital('barrage', 3));
+    const stageSiloBtn = this.mkBtn('💥 引爆油罐', 'sm gold', () => this.session.detonateSilo());
+    const stageZenExit = this.mkBtn('退出全屏', 'sm', () => this.toggleZen());
+    stageZenExit.classList.add('tl-zen-only');
+    stageHudBar.append(this.hudPill, stageOrbBtn, stageBarBtn, stageSiloBtn, stageZenExit);
+    stage.append(canvas, stageHudBar);
 
     // Right Inspector
     const inspector = document.createElement('aside');
@@ -156,11 +168,19 @@ export class LabShell {
 
   private refreshChrome(): void {
     const t = this.session.getTelemetry();
+    const e = this.session.engine;
+    const real = this.session.isRealCombatMode();
+    const headShield = e.serpent.getHeadShieldSummary();
+    const deadTag = e.phase === 'gameover' ? ' · <span style="color:#fb7185">☠ 已战败(按R重开)</span>' : '';
     this.hudPill.innerHTML =
-      `<b>${t.fps} FPS</b> · T${t.tick} · 节段 <span class="ok">${t.segments}</span> · 敌军 ${t.enemies} · 弹幕 ${t.projectiles}` +
-      (t.liveDps > 0 ? ` · 5s DPS <span class="warn">${t.liveDps}</span>` : '') +
-      (t.hitstopMs > 0 ? ` · <span style="color:#fb7185">顿帧 ${t.hitstopMs}ms</span>` : '');
+      `<b>${t.fps} FPS</b> · D${e.district} · 节 <span class="ok">${t.segments}</span> · 头 ${Math.ceil(e.serpent.headCoreHp)}/${e.serpent.headCoreMaxHp}` +
+      (headShield.hp > 0 ? `(盾${Math.ceil(headShield.hp)})` : '') +
+      ` · 敌 ${t.enemies}` +
+      (t.liveDps > 0 ? ` · DPS <span class="warn">${t.liveDps}</span>` : '') +
+      deadTag;
 
+    this.realCombatBtn.textContent = real ? '⚔ 实战:开' : '⚔ 实战模式';
+    this.realCombatBtn.classList.toggle('green', real);
     this.playBtn.textContent = this.session.clock.paused ? '▶ 播放' : '⏸ 暂停';
     this.playBtn.classList.toggle('active', this.session.clock.paused);
     for (const [sp, btn] of this.speedBtns) {
