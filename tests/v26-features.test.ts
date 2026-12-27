@@ -442,7 +442,20 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
       engine.combat.orbitalStrikes[i].elapsed = ORBITAL_TOTAL_TELEGRAPH - 0.35;
       engine.combat.orbitalStrikes[i].uiAcquireSec = 3.2;
     }
-    engine.crisisBanner = { text: '☠ 天基重创 · 蛇身损毁 ×1 节！', tone: 'critical', timer: 2.0, maxTimer: 2.35 };
+    // Rapid consecutive crisis banners update text/timer in-place without resetting age/alpha back to 0!
+    engine.bannerText = '旧战报';
+    engine.bannerTimer = 2.0;
+    engine.pushCrisisBanner('⚠ 警报 · 蛇身遭受严重损毁（−3 节）！', 'critical', 2.25);
+    expect(engine.bannerText).toBe('');
+    expect(engine.crisisBanner?.age).toBe(0);
+    for (let k = 0; k < 4; k += 1) engine.update(0.05);
+    const prevAge = engine.crisisBanner?.age ?? 0;
+    expect(prevAge).toBeGreaterThanOrEqual(0.14);
+    engine.pushCrisisBanner('⚠ 警报 · 蛇身遭受严重损毁（−4 节）！', 'critical', 2.25);
+    expect(engine.crisisBanner?.age).toBeGreaterThanOrEqual(prevAge);
+    expect(engine.crisisBanner?.text).toContain('−4');
+
+    engine.crisisBanner = { text: '☠ 天基重创 · 蛇身损毁 ×1 节！', tone: 'critical', timer: 2.0, maxTimer: 2.35, age: 0.35 };
     const textYs: Record<string, number> = {};
     const noop = () => {};
     const fakeGrad = { addColorStop: noop };
@@ -515,5 +528,56 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
       }
       expect(realSafeDirections).toBeGreaterThanOrEqual(1);
     }
+  });
+
+  it('reconstructs peak recent formation at 100% HP/shields and fires EMP board clear on rewarded-ad revive', () => {
+    const engine = new GameEngine();
+    engine.devRules = { autoSpawn: false, autoSupply: false, autoBoss: false, enemyWeapons: false, playerWeapons: false };
+    engine.startRun(2029);
+
+    // Grow serpent to 14 strong segments including 2 independent shield cores
+    for (let i = 0; i < 8; i += 1) {
+      const color = i % 4 === 0 ? 'shield' : i % 3 === 0 ? 'red' : i % 3 === 1 ? 'yellow' : 'blue';
+      engine.serpent.insertCore(engine.serpent.segments.length, color, 2);
+    }
+    const peakCount = engine.serpent.segments.length;
+    expect(peakCount).toBeGreaterThanOrEqual(10);
+    for (let k = 0; k < 4; k += 1) engine.update(0.05);
+
+    // Shred serpent down to only 2 badly damaged segments & spawn active enemy bullet + orbital strike + nearby mob
+    engine.serpent.segments.splice(2);
+    engine.serpent.segments.forEach((s) => { s.hp = 12; s.healSuppressTimer = 4; });
+    engine.combat.triggerOrbitalBarrage(engine.serpent, 3);
+    engine.combat.projectiles.push({
+      id: 9999, fromPlayer: false, kind: 'enemy_shell', x: engine.serpent.headX + 40, y: engine.serpent.headY,
+      vx: -100, vy: 0, radius: 6, damage: 25, splashRadius: 0, pierceLeft: 0, color: 'red', ttl: 3, maxTtl: 3,
+    });
+    engine.combat.enemies.push({
+      id: 8888, kind: 'tank', x: engine.serpent.headX + 180, y: engine.serpent.headY,
+      vx: 0, vy: 0, angle: 0, radius: 20, hp: 50, maxHp: 50,
+      fireCooldown: 0.5, recoil: 0, hitFlash: 0, slowTimer: 0, burnTimer: 0, burnDps: 0, bounty: 500,
+    });
+
+    // Simulate death -> Game Over
+    engine.serpent.headCoreHp = 0;
+    engine.phase = 'gameover';
+    expect(engine.revivePreviewSegmentCount).toBe(peakCount);
+
+    // Revive restores full peak formation at 100% HP + full shield domes + 3s i-frames + EMP clears bullets/orbitals/mobs!
+    expect(engine.reviveWithAd()).toBe(true);
+    expect(engine.phase).toBe('playing');
+    expect(engine.serpent.segments.length).toBe(peakCount);
+    expect(engine.serpent.headCoreHp).toBe(engine.serpent.headCoreMaxHp);
+    expect(engine.serpent.reviveGrace).toBeCloseTo(3.0, 2);
+    expect(engine.serpent.segments.every((s) => s.hp === s.maxHp && (s.healSuppressTimer ?? 0) === 0)).toBe(true);
+    const shieldSegs = engine.serpent.segments.filter((s) => s.color === 'shield');
+    expect(shieldSegs.length).toBeGreaterThanOrEqual(1);
+    expect(shieldSegs.every((s) => (s.dome?.hp ?? 0) > 0 && s.dome?.hp === s.dome?.maxHp)).toBe(true);
+    expect(engine.combat.orbitalStrikes.length).toBe(0);
+    expect(engine.combat.projectiles.filter((p) => !p.fromPlayer).length).toBe(0);
+    expect(engine.combat.enemies.find((e) => e.id === 8888)).toBeUndefined();
+    // Second revive in the same run is still strictly capped at 1
+    engine.phase = 'gameover';
+    expect(engine.reviveWithAd()).toBe(false);
   });
 });

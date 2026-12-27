@@ -318,7 +318,7 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.showTitle();
       modal = 'none';
     }
-    else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded) engine.reviveWithAd(); }
+    else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded && engine.reviveWithAd()) checkpointPersist(true); }
     else if (action === 'double_coins_ad') {
       const res = await sdk.ads.showRewarded('double_coins');
       if (res.rewarded) {

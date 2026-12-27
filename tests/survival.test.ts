@@ -124,11 +124,11 @@ describe('structural survival', () => {
     expect(e.ospGrace).toBe(0);
     expect(e['headDamageHistory']).toHaveLength(0);
     expect(s.headCoreHp).toBe(s.headCoreMaxHp);
-    expect(s.segments[0].hp).toBe(58);
-    advance(e, 119);
+    expect(s.segments[0].hp).toBe(s.segments[0].maxHp);
+    advance(e, 179);
     burst();
     s.damageSegment(s.segments[0].id, 999);
-    expect(s.segments[0].hp).toBe(58);
+    expect(s.segments[0].hp).toBe(s.segments[0].maxHp);
     expect(s.headCoreHp).toBe(s.headCoreMaxHp);
     advance(e, 1);
     expect(s.reviveGrace).toBe(0);

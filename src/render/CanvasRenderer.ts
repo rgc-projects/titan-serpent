@@ -1021,10 +1021,10 @@ export class CanvasRenderer {
       }
       ctx.restore();
 
-      // Always-upright crisp 2-char faction role badge directly below the supply pod!
+      // Always-upright crisp faction role badge directly below the supply pod (always keep blue/shield distinct!)
       const tag = d.source === 'boss' ? 'BOSS ' : d.source === 'vault' ? '金库 ' : d.source === 'spire' ? '尖塔 ' : '';
       const shortLabel = getSerpentShortLabel(skin, d.color);
-      const role = d.color === 'shield' ? '盾核' : d.color === 'blue' ? '电弧' : tag && drops.length > 4 ? '' : shortLabel;
+      const role = d.color === 'shield' || d.color === 'blue' ? shortLabel : (tag && drops.length > 4 ? '' : shortLabel);
       const badgeText = (tag + (d.golden ? `★${d.tier} ` : '') + role).trim();
       ctx.font = '900 13px system-ui, sans-serif';
       const bw = Math.max(44, ctx.measureText(badgeText).width + 14);

@@ -317,7 +317,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); return; }
-    if (action === 'revive_ad') { if (await rewarded('revive') && engine.reviveWithAd()) showToast('满血复活！'); return; }
+    if (action === 'revive_ad') { if (await rewarded('revive') && engine.reviveWithAd()) checkpointPersist(true); return; }
     if (action === 'double_coins_ad') {
       if (await rewarded('double_coins')) {
         const bonus = engine.claimDoubleCoinsWithAd(save);

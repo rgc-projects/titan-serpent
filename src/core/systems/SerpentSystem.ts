@@ -1,4 +1,4 @@
-import { covers, orbitalPower } from './ShieldDomes';
+import { activateDome, covers, orbitalPower } from './ShieldDomes';
 import { ORBITAL_BALANCE, orbitalSegmentDestructionCap } from './OrbitalTargeting';
 import { START_CHAIN } from '../data/armory';
 import type { TypedEventBus } from '@rgc/game-kit/core';
@@ -1179,6 +1179,62 @@ export class SerpentSystem {
     for (const seg of this.segments) heal(seg);
     if (this.detached) heal(this.detached.segment);
     this.hints.damageChanged();
+  }
+
+  /**
+   * Full commercial rewarded-ad revive: reconstructs the serpent back to its peak recent formation
+   * in-place (preserving live head pose & trail), restores 100% HP on head + all segments, cleanses
+   * all debuffs/overloads, fully recharges every independent shield dome, and grants 3.0s i-frames!
+   */
+  reviveReconstruct(targetChain: readonly SegmentSeed[]): number {
+    const beforeCount = this.segments.length;
+    const scoreOf = (list: ReadonlyArray<{ color: CoreColor; tier: CoreTier }>): number =>
+      list.reduce((sum, s) => sum + s.tier * 10 + (s.color === 'shield' ? 3 : 0), 0);
+
+    const curScore = scoreOf(this.segments);
+    const targetScore = scoreOf(targetChain);
+    const shouldRebuild = targetChain.length > 0 && (targetScore > curScore || targetChain.length > this.segments.length);
+
+    if (shouldRebuild) {
+      this.detached = null;
+      this.partingGapIndex = null;
+      this.partingOpenPx = 0;
+      this.partingVel = 0;
+      this.partingTargetPx = 0;
+      this.segments = targetChain.slice(0, MAX_SEGMENTS).map((seed, idx) => {
+        const seg = this.createSegment(seed.color, seed.tier, idx);
+        seg.spawnAnim = 1;
+        seg.mergeFlash = 0.65;
+        return seg;
+      });
+      this.chainChanged();
+      this.positionSegmentsAlongTrail();
+    }
+
+    for (const seg of this.segments) {
+      seg.hp = seg.maxHp;
+      seg.healSuppressTimer = 0;
+      seg.repairOverloadTimer = 0;
+      seg.repairLock = 0;
+      seg.orbitalOverloadTimer = 0;
+      seg.regenPool = 0;
+      seg.regenTimer = 0;
+      seg.mergeFlash = Math.max(seg.mergeFlash, 0.55);
+      if (seg.color === 'shield') {
+        seg.fireCooldown = 0;
+        activateDome(seg, this.activeSerpent);
+      }
+    }
+
+    this.headCoreHp = this.headCoreMaxHp;
+    this.headHealSuppressTimer = 0;
+    this.headRepairLock = 0;
+    this.headRegenPool = 0;
+    this.headRegenTimer = 0;
+    this.boostCooldown = 0;
+    this.reviveGrace = 3.0;
+    this.hints.damageChanged();
+    return Math.max(0, this.segments.length - beforeCount);
   }
 
   /** Weak shields CANNOT extend the timer of an existing stronger shield! */

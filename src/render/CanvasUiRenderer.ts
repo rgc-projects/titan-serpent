@@ -1416,7 +1416,7 @@ export class CanvasUiRenderer {
       const cxCap = barX + barW - badgeWidth;
       const cyCap = barY + barH + 5;
       const badgeH = compact ? 24 : 20;
-      const pulseScale = lossFlash > 0 ? 1 + 0.32 * Math.sin(lossFlash * Math.PI) : 1;
+      const pulseScale = lossFlash > 0 ? 1 + 0.12 * lossFlash : 1;
       ctx.save();
       if (pulseScale !== 1) {
         ctx.translate(cxCap + badgeWidth / 2, cyCap + badgeH / 2);
@@ -1621,13 +1621,12 @@ export class CanvasUiRenderer {
     const ctx = this.ctx;
     const layout = this.getCombatHudLayout(w, h);
     const portrait = layout.portrait;
-    const elapsed = crisis.maxTimer - crisis.timer;
+    const elapsed = crisis.age ?? (crisis.maxTimer - crisis.timer);
     const enterP = Math.min(1, elapsed / 0.14);
     const exitP = Math.min(1, crisis.timer / 0.28);
     const alpha = enterP * exitP;
     if (alpha <= 0.01) return;
 
-    const pulse = 0.5 + 0.5 * Math.sin(engine.elapsedSec * 16);
     const baseY = topOrbitalPillH > 0
       ? layout.firstPillY + topOrbitalPillH + layout.pillGap
       : layout.firstPillY;
@@ -1639,7 +1638,7 @@ export class CanvasUiRenderer {
       ? { bg: 'rgba(8, 38, 56, 0.94)', border: '#38f8ff', accent: '#fde047', text: '#ecfeff', notch: '#0ea5e9' }
       : crisis.tone === 'warning'
         ? { bg: 'rgba(64, 24, 8, 0.95)', border: '#fb923c', accent: '#fde047', text: '#fff7ed', notch: '#ea580c' }
-        : { bg: 'rgba(68, 8, 18, 0.96)', border: pulse > 0.5 ? '#fca5a5' : '#ef4444', accent: '#ef4444', text: '#fff1f2', notch: '#dc2626' };
+        : { bg: 'rgba(68, 8, 18, 0.96)', border: '#f87171', accent: '#ef4444', text: '#fff1f2', notch: '#dc2626' };
 
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -3631,7 +3630,12 @@ export class CanvasUiRenderer {
       const step = compact ? 60 : 50;
       const fs = compact ? 18 : 14.5;
       if (!engine.reviveUsed) {
-        this.addButton('revive_ad', x + 32, btnY, mw - 64, bh, '▶ 看广告满血复活（保留蛇身）', '#fb923c', '#ea580c', '#ffffff', fs);
+        const previewCnt = engine.revivePreviewSegmentCount;
+        const curCnt = engine.serpent.segments.length;
+        const reviveLabel = previewCnt > curCnt
+          ? `▶ 看广告满编复活（重构至 ${previewCnt} 节 + EMP清场）`
+          : '▶ 看广告满血满盾复活（EMP清场 + 3s无敌）';
+        this.addButton('revive_ad', x + 32, btnY, mw - 64, bh, reviveLabel, '#fb923c', '#ea580c', '#ffffff', fs);
         btnY += step;
       }
       if (canDouble) {
@@ -3823,12 +3827,12 @@ export class CanvasUiRenderer {
     ctx.font = `800 ${compact ? 16 : 13}px system-ui, sans-serif`;
     ctx.fillText('① 同种同星相邻三合一升星，最高 ★3。独立盾核不参与混色。', x + 26, ruleY + (compact ? 30 : 24), mw - 52);
     ctx.fillStyle = '#7dd3fc';
-    ctx.fillText('② 同星异色原色相邻自动融合。蓝色电磁电弧可连锁减速。', x + 26, ruleY + (compact ? 60 : 48), mw - 52);
+    ctx.fillText(`② 同星异色原色相邻自动融合。蓝色${getSerpentWeaponName(skin, 'blue')}可连锁减速。`, x + 26, ruleY + (compact ? 60 : 48), mw - 52);
 
     const primTitleY = ruleY + ruleH + (compact ? 30 : 24);
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `900 ${compact ? 17 : 13}px system-ui, sans-serif`;
-    ctx.fillText('三原色武器  /  红爆破 · 黄连射 · 蓝电磁电弧', x + 20, primTitleY);
+    ctx.fillText(`三原色武器  /  红${getSerpentShortLabel(skin, 'red')} · 黄${getSerpentShortLabel(skin, 'yellow')} · 蓝${getSerpentShortLabel(skin, 'blue')}`, x + 20, primTitleY);
     const prims: PrimaryColor[] = ['red', 'yellow', 'blue'];
     const cardW = (mw - 48) / 3;
     const cardH = compact ? 156 : 126;

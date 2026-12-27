@@ -32,6 +32,7 @@ import type {
   BossEntranceState,
   ControlMode,
   CoreColor,
+  CoreTier,
   CoreEventMap,
   DamageWindow,
   DifficultyTierId,
@@ -123,12 +124,15 @@ export class GameEngine {
   tutorialStepTimer = 0;
   bannerText = '';
   bannerTimer = 0;
-  crisisBanner: { text: string; tone: 'critical' | 'warning' | 'block'; timer: number; maxTimer: number } | null = null;
+  crisisBanner: { text: string; tone: 'critical' | 'warning' | 'block'; timer: number; maxTimer: number; age: number } | null = null;
   segmentLossFlashTimer = 0;
   private recentLossEvents: Array<{ t: number; count: number }> = [];
   private lastHeadCriticalSec = -99;
   private lastSeverCalloutSec = -1;
   private pendingSeverLoss = 0;
+  private districtStartChain: Array<{ color: CoreColor; tier: CoreTier }> = [];
+  private recentChainHistory: Array<{ t: number; score: number; seeds: Array<{ color: CoreColor; tier: CoreTier }> }> = [];
+  private lastChainSnapshotSec = -99;
   tray: TraySlot[] = [];
   readonly armory = new ArmorySystem();
   readonly rewardDrops = new RewardDropSystem(this.events, this);
@@ -210,6 +214,7 @@ export class GameEngine {
     this.showTitle();
 
     this.events.on('core:inserted', (p) => {
+      this.recordChainSnapshot(true);
       this.checkDockCapacity();
       this.checkLengthMilestones();
       if (this.tutorialStep === 0) {
@@ -417,7 +422,21 @@ export class GameEngine {
   }
 
   pushCrisisBanner(text: string, tone: 'critical' | 'warning' | 'block', duration = 2.25): void {
-    this.crisisBanner = { text, tone, timer: duration, maxTimer: duration };
+    // Clear any superseded low-priority combat banner so it never vanishes and pops back in afterward
+    this.bannerText = '';
+    this.bannerTimer = 0;
+    if (this.crisisBanner && this.crisisBanner.timer > 0) {
+      // Update in-place while preserving visible age so rapid consecutive losses NEVER reset enterP/alpha to 0!
+      this.crisisBanner = {
+        text,
+        tone,
+        timer: Math.max(this.crisisBanner.timer, duration),
+        maxTimer: duration,
+        age: Math.max(this.crisisBanner.age, 0.14),
+      };
+      return;
+    }
+    this.crisisBanner = { text, tone, timer: duration, maxTimer: duration, age: 0 };
   }
 
   private healOnObjective(): void {
@@ -464,6 +483,7 @@ export class GameEngine {
     this.elapsedSec += dt;
     if (this.segmentLossFlashTimer > 0) this.segmentLossFlashTimer = Math.max(0, this.segmentLossFlashTimer - dt);
     if (this.crisisBanner) {
+      this.crisisBanner.age += dt;
       this.crisisBanner.timer -= dt;
       if (this.crisisBanner.timer <= 0) this.crisisBanner = null;
     }
@@ -551,6 +571,7 @@ export class GameEngine {
     this.serpent.reset(normalizeArmory(this.armory.state).slots);
     this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
     this.serpent.colorMixUnlocked = true;
+    this.resetReviveSnapshots();
     this.combat.difficultyTier = tier;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
@@ -1001,18 +1022,89 @@ export class GameEngine {
     return true;
   }
 
+  private static chainPowerScore(seeds: ReadonlyArray<{ color: CoreColor; tier: CoreTier }>): number {
+    let score = 0;
+    for (const s of seeds) score += s.tier * 10 + (s.color === 'shield' ? 3 : 0);
+    return score;
+  }
+
+  private captureCurrentChainSeeds(): Array<{ color: CoreColor; tier: CoreTier }> {
+    return this.serpent.segments.map((s) => ({ color: s.color, tier: s.tier }));
+  }
+
+  private resetReviveSnapshots(): void {
+    const seeds = this.captureCurrentChainSeeds();
+    this.districtStartChain = seeds;
+    this.recentChainHistory = seeds.length > 0
+      ? [{ t: this.elapsedSec, score: GameEngine.chainPowerScore(seeds), seeds }]
+      : [];
+    this.lastChainSnapshotSec = this.elapsedSec;
+  }
+
+  private recordChainSnapshot(force = false): void {
+    if (this.phase !== 'playing' || this.serpent.headCoreHp <= 0 || this.serpentCollapseTimer > 0) return;
+    if (!force && this.elapsedSec - this.lastChainSnapshotSec < 1.5) return;
+    this.lastChainSnapshotSec = this.elapsedSec;
+    const seeds = this.captureCurrentChainSeeds();
+    if (seeds.length > 0) {
+      this.recentChainHistory.push({
+        t: this.elapsedSec,
+        score: GameEngine.chainPowerScore(seeds),
+        seeds,
+      });
+    }
+    const cutoff = this.elapsedSec - 25;
+    while (this.recentChainHistory.length > 1 && this.recentChainHistory[0].t < cutoff) {
+      this.recentChainHistory.shift();
+    }
+  }
+
+  /** Picks the strongest formation the player genuinely achieved (current / district-start / last-25s peak / armory baseline). */
+  private getBestReviveChain(): Array<{ color: CoreColor; tier: CoreTier }> {
+    const candidates: Array<Array<{ color: CoreColor; tier: CoreTier }>> = [
+      this.captureCurrentChainSeeds(),
+      this.districtStartChain,
+      normalizeArmory(this.armory.state).slots.map((s) => ({ color: s.color, tier: s.tier })),
+    ];
+    for (const entry of this.recentChainHistory) {
+      candidates.push(entry.seeds);
+    }
+    let best = candidates[0];
+    let bestScore = GameEngine.chainPowerScore(best);
+    for (const c of candidates) {
+      const sc = GameEngine.chainPowerScore(c);
+      if (sc > bestScore || (sc === bestScore && c.length > best.length)) {
+        best = c;
+        bestScore = sc;
+      }
+    }
+    return best;
+  }
+
+  get revivePreviewSegmentCount(): number {
+    return this.getBestReviveChain().length;
+  }
+
   reviveWithAd(): boolean {
     if (this.phase !== 'gameover' || this.reviveUsed) return false;
     this.reviveUsed = true;
     this.phase = 'playing';
-    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
-    this.serpent.headHealSuppressTimer = 0;
-    this.serpent.healAll(48);
-    this.serpent.reviveGrace = 2;
+    this.serpentCollapseTimer = 0;
+    this.collapseNextPopAt = 0;
+    const rebuilt = this.serpent.reviveReconstruct(this.getBestReviveChain());
+    this.combat.triggerReviveEmpClear(this.serpent);
     this.headDamageHistory.length = 0;
     this.highHpBurstAt = -Infinity;
     this.ospGrace = 0;
     this.hitstopTimer = 0;
+    this.crisisBanner = null;
+    this.recentLossEvents = [];
+    this.addTrauma(0.45);
+    this.bannerText = rebuilt > 0
+      ? `⚡ 满编复活 · 重构 +${rebuilt} 节 · EMP 清场（3s 无敌）`
+      : '⚡ 满血满盾复活 · EMP 清场（3s 无敌）';
+    this.bannerTimer = 3.0;
+    this.resetReviveSnapshots();
     return true;
   }
 
@@ -1202,6 +1294,7 @@ export class GameEngine {
     this.serpent.reviveGrace = 2.2;
     this.serpent.colorMixUnlocked = true;
     this.nextMilestone = Math.max(50, (Math.floor(this.serpent.segments.length / 50) + 1) * 50);
+    this.resetReviveSnapshots();
 
     this.combat.difficultyTier = tier;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
@@ -1433,8 +1526,10 @@ export class GameEngine {
   private tick(dt: number): void {
     if (this.phase !== 'playing') return;
     this.elapsedSec += dt;
+    this.recordChainSnapshot(false);
     if (this.segmentLossFlashTimer > 0) this.segmentLossFlashTimer = Math.max(0, this.segmentLossFlashTimer - dt);
     if (this.crisisBanner) {
+      this.crisisBanner.age += dt;
       this.crisisBanner.timer -= dt;
       if (this.crisisBanner.timer <= 0) this.crisisBanner = null;
     }
@@ -1870,6 +1965,7 @@ export class GameEngine {
     // Surviving segments & head receive modest inter-district repair (+8 HP normal, +22 HP sector finale; destroyed cores stay gone!)
     this.serpent.healAll(clearedCfg.clearRepairHp);
     this.district += 1;
+    this.resetReviveSnapshots();
     this.armory.bestDistrict = Math.max(this.armory.bestDistrict, this.district);
     this.economy.advanceDistrict(this.district);
     this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);

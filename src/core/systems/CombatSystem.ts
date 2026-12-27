@@ -361,6 +361,51 @@ export class CombatSystem {
   }
 
   /**
+   * Revive EMP Board Reset: clears all enemy projectiles, ground danger zones, and in-flight orbital
+   * locks, vaporizes nearby non-boss regular mobs, pushes back elites, and grants orbital breathing room!
+   */
+  triggerReviveEmpClear(serpent: SerpentSystem): { clearedBullets: number; clearedOrbitals: number; clearedMobs: number } {
+    const beforeProj = this.projectiles.length;
+    this.projectiles = this.projectiles.filter((p) => p.fromPlayer);
+    const clearedBullets = beforeProj - this.projectiles.length;
+
+    const clearedOrbitals = this.orbitalStrikes.length;
+    this.orbitalStrikes.length = 0;
+    this.dangerZones.length = 0;
+    this.orbitalCooldownTimer = Math.max(this.orbitalCooldownTimer, 8.0);
+    this.orbitalBarrageTimer = Math.max(this.orbitalBarrageTimer, 12.0);
+
+    let clearedMobs = 0;
+    const hx = serpent.headX;
+    const hy = serpent.headY;
+    for (let i = this.enemies.length - 1; i >= 0; i -= 1) {
+      const e = this.enemies[i];
+      const dx = e.x - hx;
+      const dy = e.y - hy;
+      const dist = Math.hypot(dx, dy);
+      if (e.kind === 'boss') {
+        e.fireCooldown = Math.max(e.fireCooldown, 1.5);
+        continue;
+      }
+      if (!e.elite && dist <= 680) {
+        this.pushVfx('explosion', e.x, e.y, Math.max(24, e.radius * 1.4), '#38f8ff', 0.32);
+        this.enemies.splice(i, 1);
+        clearedMobs += 1;
+      } else if (dist <= 760) {
+        const push = dist > 1 ? 150 / dist : 1;
+        e.x = Math.max(100, Math.min(WORLD_WIDTH - 100, e.x + dx * push));
+        e.y = Math.max(100, Math.min(WORLD_HEIGHT - 100, e.y + dy * push));
+        e.fireCooldown = Math.max(e.fireCooldown, 1.4);
+      }
+    }
+
+    this.pushVfx('shockwave', hx, hy, 520, '#38f8ff', 0.68);
+    this.pushVfx('shockwave', hx, hy, 340, '#fde047', 0.48);
+    this.pushVfx('shield', hx, hy, 165, '#7dd3fc', 0.52);
+    return { clearedBullets, clearedOrbitals, clearedMobs };
+  }
+
+  /**
    * Advances independent unscaled orbital UI & fire visual clocks (even during hitstop or 0.18x drag slow-mo!)
    * so beam detonation never freezes dark and large warning banners never stretch across slow-motion drags.
    */
