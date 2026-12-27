@@ -218,9 +218,11 @@ export class CanvasUiRenderer {
       this.drawTopHud(engine, w, h, isMuted);
       if (engine.phase === 'playing') {
         this.drawBottomControls(engine, w, h);
+        this.drawTouchJoystick(engine);
         // Decouple Boss Entrance & Orbital Alert so an active/fading beam NEVER swallows Boss intro UI!
         if (engine.bossEntrance) {
-          this.drawBossEntranceOverlay(engine.bossEntrance, w, h);
+          const hasOrbitalPill = engine.combat.orbitalStrikes.some((s) => s.phase !== 'firing');
+          this.drawBossEntranceOverlay(engine.bossEntrance, w, h, hasOrbitalPill);
         }
         if (engine.combat.orbitalStrikes.length > 0) {
           this.drawOrbitalStrategicAlert(engine.combat.orbitalStrikes, w, h, engine.elapsedSec, Boolean(engine.bossEntrance));
@@ -232,7 +234,7 @@ export class CanvasUiRenderer {
         if (!engine.bossEntrance && engine.combat.orbitalStrikes.length === 0) {
           if (engine.drag?.active && !engine.drag.preview) {
             this.drawDragRecipeRibbon(engine, w, h);
-          } else if (!engine.drag?.active && engine.tutorialStep < 3) {
+          } else if (!engine.drag?.active && engine.tutorialStep < 3 && !engine.crisisBanner) {
             this.drawTutorialGuide(engine, w, h);
           } else if (!engine.drag?.active && !engine.crisisBanner) {
             this.drawCombatBanner(engine, w, h);
@@ -253,7 +255,8 @@ export class CanvasUiRenderer {
     if (modal === 'settings') this.drawSettingsModal(save, w, h);
     if (modal === 'privacy') this.drawPrivacyModal(w, h);
     if (toastText) {
-      this.drawToast(toastText, w, h, modal, engine.phase);
+      const hasStrategicBanner = Boolean(engine.bossEntrance) || engine.combat.orbitalStrikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0);
+      this.drawToast(toastText, w, h, modal, engine.phase, hasStrategicBanner);
     }
     this.ctx.restore();
   }
@@ -1525,11 +1528,35 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
+  /** Unified combat HUD vertical coordinate system (eliminates hardcoded 142/144/148 overlaps across all mobile/desktop ratios). */
+  getCombatHudLayout(w: number, h: number) {
+    const portrait = h > w;
+    const narrow = w < 640;
+    const top = this.safeArea.top;
+    const bottom = this.safeArea.bottom;
+    const ctrlY = top + (portrait ? 92 : 15);
+    const pillH = portrait ? 44 : 38;
+    const pauseSize = portrait ? 50 : 46;
+    const hudBottomY = Math.max(ctrlY + pillH + 8, ctrlY - 3 + pauseSize + 6, top + (portrait ? 74 : 68));
+    const firstPillY = hudBottomY + (portrait ? 32 : 18);
+    const bottomControlsTop = h - bottom - (portrait ? 112 : 98);
+    return {
+      portrait,
+      narrow,
+      hudBottomY,
+      firstPillY,
+      pillGap: 18,
+      strategicCenterY: Math.round(h * 0.31),
+      detectionCenterY: Math.round(h * 0.45),
+      bottomControlsTop,
+    };
+  }
+
   private drawCombatBanner(engine: GameEngine, w: number, h: number): void {
     if (!engine.bannerText || engine.bannerTimer <= 0) return;
     const ctx = this.ctx;
-    const portrait = h > w;
-    const y = (portrait ? 149 : 84) + this.safeArea.top;
+    const layout = this.getCombatHudLayout(w, h);
+    const y = layout.firstPillY;
     const text = engine.bannerText.replace(/[\r\n]+/g, ' ');
     ctx.save();
     ctx.globalAlpha = Math.min(1, engine.bannerTimer * 5);
@@ -1551,7 +1578,7 @@ export class CanvasUiRenderer {
   private getOrbitalUiTiming(lead: import('../core/types').OrbitalStrike) {
     const isBarrage = lead.salvoCount > 1;
     const isFirst = lead.isFirstEncounter !== false;
-    const detectDur = Math.max(0.5, lead.detectDuration ?? (isBarrage ? 2.95 : 2.85));
+    const detectDur = Math.max(0.5, lead.detectDuration ?? (isBarrage ? 2.72 : 2.65));
     // Center plate stays locked across BOTH siren wails and fades cleanly with the 2nd wail's reverb tail (~1.72s->2.00s)!
     const stampEnd = isBarrage ? (isFirst ? 1.98 : 1.92) : (isFirst ? 2.00 : 1.95);
     const pillStart = stampEnd - 0.16;
@@ -1572,7 +1599,7 @@ export class CanvasUiRenderer {
     const strikes = engine.combat.orbitalStrikes;
     // Defer only while the full top Orbital Beat-2 banner is actively occupying the top band
     const lead = strikes[0];
-    let hasTopOrbitalPill = false;
+    let topOrbitalPillH = 0;
     if (lead && lead.phase !== 'firing') {
       const tm = this.getOrbitalUiTiming(lead);
       if (lead.elapsed >= 0 && tm.acquireUiT < tm.fullBannerEnd) {
@@ -1580,10 +1607,12 @@ export class CanvasUiRenderer {
       }
       const hasTopDetectPill = lead.elapsed < 0 && tm.detectUiT >= tm.pillStart;
       const hasTopActivePill = strikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0) && tm.acquireUiT >= tm.fullBannerEnd;
-      hasTopOrbitalPill = hasTopDetectPill || hasTopActivePill;
+      if (hasTopDetectPill) topOrbitalPillH = h > w ? 38 : 40;
+      else if (hasTopActivePill) topOrbitalPillH = 30;
     }
     const ctx = this.ctx;
-    const portrait = h > w;
+    const layout = this.getCombatHudLayout(w, h);
+    const portrait = layout.portrait;
     const elapsed = crisis.maxTimer - crisis.timer;
     const enterP = Math.min(1, elapsed / 0.14);
     const exitP = Math.min(1, crisis.timer / 0.28);
@@ -1591,7 +1620,9 @@ export class CanvasUiRenderer {
     if (alpha <= 0.01) return;
 
     const pulse = 0.5 + 0.5 * Math.sin(engine.elapsedSec * 16);
-    const baseY = (portrait ? 148 : 86) + this.safeArea.top + (hasTopOrbitalPill ? 46 : 0);
+    const baseY = topOrbitalPillH > 0
+      ? layout.firstPillY + topOrbitalPillH + layout.pillGap
+      : layout.firstPillY;
     const slideY = (1 - enterP) * -10;
     const y = baseY + slideY;
     const hBox = portrait ? 38 : 36;
@@ -1683,6 +1714,7 @@ export class CanvasUiRenderer {
     }
     if (!anyPreFire && !anyDetecting) return;
 
+    const layout = this.getCombatHudLayout(w, h);
     const compact = w < 640 || h > w;
     const pulse = 0.55 + 0.45 * Math.sin(nowSec * (anyImploding ? 26 : anyLocked ? 14 : anyPreFire ? 8 : 6));
     const tm = this.getOrbitalUiTiming(lead);
@@ -1726,9 +1758,12 @@ export class CanvasUiRenderer {
         }
         const exitLiftY = exitP < 1 ? -(1 - exitP) * 8 : 0;
 
-        const cy = Math.round(h * (compact ? 0.30 : 0.315)) + exitLiftY;
-        const boxW = Math.min(w - 28, compact ? 346 : 510);
-        const boxH = compact ? 72 : 82;
+        const boxW = Math.min(w - 28, compact ? 364 : 510);
+        const boxH = compact ? 74 : 82;
+        const rawCy = layout.detectionCenterY;
+        const minCy = layout.hudBottomY + boxH / 2 + 22;
+        const maxCy = layout.bottomControlsTop - boxH / 2 - 22;
+        const cy = Math.max(minCy, Math.min(maxCy, rawCy)) + exitLiftY;
         const bx = -boxW / 2;
         const by = -boxH / 2;
         const cut = compact ? 15 : 20;
@@ -1900,10 +1935,10 @@ export class CanvasUiRenderer {
       if (detectUiT >= pillStart) {
         const pillAlpha = Math.min(1, (detectUiT - pillStart) / 0.16);
         const handoff = Math.min(1, Math.max(0, (0.18 - toAcquire) / 0.18));
-        const pillW = compact ? 272 : 326;
+        const pillW = compact ? 278 : 326;
         const pillH = compact ? 38 : 40;
         const px = (w - pillW) / 2;
-        const py = (compact ? 142 : 86) + this.safeArea.top;
+        const py = layout.firstPillY;
         // Full 0% -> 100% progress from pill appearance to ground targeting!
         const pillSpan = Math.max(0.25, detectDur - pillStart);
         const prog = Math.min(1, Math.max(0, (detectDur - toAcquire - pillStart) / pillSpan));
@@ -2003,9 +2038,12 @@ export class CanvasUiRenderer {
       const alpha = enterP * exitP;
       const slideOff = (1 - enterP) * -34 + (1 - exitP) * 26;
 
-      const topTapeY = (compact ? 148 : 102) + this.safeArea.top;
       const tapeH = compact ? 22 : 26;
       const bandH = compact ? 106 : 122;
+      const totalH = tapeH * 2 + bandH;
+      const topTapeY = layout.portrait
+        ? Math.max(layout.hudBottomY + 16, Math.min(layout.bottomControlsTop - totalH - 16, Math.round(layout.strategicCenterY - totalH / 2)))
+        : 102 + this.safeArea.top;
       const bandY = topTapeY + tapeH;
       const botTapeY = bandY + bandH;
 
@@ -2060,8 +2098,8 @@ export class CanvasUiRenderer {
       drawFullCrimsonTape(topTapeY, 1);
       drawFullCrimsonTape(botTapeY, -1);
 
-      // Armored Central Strategic Threat Card (original full visual weight!)
-      const cardW = Math.min(w - 28, compact ? 370 : 620);
+      // Armored Central Strategic Threat Card (original full visual weight + anti-squeeze portrait card width!)
+      const cardW = Math.min(w - 24, compact ? 404 : 620);
       const cardH = bandH - 16;
       const cardX = (w - cardW) / 2 + slideOff;
       const cardY = bandY + 8;
@@ -2112,14 +2150,16 @@ export class CanvasUiRenderer {
       ctx.font = `italic 900 ${compact ? 20 : 26}px system-ui, sans-serif`;
       ctx.fillText(`${minRemaining.toFixed(1)}s`, timerX + timerW / 2, timerY + (compact ? 43 : 52));
 
-      // Center strategic callsign, bold title & survival cue
-      const tx = embX + embBox + 14;
-      const tMax = Math.max(120, timerX - tx - 12);
+      // Center strategic callsign, bold title & crisp survival cue (anti-squeeze short copy on narrow portrait)
+      const tx = embX + embBox + (compact ? 10 : 14);
+      const tMax = Math.max(120, timerX - tx - (compact ? 10 : 12));
       ctx.textAlign = 'left';
       ctx.fillStyle = '#fca5a5';
-      ctx.font = `800 ${compact ? 10.5 : 12}px system-ui, sans-serif`;
+      ctx.font = `800 ${compact ? 11.5 : 12}px system-ui, sans-serif`;
       ctx.fillText(
-        isBarrage ? `ORBITAL CODE RED // 齐射编队 ×${lead.salvoCount}` : 'ORBITAL CODE RED // 最高危轨道武器',
+        isBarrage
+          ? (compact ? `CODE RED // 齐射编队 ×${lead.salvoCount}` : `ORBITAL CODE RED // 齐射编队 ×${lead.salvoCount}`)
+          : (compact ? 'CODE RED // 最高危轨道武器' : 'ORBITAL CODE RED // 最高危轨道武器'),
         tx,
         cardY + (compact ? 22 : 26),
         tMax,
@@ -2133,19 +2173,21 @@ export class CanvasUiRenderer {
       ctx.fillText(title, tx, cardY + (compact ? 50 : 58), tMax);
 
       ctx.fillStyle = accent;
-      ctx.font = `800 ${compact ? 11.5 : 13.5}px system-ui, sans-serif`;
+      ctx.font = `800 ${compact ? 14 : 13.5}px system-ui, sans-serif`;
       ctx.fillText(
-        isBarrage ? '高轨卫星正在多点校准 · 沿安全通道撤离红圈！' : '高轨主炮正在锁定坐标 · 迅速规避红色核心区！',
+        isBarrage
+          ? (tMax < 235 ? '多点锁定 · 沿安全通道撤离！' : '高轨卫星正在多点校准 · 沿安全通道撤离红圈！')
+          : (tMax < 235 ? '主炮锁定 · 迅速撤离红圈！' : '高轨主炮正在锁定坐标 · 迅速规避红色核心区！'),
         tx,
-        cardY + (compact ? 74 : 86),
+        cardY + (compact ? 75 : 86),
         tMax,
       );
     } else if (minRemaining < Infinity && (suppressFullBanner || acquireUiT >= fullBannerEnd)) {
-      // 4. Compact persistent top countdown pill after the main banner retracts (original style!)
+      // 4. Compact persistent top countdown pill after the main banner retracts (original style, unified firstPillY!)
       const pillW = compact ? 186 : 210;
       const pillH = 30;
       const px = (w - pillW) / 2;
-      const py = (compact ? 144 : 88) + this.safeArea.top;
+      const py = layout.firstPillY;
       ctx.fillStyle = anyImploding ? 'rgba(127, 29, 29, 0.94)' : 'rgba(24, 10, 18, 0.88)';
       this.fillRounded(px, py, pillW, pillH, 10);
       ctx.strokeStyle = anyImploding ? '#ffffff' : '#f87171';
@@ -2222,7 +2264,8 @@ export class CanvasUiRenderer {
         ? '引导 2/3：同色 ×3 自动升星 · 异色相邻自动融合进阶武器'
         : '引导 3/3：点击敌军/Boss 部件可集火 · 右下角开启氮气加速';
     const skipLabel = step === 2 ? '完成' : '跳过';
-    const y = (portrait ? 148 : 78) + this.safeArea.top;
+    const layout = this.getCombatHudLayout(w, h);
+    const y = layout.firstPillY;
     const barW = Math.min(w - 28, portrait ? 540 : 620);
     const barH = 42;
     const x = (w - barW) / 2;
@@ -2360,16 +2403,173 @@ export class CanvasUiRenderer {
       this.addButton('quick_dock', x + 34 - pw, y - ph - 54, pw, ph, label + ' ×' + count, '#14b8a6', '#115e59', '#fff', h > w ? 26 : 20);
     }
     if (s.overdriveTimer > 0) {
+      // Dynamically center Overdrive pill between Head HP bar right edge and Boost button left edge (zero clip on narrow phones!)
+      const leftBound = left + barW + 10;
+      const rightBound = x - 44;
+      const availW = Math.max(136, rightBound - leftBound);
+      const odW = Math.min(220, availW);
+      const odCx = leftBound + availW / 2;
       ctx.save();
       ctx.textAlign = 'center';
-      ctx.font = '900 19px system-ui';
+      ctx.font = `900 ${odW < 185 ? 16 : 19}px system-ui`;
       ctx.fillStyle = INK;
-      this.fillRounded(w / 2 - 110, y - 20, 220, 40, 12);
+      this.fillRounded(odCx - odW / 2, y - 20, odW, 40, 12);
       ctx.fillStyle = '#fde047';
-      ctx.fillText('超载  +35%   ' + Math.ceil(s.overdriveTimer) + 's', w / 2, y + 7);
+      ctx.fillText('超载  +35%   ' + Math.ceil(s.overdriveTimer) + 's', odCx, y + 7, odW - 14);
       ctx.restore();
     }
     this.hitRects.push({ id: 'boost', x: x - 40, y: y - 40, w: 80, h: 80 });
+  }
+
+  /**
+   * Native Heavy-Ink Armored Mecha Floating Virtual Joystick:
+   * Matches the game's bold INK outlines, glossy metallic-glass gradient caps (same craft as the Boost orb & pods),
+   * cardinal armored bezel ticks, and directional energy wedge — zero thin wireframe look, zero shadowBlur!
+   */
+  private drawTouchJoystick(engine: GameEngine): void {
+    const joy = engine.touchJoystick;
+    if (!joy?.active || !joy.engaged) return;
+    const ctx = this.ctx;
+    const isOverride = engine.controlMode === 'auto_cruise';
+    const r = joy.radius;
+    const ang = Math.atan2(joy.dirY, joy.dirX);
+    const pal = isOverride
+      ? {
+          arc: '#38e8ff',
+          wedge: 'rgba(56, 232, 255, 0.28)',
+          rim: '#7dd3fc',
+          capTop: '#e0f7ff',
+          capMid: '#22c7f0',
+          capBot: '#075985',
+          core: '#ecfeff',
+        }
+      : {
+          arc: '#ffb81c',
+          wedge: 'rgba(255, 184, 28, 0.30)',
+          rim: '#fde68a',
+          capTop: '#fff5b8',
+          capMid: '#ffb000',
+          capBot: '#c2410c',
+          core: '#ffffff',
+        };
+
+    ctx.save();
+
+    // 1. Armored translucent steel-glass socket base with heavy game-native INK outer border
+    const baseGrad = ctx.createRadialGradient(joy.originX, joy.originY - r * 0.25, r * 0.12, joy.originX, joy.originY, r);
+    baseGrad.addColorStop(0, 'rgba(30, 41, 59, 0.44)');
+    baseGrad.addColorStop(0.74, 'rgba(15, 23, 42, 0.62)');
+    baseGrad.addColorStop(1, 'rgba(9, 13, 24, 0.78)');
+    ctx.beginPath();
+    ctx.arc(joy.originX, joy.originY, r, 0, Math.PI * 2);
+    ctx.fillStyle = baseGrad;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(9, 13, 22, 0.88)';
+    ctx.lineWidth = 5.5;
+    ctx.stroke();
+
+    // Inner metallic bezel ring + recessed socket ring
+    ctx.strokeStyle = 'rgba(203, 213, 225, 0.36)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(joy.originX, joy.originY, r - 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.65)';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(joy.originX, joy.originY, r * 0.42, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 4 cardinal armored bezel notches (N / E / S / W) for crisp industrial gamepad silhouette
+    for (let k = 0; k < 4; k += 1) {
+      const a = k * (Math.PI / 2);
+      ctx.save();
+      ctx.translate(joy.originX + Math.cos(a) * (r - 1.5), joy.originY + Math.sin(a) * (r - 1.5));
+      ctx.rotate(a);
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
+      ctx.strokeStyle = 'rgba(9, 13, 22, 0.82)';
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(-4.5, -2.6, 7.5, 5.2);
+      ctx.strokeRect(-4.5, -2.6, 7.5, 5.2);
+      ctx.restore();
+    }
+
+    // 2. Soft energy cone wedge + bold illuminated rim arc showing live steering thrust
+    if (joy.magnitude > 0.08) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(joy.originX, joy.originY);
+      ctx.arc(joy.originX, joy.originY, r - 4, ang - 0.56, ang + 0.56);
+      ctx.closePath();
+      ctx.fillStyle = pal.wedge;
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(9, 13, 22, 0.85)';
+      ctx.lineWidth = 7.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(joy.originX, joy.originY, r - 2, ang - 0.52, ang + 0.52);
+      ctx.stroke();
+
+      ctx.strokeStyle = pal.arc;
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.arc(joy.originX, joy.originY, r - 2, ang - 0.52, ang + 0.52);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3. Chunky 3D Glossy Armored Mecha Thumb Cap (same glossy gradient + heavy INK + white rim craft as Boost orb!)
+    const knobR = Math.round(r * 0.42);
+    // Grounded offset dark shadow ring
+    ctx.fillStyle = 'rgba(9, 13, 22, 0.50)';
+    ctx.beginPath();
+    ctx.arc(joy.knobX, joy.knobY + 3.5, knobR + 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(joy.knobX, joy.knobY);
+    const capGrad = ctx.createLinearGradient(0, -knobR, 0, knobR);
+    capGrad.addColorStop(0, pal.capTop);
+    capGrad.addColorStop(0.46, pal.capMid);
+    capGrad.addColorStop(1, pal.capBot);
+    ctx.beginPath();
+    ctx.arc(0, 0, knobR, 0, Math.PI * 2);
+    ctx.fillStyle = capGrad;
+    ctx.fill();
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, knobR - 2.6, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Subtle upper glass specular crescent
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(0, -knobR * 0.42, knobR * 0.54, knobR * 0.24, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Bold dark-outlined white directional chevron inside the cap (identical line craft to Boost >> arrows!)
+    ctx.rotate(joy.magnitude > 0.08 ? ang : 0);
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 3.8;
+    ctx.fillStyle = pal.core;
+    ctx.beginPath();
+    ctx.moveTo(9, 0);
+    ctx.lineTo(-4.5, -8.5);
+    ctx.lineTo(-1, 0);
+    ctx.lineTo(-4.5, 8.5);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.restore();
   }
 
   /** Draws a crisp 1:1 in-game Bespoke Per-Serpent HD Core Pod + Turret unit inside UI blueprints and weapon cards */
@@ -3716,7 +3916,7 @@ export class CanvasUiRenderer {
    * - Scrolling yellow/black industrial hazard tape strips at upper/lower edges
    * - Tactical Boss Dossier card with live Boss HD emblem, scanlines, threat class, escort manifest & commander quote!
    */
-  private drawBossEntranceOverlay(intro: BossEntranceState, w: number, h: number): void {
+  private drawBossEntranceOverlay(intro: BossEntranceState, w: number, h: number, hasTopOrbitalPill = false): void {
     const ctx = this.ctx;
     const t = intro.elapsed;
     const remain = Math.max(0, intro.duration - t);
@@ -3725,7 +3925,8 @@ export class CanvasUiRenderer {
     const alpha = enterP * exitP;
     if (alpha <= 0.01) return;
 
-    const compact = w < 640;
+    const layout = this.getCombatHudLayout(w, h);
+    const compact = layout.narrow;
     const pulse = 0.5 + 0.5 * Math.sin(t * 14);
     const rig = bossRig(intro.archetype);
     const accent = intro.archetype === 'alien_matriarch' || intro.archetype === 'alien_leviathan'
@@ -3761,9 +3962,14 @@ export class CanvasUiRenderer {
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Kinetic Top & Bottom Scrolling Hazard Warning Tape Strips
-    const topTapeY = compact ? 154 : 108;
+    // 2. Kinetic Top & Bottom Scrolling Hazard Warning Tape Strips (P0 portrait fix: centered at 0.31h + safeArea!)
     const tapeH = compact ? 22 : 26;
+    const cardH = compact ? 116 : 128;
+    const totalH = tapeH * 2 + 10 + cardH + 8;
+    const minTop = hasTopOrbitalPill ? layout.firstPillY + 46 : layout.hudBottomY + 16;
+    const topTapeY = layout.portrait
+      ? Math.max(minTop, Math.min(layout.bottomControlsTop - totalH - 16, Math.round(layout.strategicCenterY - totalH / 2)))
+      : Math.max(minTop, 108 + this.safeArea.top);
     const drawHazardTape = (ty: number, dir: number) => {
       ctx.save();
       ctx.beginPath(); ctx.rect(0, ty, w, tapeH); ctx.clip();
@@ -3796,7 +4002,6 @@ export class CanvasUiRenderer {
     // 3. Upper-Center Tactical Boss Dossier & Broadcast Card (slams in horizontally with crisp overshoot!)
     const slideOff = (1 - Math.pow(1 - enterP, 3)) * 0 + (1 - enterP) * -120;
     const cardW = Math.min(w - 24, compact ? 364 : 620);
-    const cardH = compact ? 116 : 128;
     const cardX = (w - cardW) / 2 + slideOff;
     const cardY = topTapeY + tapeH + 10;
 
@@ -3870,7 +4075,7 @@ export class CanvasUiRenderer {
   }
 
   /** Unmistakable prominent floating alert/confirmation popup card centered in the player's gaze */
-  private drawToast(text: string, w: number, h: number, modal: UiModal, phase: GameEngine['phase']): void {
+  private drawToast(text: string, w: number, h: number, modal: UiModal, phase: GameEngine['phase'], hasStrategicBanner = false): void {
     const ctx = this.ctx;
     const portrait = h > w;
     const s = portrait ? Math.max(1, Math.min(1.72, w / 390)) : 1;
@@ -3918,7 +4123,7 @@ export class CanvasUiRenderer {
         ? Math.round(h * 0.34 - cardH / 2)
         : phase === 'title'
           ? Math.round(h * 0.46 - cardH / 2)
-          : Math.round(h * 0.24 - cardH / 2);
+          : Math.round(h * (hasStrategicBanner ? 0.48 : 0.24) - cardH / 2);
 
     // Bold drop shadow + glowing outer ring so it jumps straight off any busy background!
     ctx.fillStyle = 'rgba(2, 6, 16, 0.78)';

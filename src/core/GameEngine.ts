@@ -45,6 +45,7 @@ import type {
   TacticalTech,
   TechKey,
   ThemeId,
+  TouchJoystickState,
   TraySlot,
   UpgradeKey,
 } from './types';
@@ -105,6 +106,10 @@ export class GameEngine {
   viewWidth = 1280;
   viewHeight = 920;
   steeringInput: SteeringInput = { steerTarget: null, steerDir: null, boost: false, autoTarget: null };
+  touchJoystick: TouchJoystickState = {
+    active: false, engaged: false, originX: 0, originY: 0, knobX: 0, knobY: 0, radius: 56, dirX: 0, dirY: 0, magnitude: 0,
+  };
+  private manualOverrideTimer = 0;
   elapsedSec = 0;
   totalBuildingsDestroyed = 0;
   runBossesDefeated = 0;
@@ -536,6 +541,7 @@ export class GameEngine {
     this.dockIds.length = 0;
     this.dropTimer = this.dropInterval();
     this.steeringInput = { steerTarget: null, steerDir: null };
+    this.resetTouchJoystick();
     this.stepper.reset();
 
     const meta = getMetaStats(this.upgrades);
@@ -858,6 +864,80 @@ export class GameEngine {
     if (input.boost && this.serpentCollapseTimer <= 0) this.serpent.activateBoost();
   }
 
+  /**
+   * On portrait mobile during Manual mode or Orbital Strikes, the lower-left ergonomic thumb zone prioritizes
+   * steering over segment detaching so players dodging orbital beams never rip off their own segments!
+   */
+  shouldPrioritizeJoystickAt(screenX: number, screenY: number): boolean {
+    if (this.viewHeight <= this.viewWidth) return false;
+    if (this.controlMode !== 'manual' && this.combat.orbitalStrikes.length === 0) return false;
+    return screenX < this.viewWidth * 0.40 && screenY > this.viewHeight * 0.64 && screenY < this.viewHeight - 104;
+  }
+
+  beginTouchJoystick(screenX: number, screenY: number): void {
+    const radius = this.viewHeight > this.viewWidth ? 60 : 52;
+    this.touchJoystick = {
+      active: true,
+      engaged: false,
+      originX: screenX,
+      originY: screenY,
+      knobX: screenX,
+      knobY: screenY,
+      radius,
+      dirX: 0,
+      dirY: 0,
+      magnitude: 0,
+    };
+  }
+
+  updateTouchJoystick(screenX: number, screenY: number): void {
+    const joy = this.touchJoystick;
+    if (!joy.active) return;
+    const dx = screenX - joy.originX;
+    const dy = screenY - joy.originY;
+    const dist = Math.hypot(dx, dy);
+    const deadzone = 10;
+    if (dist < deadzone) {
+      joy.knobX = screenX;
+      joy.knobY = screenY;
+      if (joy.engaged) {
+        joy.magnitude = 0;
+        this.setSteeringInput({ steerTarget: null, steerDir: null });
+      }
+      return;
+    }
+    joy.engaged = true;
+    const clamped = Math.min(dist, joy.radius);
+    joy.dirX = dx / dist;
+    joy.dirY = dy / dist;
+    joy.magnitude = clamped / joy.radius;
+    joy.knobX = joy.originX + joy.dirX * clamped;
+    joy.knobY = joy.originY + joy.dirY * clamped;
+    this.setSteeringInput({ steerTarget: null, steerDir: { x: joy.dirX, y: joy.dirY } });
+  }
+
+  endTouchJoystick(): void {
+    if (this.touchJoystick.engaged && this.controlMode === 'auto_cruise') {
+      // Brief 0.55s glide grace after releasing joystick in Auto mode so snake doesn't snap back into red zones!
+      this.manualOverrideTimer = 0.55;
+    }
+    this.touchJoystick.active = false;
+    this.touchJoystick.engaged = false;
+    this.touchJoystick.dirX = 0;
+    this.touchJoystick.dirY = 0;
+    this.touchJoystick.magnitude = 0;
+    this.setSteeringInput({ steerTarget: null, steerDir: null });
+  }
+
+  private resetTouchJoystick(): void {
+    this.touchJoystick.active = false;
+    this.touchJoystick.engaged = false;
+    this.touchJoystick.dirX = 0;
+    this.touchJoystick.dirY = 0;
+    this.touchJoystick.magnitude = 0;
+    this.manualOverrideTimer = 0;
+  }
+
   activateBoost(): boolean {
     if (this.serpentCollapseTimer > 0) return false;
     const ok = this.serpent.activateBoost();
@@ -1072,6 +1152,7 @@ export class GameEngine {
     this.dockIds.length = 0;
     this.dropTimer = this.dropInterval();
     this.steeringInput = { steerTarget: null, steerDir: null };
+    this.resetTouchJoystick();
     this.stepper.reset();
 
     const meta = getMetaStats(this.upgrades);
@@ -1421,13 +1502,17 @@ export class GameEngine {
         })
       : null;
     const hasManual = this.steeringInput.steerTarget !== null || this.steeringInput.steerDir !== null;
+    const manualGlide = !hasManual && this.manualOverrideTimer > 0;
     const input: SteeringInput = this.drag?.active
       ? { steerTarget: null, steerDir: null, boost: false, autoTarget, orbitalAvoid }
       : hasManual
         ? { ...this.steeringInput, autoTarget: null, orbitalAvoid: null }
-        : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget, orbitalAvoid };
+        : manualGlide
+          ? { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget: null, orbitalAvoid: null }
+          : { steerTarget: null, steerDir: null, boost: this.steeringInput.boost, autoTarget, orbitalAvoid };
 
     const effDt = dt * this.timeScale;
+    this.manualOverrideTimer = tickTimer(this.manualOverrideTimer, dt);
     this.checkLengthMilestones();
     this.ospCooldown = tickTimer(this.ospCooldown, effDt);
     this.ospGrace = tickTimer(this.ospGrace, effDt);

@@ -95,6 +95,19 @@ export interface SteeringInput {
   orbitalAvoid?: ReadonlyArray<OrbitalAvoidThreat> | null;
 }
 
+export interface TouchJoystickState {
+  active: boolean;
+  engaged: boolean;
+  originX: number;
+  originY: number;
+  knobX: number;
+  knobY: number;
+  radius: number;
+  dirX: number;
+  dirY: number;
+  magnitude: number;
+}
+
 export interface BossEntranceState {
   archetype: BossArchetype;
   name: string;

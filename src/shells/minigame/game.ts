@@ -334,10 +334,13 @@ async function bootstrapMiniGame(): Promise<void> {
     const world = engine.screenToWorld(p.x, p.y);
     const drop = engine.findAirdropAt(world.x, world.y);
     if (drop && engine.beginDragFromAirdrop(drop.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
-    const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
-    if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
-    if (engine.handleWorldTap(world.x, world.y)) return;
-    if (engine.controlMode === 'manual') { steering = true; engine.setSteeringInput({ steerTarget: world, steerDir: null }); }
+    if (!engine.shouldPrioritizeJoystickAt(p.x, p.y)) {
+      const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
+      if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) { dragging = true; engine.updateDrag(p.x, p.y); return; }
+      if (engine.handleWorldTap(world.x, world.y)) return;
+    }
+    steering = true;
+    engine.beginTouchJoystick(p.x, p.y);
   });
 
   wxApi?.onTouchMove?.((ev) => {
@@ -345,13 +348,13 @@ async function bootstrapMiniGame(): Promise<void> {
     const p = mapTouch(ev.touches[0]);
     if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(p.x, p.y); return; }
     if (dragging) engine.updateDrag(p.x, p.y);
-    else if (steering) engine.setSteeringInput({ steerTarget: engine.screenToWorld(p.x, p.y), steerDir: null });
+    else if (steering) engine.updateTouchJoystick(p.x, p.y);
   });
 
   wxApi?.onTouchCancel?.(() => {
     ui.cancelArmoryDrag();
     engine.cancelDrag();
-    engine.setSteeringInput({ steerTarget: null, steerDir: null });
+    engine.endTouchJoystick();
     dragging = steering = false;
   });
   wxApi?.onTouchEnd?.((ev) => {
@@ -372,7 +375,7 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.endDrag();
       dragging = false;
     }
-    if (steering) { steering = false; engine.setSteeringInput({ steerTarget: null, steerDir: null }); }
+    if (steering) { steering = false; engine.endTouchJoystick(); }
   });
 
   let last = Date.now();

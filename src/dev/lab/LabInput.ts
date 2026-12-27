@@ -90,26 +90,27 @@ export class LabInput {
       return;
     }
 
-    const segHit = e.serpent.findSegmentAt(world.x, world.y, 34);
-    if (segHit) {
-      this.session.selectedSegmentId = segHit.segment.id;
-      if (e.beginDragFromSegment(segHit.segment.id, pt.x, pt.y)) {
-        this.dragging = true;
-        e.updateDrag(pt.x, pt.y);
-        this.canvas.setPointerCapture(event.pointerId);
+    if (!e.shouldPrioritizeJoystickAt(pt.x, pt.y)) {
+      const segHit = e.serpent.findSegmentAt(world.x, world.y, 34);
+      if (segHit) {
+        this.session.selectedSegmentId = segHit.segment.id;
+        if (e.beginDragFromSegment(segHit.segment.id, pt.x, pt.y)) {
+          this.dragging = true;
+          e.updateDrag(pt.x, pt.y);
+          this.canvas.setPointerCapture(event.pointerId);
+          this.session.renderFrame();
+          return;
+        }
+      }
+
+      if (e.handleWorldTap(world.x, world.y)) {
         this.session.renderFrame();
         return;
       }
     }
 
-    if (e.handleWorldTap(world.x, world.y)) {
-      this.session.renderFrame();
-      return;
-    }
-
     this.steering = true;
-    e.setControlMode('manual');
-    e.setSteeringInput({ steerTarget: world, steerDir: null });
+    e.beginTouchJoystick(pt.x, pt.y);
     this.canvas.setPointerCapture(event.pointerId);
   };
 
@@ -121,7 +122,8 @@ export class LabInput {
       e.updateDrag(pt.x, pt.y);
       this.session.renderFrame();
     } else if (this.steering) {
-      e.setSteeringInput({ steerTarget: e.screenToWorld(pt.x, pt.y), steerDir: null });
+      e.updateTouchJoystick(pt.x, pt.y);
+      this.session.renderFrame();
     }
   };
 
@@ -137,7 +139,8 @@ export class LabInput {
     }
     if (this.steering) {
       this.steering = false;
-      e.setSteeringInput({ steerTarget: null, steerDir: null });
+      e.endTouchJoystick();
+      this.session.renderFrame();
     }
   };
 
@@ -150,7 +153,8 @@ export class LabInput {
     }
     if (this.steering) {
       this.steering = false;
-      e.setSteeringInput({ steerTarget: null, steerDir: null });
+      e.endTouchJoystick();
+      this.session.renderFrame();
     }
   };
 

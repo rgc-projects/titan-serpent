@@ -443,8 +443,8 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     expect(s.phase).toBe('detecting');
     expect(sawAcquire).toBe(false);
 
-    // Advance remaining 1.15s (2.95s total) -> crosses 2.85s firstSingle detect lead-in, acquires live ground coordinates & starts tracking!
-    for (let i = 0; i < 69; i += 1) engine.update(1 / 60);
+    // Advance remaining 0.95s (2.75s total) -> crosses 2.65s firstSingle detect lead-in, acquires live ground coordinates & starts tracking!
+    for (let i = 0; i < 57; i += 1) engine.update(1 / 60);
     expect(s.phase).toBe('tracking');
     expect(sawAcquire).toBe(true);
 

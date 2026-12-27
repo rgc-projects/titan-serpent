@@ -7,6 +7,7 @@ import {
 } from '../src/core/data/difficulty';
 import { GameEngine } from '../src/core/GameEngine';
 import { activateDome } from '../src/core/systems/ShieldDomes';
+import { CanvasUiRenderer } from '../src/render/CanvasUiRenderer';
 import type { CoreTier, ThemeId } from '../src/core/types';
 
 function makeSegments(count: number, tier: CoreTier) {
@@ -274,22 +275,22 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     // 1. 4-tier first/repeat single vs barrage detect durations are tracked independently
     const s1 = engine.combat.triggerOrbitalStrike(engine.serpent);
     expect(s1.isFirstEncounter).toBe(true);
-    expect(s1.detectDuration).toBeCloseTo(2.85, 2);
+    expect(s1.detectDuration).toBeCloseTo(2.65, 2);
 
     const s2 = engine.combat.triggerOrbitalStrike(engine.serpent);
     expect(s2.isFirstEncounter).toBe(false);
-    expect(s2.detectDuration).toBeCloseTo(2.65, 2);
+    expect(s2.detectDuration).toBeCloseTo(2.48, 2);
 
     // First barrage STILL counts as firstEncounter even after singles were seen!
     engine.combat.orbitalStrikes = [];
     const b1 = engine.combat.triggerOrbitalBarrage(engine.serpent, 3);
     expect(b1[0].isFirstEncounter).toBe(true);
-    expect(b1[0].detectDuration).toBeCloseTo(2.95, 2);
+    expect(b1[0].detectDuration).toBeCloseTo(2.72, 2);
 
     engine.combat.orbitalStrikes = [];
     const b2 = engine.combat.triggerOrbitalBarrage(engine.serpent, 3);
     expect(b2[0].isFirstEncounter).toBe(false);
-    expect(b2[0].detectDuration).toBeCloseTo(2.75, 2);
+    expect(b2[0].detectDuration).toBeCloseTo(2.55, 2);
 
     // 2. Real-time UI clock advances at 1.0x even when drag slow-motion holds timeScale at 0.18x
     engine.timeScale = 0.18;
@@ -318,5 +319,54 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     expect(engine.combat.orbitalStrikes.every((st) => st.salvoCount === 2)).toBe(true);
     const [p0, p1] = engine.combat.orbitalStrikes;
     expect(Math.hypot(p0.targetX - p1.targetX, p0.targetY - p1.targetY)).toBeGreaterThan(300);
+  });
+
+  it('supports floating virtual joystick with deadzone, auto-cruise override, dodge-zone priority, and zero-overlap mobile portrait HUD layout', () => {
+    const engine = new GameEngine();
+    engine.devRules = { autoSpawn: false, autoSupply: false, autoBoss: false, enemyWeapons: false, playerWeapons: false };
+    engine.startRun(2027);
+    engine.setViewport(748, 1625, 440, 956);
+    engine.setControlMode('auto_cruise');
+
+    // 1. Deadzone (<10px) does not engage steering; >10px produces normalized steerDir & clamps knob within radius
+    engine.beginTouchJoystick(200, 1100);
+    expect(engine.touchJoystick.active).toBe(true);
+    expect(engine.touchJoystick.engaged).toBe(false);
+    engine.updateTouchJoystick(205, 1103);
+    expect(engine.touchJoystick.engaged).toBe(false);
+    expect(engine.steeringInput.steerDir).toBeNull();
+
+    engine.updateTouchJoystick(320, 1100);
+    expect(engine.touchJoystick.engaged).toBe(true);
+    expect(engine.steeringInput.steerDir?.x).toBeCloseTo(1, 2);
+    expect(engine.steeringInput.steerDir?.y).toBeCloseTo(0, 2);
+    expect(engine.touchJoystick.knobX).toBeCloseTo(200 + engine.touchJoystick.radius, 1);
+
+    // 2. Lower-left dodge zone prioritizes steering during Orbital Strikes or Manual mode (prevents segment misgrab!)
+    expect(engine.shouldPrioritizeJoystickAt(180, 1200)).toBe(false);
+    engine.combat.triggerOrbitalStrike(engine.serpent);
+    expect(engine.shouldPrioritizeJoystickAt(180, 1200)).toBe(true);
+    expect(engine.shouldPrioritizeJoystickAt(520, 1200)).toBe(false);
+
+    engine.endTouchJoystick();
+    expect(engine.touchJoystick.active).toBe(false);
+    expect(engine.steeringInput.steerDir).toBeNull();
+
+    // 3. Unified combat HUD layout maintains safe clearance across mobile portrait & desktop landscape + notch safeArea
+    const ui = new CanvasUiRenderer({} as CanvasRenderingContext2D);
+    ui.setSafeArea({ top: 44, bottom: 34, left: 0, right: 0 });
+    const mobile = ui.getCombatHudLayout(748, 1625);
+    expect(mobile.portrait).toBe(true);
+    expect(mobile.firstPillY).toBeGreaterThanOrEqual(mobile.hudBottomY + 30);
+    expect(mobile.strategicCenterY).toBeCloseTo(1625 * 0.31, -1);
+    expect(mobile.detectionCenterY).toBeCloseTo(1625 * 0.45, -1);
+    expect(mobile.strategicCenterY - 75).toBeGreaterThan(mobile.hudBottomY);
+    expect(mobile.detectionCenterY + 41).toBeLessThan(mobile.bottomControlsTop);
+
+    ui.setSafeArea({ top: 0, bottom: 0, left: 0, right: 0 });
+    const desktop = ui.getCombatHudLayout(1280, 920);
+    expect(desktop.portrait).toBe(false);
+    expect(desktop.firstPillY).toBeGreaterThanOrEqual(desktop.hudBottomY + 16);
+    expect(desktop.detectionCenterY).toBeCloseTo(920 * 0.45, -1);
   });
 });

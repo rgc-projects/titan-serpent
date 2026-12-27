@@ -352,20 +352,22 @@ async function bootstrap(): Promise<void> {
       canvas.setPointerCapture(event.pointerId);
       return;
     }
-    const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
-    if (segHit && engine.beginDragFromSegment(segHit.segment.id, point.x, point.y)) {
-      dragging = true;
-      engine.updateDrag(point.x, point.y);
-      canvas.setPointerCapture(event.pointerId);
-      return;
+    const steerPriority = engine.shouldPrioritizeJoystickAt(point.x, point.y);
+    if (!steerPriority) {
+      const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
+      if (segHit && engine.beginDragFromSegment(segHit.segment.id, point.x, point.y)) {
+        dragging = true;
+        engine.updateDrag(point.x, point.y);
+        canvas.setPointerCapture(event.pointerId);
+        return;
+      }
+      if (engine.handleWorldTap(world.x, world.y)) return;
     }
-    if (engine.handleWorldTap(world.x, world.y)) return;
 
-    if (engine.controlMode === 'manual') {
-      steering = true;
-      engine.setSteeringInput({ steerTarget: world, steerDir: null });
-      canvas.setPointerCapture(event.pointerId);
-    }
+    // Floating virtual joystick: works in BOTH Manual mode and Auto-Cruise (seamless temporary manual override!)
+    steering = true;
+    engine.beginTouchJoystick(point.x, point.y);
+    canvas.setPointerCapture(event.pointerId);
   });
 
   canvas.addEventListener('pointermove', (event) => {
@@ -373,7 +375,7 @@ async function bootstrap(): Promise<void> {
     const point = logicalPoint(event);
     if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(point.x, point.y); return; }
     if (dragging) engine.updateDrag(point.x, point.y);
-    else if (steering) engine.setSteeringInput({ steerTarget: engine.screenToWorld(point.x, point.y), steerDir: null });
+    else if (steering) engine.updateTouchJoystick(point.x, point.y);
   });
 
   const release = (event?: PointerEvent): void => {
@@ -397,7 +399,7 @@ async function bootstrap(): Promise<void> {
       } else engine.cancelDrag();
       dragging = false;
     }
-    if (steering) { steering = false; engine.setSteeringInput({ steerTarget: null, steerDir: null }); }
+    if (steering) { steering = false; engine.endTouchJoystick(); }
   };
   canvas.addEventListener('pointerup', release);
   canvas.addEventListener('pointercancel', release);
