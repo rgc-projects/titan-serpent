@@ -6,6 +6,7 @@ export const ORBITAL_BALANCE = {
   coreRadius: 92,
   outerRadius: 188,
   minTargetSpacing: 290,
+  mapTargetPad: 145,
   safeMargin: 32,
   detectDuration: 2.72,
   detectDurations: {
@@ -89,7 +90,7 @@ function wrapAngle(a: number): number {
 }
 
 function clampTarget(x: number, y: number): { x: number; y: number } {
-  const pad = 210;
+  const pad = ORBITAL_BALANCE.mapTargetPad;
   return {
     x: clamp(x, pad, WORLD_WIDTH - pad),
     y: clamp(y, pad, WORLD_HEIGHT - pad),
@@ -115,13 +116,16 @@ export function simulateEscapeTrajectories(
   maxTime = ORBITAL_TOTAL_TELEGRAPH + 1.6,
 ): TrajectoryPoint[][] {
   const headings = 12;
-  const stepDt = 0.15;
+  const stepDt = 1 / 60;
   const steps = Math.ceil(maxTime / stepDt);
   const paths: TrajectoryPoint[][] = [];
-  const minX = CITY_BOUNDS.left + 38;
-  const maxX = CITY_BOUNDS.right - 38;
-  const minY = CITY_BOUNDS.top + 38;
-  const maxY = CITY_BOUNDS.bottom - 38;
+  // Strictly aligned with SerpentSystem.update() real manual physics:
+  // hard clamp = CITY_BOUNDS + 32, manual perimeter inward turn margin = 52 pointing directly to world center!
+  const minX = CITY_BOUNDS.left + 32;
+  const maxX = CITY_BOUNDS.right - 32;
+  const minY = CITY_BOUNDS.top + 32;
+  const maxY = CITY_BOUNDS.bottom - 32;
+  const curbMargin = 52;
 
   for (let h = 0; h < headings; h += 1) {
     const desired = headAngle + (h * Math.PI * 2) / headings;
@@ -131,9 +135,13 @@ export function simulateEscapeTrajectories(
     const pts: TrajectoryPoint[] = [{ t: 0, x, y }];
     for (let s = 1; s <= steps; s += 1) {
       let targetAng = desired;
-      if (x < minX + 95 || x > maxX - 95 || y < minY + 95 || y > maxY - 95) {
-        const toCenter = Math.atan2(WORLD_HEIGHT * 0.5 - y, WORLD_WIDTH * 0.5 - x);
-        targetAng = ang + wrapAngle(toCenter - ang) * 0.72;
+      if (
+        x < CITY_BOUNDS.left + curbMargin
+        || x > CITY_BOUNDS.right - curbMargin
+        || y < CITY_BOUNDS.top + curbMargin
+        || y > CITY_BOUNDS.bottom - curbMargin
+      ) {
+        targetAng = Math.atan2(WORLD_HEIGHT * 0.5 - y, WORLD_WIDTH * 0.5 - x);
       }
       const delta = wrapAngle(targetAng - ang);
       ang += clamp(delta, -turnRate * stepDt, turnRate * stepDt);
@@ -148,8 +156,17 @@ export function simulateEscapeTrajectories(
 
 function sampleTrajectory(pts: readonly TrajectoryPoint[], t: number): { x: number; y: number } {
   if (pts.length === 0) return { x: WORLD_WIDTH * 0.5, y: WORLD_HEIGHT * 0.5 };
-  const idx = clamp(Math.floor(t / 0.15), 0, pts.length - 1);
-  return pts[idx];
+  if (pts.length === 1 || t <= 0) return pts[0];
+  const stepDt = pts[1].t - pts[0].t || 0.05;
+  const exact = clamp(t / stepDt, 0, pts.length - 1);
+  const lo = Math.floor(exact);
+  const hi = Math.min(pts.length - 1, lo + 1);
+  const frac = exact - lo;
+  if (lo === hi || frac <= 1e-6) return pts[lo];
+  return {
+    x: pts[lo].x + (pts[hi].x - pts[lo].x) * frac,
+    y: pts[lo].y + (pts[hi].y - pts[lo].y) * frac,
+  };
 }
 
 /**
@@ -283,6 +300,50 @@ function spacingValid(targets: readonly { x: number; y: number }[], minDist: num
   return true;
 }
 
+function pickValidatedSingleTarget(
+  ctx: OrbitalTargetContext,
+  trajectories: readonly TrajectoryPoint[][],
+  safeClearance: number,
+  rng: SeededRng,
+): { x: number; y: number } {
+  let bestCand = clampTarget(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.5);
+  let bestClear = -1;
+  for (let attempt = 0; attempt < 24; attempt += 1) {
+    const cand = pickSingleHybridTarget(ctx, rng);
+    if (hasSafeOrbitalCorridor(trajectories, [cand], [ORBITAL_TOTAL_TELEGRAPH], safeClearance)) {
+      return cand;
+    }
+    let maxPathDist = 0;
+    for (const path of trajectories) {
+      const p = sampleTrajectory(path, ORBITAL_TOTAL_TELEGRAPH);
+      const d = Math.hypot(p.x - cand.x, p.y - cand.y);
+      if (d > maxPathDist) maxPathDist = d;
+    }
+    if (maxPathDist > bestClear) {
+      bestClear = maxPathDist;
+      bestCand = cand;
+    }
+  }
+  // Deterministic guaranteed-safe anchors opposite the serpent's quadrant (always >= 220px clear of at least one escape path!)
+  const pad = ORBITAL_BALANCE.mapTargetPad;
+  const fallbacks = [
+    clampTarget(
+      ctx.headX < WORLD_WIDTH * 0.5 ? Math.min(WORLD_WIDTH - pad, ctx.headX + 420) : Math.max(pad, ctx.headX - 420),
+      ctx.headY < WORLD_HEIGHT * 0.5 ? Math.min(WORLD_HEIGHT - pad, ctx.headY + 420) : Math.max(pad, ctx.headY - 420),
+    ),
+    { x: WORLD_WIDTH - pad, y: WORLD_HEIGHT - pad },
+    { x: pad, y: pad },
+    { x: WORLD_WIDTH - pad, y: pad },
+    { x: pad, y: WORLD_HEIGHT - pad },
+  ];
+  for (const fb of fallbacks) {
+    if (hasSafeOrbitalCorridor(trajectories, [fb], [ORBITAL_TOTAL_TELEGRAPH], safeClearance)) {
+      return fb;
+    }
+  }
+  return bestCand;
+}
+
 /**
  * Picks 1..count orbital targets with strict spacing (>= 290px) and trajectory-validated safe escape corridors
  * (>= outerRadius + 32px = 220px). Never uses an unvalidated fallback: if a tight corner cannot safely hold 3
@@ -306,13 +367,7 @@ export function pickOrbitalTargets(
   }
 
   if (safeCount === 1) {
-    for (let attempt = 0; attempt < 24; attempt += 1) {
-      const cand = pickSingleHybridTarget(ctx, rng);
-      if (hasSafeOrbitalCorridor(trajectories, [cand], [ORBITAL_TOTAL_TELEGRAPH], safeClearance)) {
-        return [cand];
-      }
-    }
-    return [pickSingleHybridTarget(ctx, rng)];
+    return [pickValidatedSingleTarget(ctx, trajectories, safeClearance, rng)];
   }
 
   const formations: OrbitalFormation[] = ['triangle', 'lateral', 'longitudinal', 'pincer'];
@@ -360,5 +415,5 @@ export function pickOrbitalTargets(
     }
   }
 
-  return [pickSingleHybridTarget(ctx, rng)];
+  return [pickValidatedSingleTarget(ctx, trajectories, safeClearance, rng)];
 }

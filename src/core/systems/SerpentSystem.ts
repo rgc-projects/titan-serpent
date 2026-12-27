@@ -208,8 +208,8 @@ export class SerpentSystem {
       desiredAngle = this.headAngle + Math.sin(this.combatTime * 1.4) * 0.35 * dt;
     }
 
-    // Gentle wall steering near city perimeter
-    const margin = 135;
+    // Gentle wall steering near city perimeter (tighter curb under manual control so players can dodge cleanly near edges)
+    const margin = hasManual ? 52 : 135;
     if (this.headX < CITY_BOUNDS.left + margin || this.headX > CITY_BOUNDS.right - margin
       || this.headY < CITY_BOUNDS.top + margin || this.headY > CITY_BOUNDS.bottom - margin) {
       desiredAngle = Math.atan2(WORLD_HEIGHT * 0.5 - this.headY, WORLD_WIDTH * 0.5 - this.headX);

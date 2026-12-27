@@ -112,6 +112,9 @@ async function bootstrap(): Promise<void> {
   let toastTimer = 0;
   let dragging = false;
   let steering = false;
+  let keyboardSteering = false;
+  let activePointerId: number | null = null;
+  let pendingWorldTap: { x: number; y: number } | null = null;
   let adBusy = false;
   let labSuspended = false;
   let soundMutedBeforeLab = false;
@@ -236,7 +239,7 @@ async function bootstrap(): Promise<void> {
     if (action === 'upgrade_tab:tech') { ui.setUpgradeTab('tech'); return; }
     if (action === 'open_recipes') {
       resumeAfterModal = engine.phase === 'playing';
-      if (resumeAfterModal) { engine.cancelDrag(); engine.phase = 'paused'; }
+      if (resumeAfterModal) { resetGameplayInput(); engine.phase = 'paused'; }
       modal = 'recipes';
       return;
     }
@@ -252,7 +255,10 @@ async function bootstrap(): Promise<void> {
     }
     if (action === 'pause') {
       engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
-      if (engine.phase === 'paused') checkpointPersist(true);
+      if (engine.phase === 'paused') {
+        resetGameplayInput();
+        checkpointPersist(true);
+      }
       return;
     }
     if (action === 'resume') { engine.phase = 'playing'; return; }
@@ -335,8 +341,9 @@ async function bootstrap(): Promise<void> {
     sound.unlock();
     if (!bootComplete) return;
     const point = logicalPoint(event);
-    if (!event.isPrimary || dragging || steering) return;
+    if (!event.isPrimary || activePointerId !== null || dragging || steering) return;
     if (modal === 'armory' && ui.beginArmoryDrag(engine, point.x, point.y)) {
+      activePointerId = event.pointerId;
       canvas.setPointerCapture(event.pointerId);
       return;
     }
@@ -348,6 +355,7 @@ async function bootstrap(): Promise<void> {
     const drop = engine.findAirdropAt(world.x, world.y);
     if (drop && engine.beginDragFromAirdrop(drop.id, point.x, point.y)) {
       dragging = true;
+      activePointerId = event.pointerId;
       engine.updateDrag(point.x, point.y);
       canvas.setPointerCapture(event.pointerId);
       return;
@@ -357,21 +365,28 @@ async function bootstrap(): Promise<void> {
       const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
       if (segHit && engine.beginDragFromSegment(segHit.segment.id, point.x, point.y)) {
         dragging = true;
+        activePointerId = event.pointerId;
         engine.updateDrag(point.x, point.y);
         canvas.setPointerCapture(event.pointerId);
         return;
       }
-      if (engine.handleWorldTap(world.x, world.y)) return;
+      // Tap-vs-Drag disambiguation: remember touchdown world coords and fire focus-tap on pointerup only if never dragged past deadzone!
+      pendingWorldTap = { x: world.x, y: world.y };
+    } else {
+      pendingWorldTap = null;
     }
 
     // Floating virtual joystick: works in BOTH Manual mode and Auto-Cruise (seamless temporary manual override!)
     steering = true;
+    activePointerId = event.pointerId;
+    keyboardSteering = false;
     engine.beginTouchJoystick(point.x, point.y);
     canvas.setPointerCapture(event.pointerId);
   });
 
   canvas.addEventListener('pointermove', (event) => {
-    if (!event.isPrimary || !bootComplete) return;
+    if (!bootComplete) return;
+    if (activePointerId !== null ? event.pointerId !== activePointerId : !event.isPrimary) return;
     const point = logicalPoint(event);
     if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(point.x, point.y); return; }
     if (dragging) engine.updateDrag(point.x, point.y);
@@ -379,9 +394,14 @@ async function bootstrap(): Promise<void> {
   });
 
   const release = (event?: PointerEvent): void => {
-    if (event && !event.isPrimary) return;
+    if (event) {
+      if (activePointerId !== null ? event.pointerId !== activePointerId : !event.isPrimary) return;
+    }
+    const isUp = event?.type === 'pointerup';
+    activePointerId = null;
     if (ui.isArmoryPointerActive) {
-      if (event?.type === 'pointerup') {
+      pendingWorldTap = null;
+      if (isUp && event) {
         const p = logicalPoint(event);
         ui.moveArmoryDrag(p.x, p.y);
         const dropAction = ui.endArmoryDrag();
@@ -392,17 +412,40 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (dragging) {
-      if (event?.type === 'pointerup') {
+      pendingWorldTap = null;
+      if (isUp && event) {
         const p = logicalPoint(event);
         engine.updateDrag(p.x, p.y);
         engine.endDrag();
       } else engine.cancelDrag();
       dragging = false;
     }
-    if (steering) { steering = false; engine.endTouchJoystick(); }
+    if (steering) {
+      const shouldTap = isUp && pendingWorldTap !== null && !engine.touchJoystick.everEngaged;
+      const tapWorld = pendingWorldTap;
+      steering = false;
+      pendingWorldTap = null;
+      engine.endTouchJoystick(!isUp);
+      if (shouldTap && tapWorld && engine.phase === 'playing' && modal === 'none') {
+        engine.handleWorldTap(tapWorld.x, tapWorld.y);
+      }
+    } else {
+      pendingWorldTap = null;
+    }
+  };
+  const resetGameplayInput = (): void => {
+    release();
+    keys.clear();
+    keyboardSteering = false;
+    engine.setSteeringInput({ steerTarget: null, steerDir: null });
   };
   canvas.addEventListener('pointerup', release);
   canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('lostpointercapture', release);
+  window.addEventListener('blur', () => {
+    if (labSuspended) return;
+    resetGameplayInput();
+  });
   canvas.addEventListener('wheel', (event) => {
     if (modal !== 'armory' || !bootComplete) return;
     event.preventDefault();
@@ -428,7 +471,8 @@ async function bootstrap(): Promise<void> {
     if (labSuspended) return;
     if (document.hidden) {
       sound.suspend();
-      if (engine.phase === 'playing') { release(); keys.clear(); engine.phase = 'paused'; }
+      resetGameplayInput();
+      if (engine.phase === 'playing') engine.phase = 'paused';
       checkpointPersist(true);
     } else {
       sound.resume();
@@ -442,7 +486,7 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('beforeunload', flushOnUnload);
   if (import.meta.env.DEV) {
     void import('../../dev/DevLabOverlay').then(({ mountWaveTools }) => mountWaveTools(engine, (temporary) => {
-      release();
+      resetGameplayInput();
       modal = 'none';
       if (temporary) {
         sandbox = true;
@@ -453,8 +497,7 @@ async function bootstrap(): Promise<void> {
     const labHooks = {
       onOpen: (): void => {
         bootComplete = true;
-        release();
-        keys.clear();
+        resetGameplayInput();
         soundMutedBeforeLab = sound.isMuted;
         sound.setMuted(true);
         labSuspended = true;
@@ -502,11 +545,19 @@ async function bootstrap(): Promise<void> {
     const x = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
     const y = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
     if (engine.phase === 'playing' && (x !== 0 || y !== 0)) {
+      keyboardSteering = true;
       if (engine.controlMode !== 'manual') engine.setControlMode('manual');
       const len = Math.hypot(x, y) || 1;
       engine.setSteeringInput({ steerTarget: null, steerDir: { x: x / len, y: y / len } });
-    } else if (engine.steeringInput.steerDir) {
-      engine.setSteeringInput({ steerTarget: null, steerDir: null });
+    } else if (keyboardSteering) {
+      keyboardSteering = false;
+      const joy = engine.touchJoystick;
+      engine.setSteeringInput({
+        steerTarget: null,
+        steerDir: steering && joy.active && joy.engaged && joy.magnitude > 0
+          ? { x: joy.dirX, y: joy.dirY }
+          : null,
+      });
     }
     if (engine.phase === 'title') {
       engine.updateTitle(dt);

@@ -24,7 +24,7 @@ import { BIOME_FACTIONS, BOSS_NAMES, bossRig } from '../data/factions';
 import { SERPENTS, type SerpentId } from '../data/serpents';
 import { assignStrategicPois, POI_SPECS, poiGuards } from '../data/strategicPois';
 import { activateDome, firstDomeHit } from './ShieldDomes';
-import { ORBITAL_BALANCE, ORBITAL_SALVO_STAGGER, pickOrbitalTargets } from './OrbitalTargeting';
+import { hasSafeOrbitalCorridor, ORBITAL_BALANCE, ORBITAL_SALVO_STAGGER, pickOrbitalTargets, simulateEscapeTrajectories } from './OrbitalTargeting';
 import { SpatialGrid } from './SpatialGrid';
 import { getDistrictConfig } from '../data/waves';
 import { getWeaponSpec } from '../data/weapons';
@@ -705,8 +705,8 @@ export class CombatSystem {
 
       if (s.elapsed < s.trackDuration) {
         s.phase = 'tracking';
-        // Single-strike light acquisition drift (<= 90px/s, <= 100px total) before hard-locking on calibration!
-        if (s.salvoCount === 1 && (s.trackDriftPx ?? 0) < ORBITAL_BALANCE.trackCorrectionMaxPx) {
+        // Single-strike light acquisition drift (<= 90px/s, <= 100px total, skipped on forcedTarget & corridor-guarded!)
+        if (s.salvoCount === 1 && !s.forcedTarget && (s.trackDriftPx ?? 0) < ORBITAL_BALANCE.trackCorrectionMaxPx) {
           const leadX = serpent.headX + Math.cos(serpent.headAngle) * 260;
           const leadY = serpent.headY + Math.sin(serpent.headAngle) * 260;
           const dx = leadX - s.targetX;
@@ -715,10 +715,18 @@ export class CombatSystem {
           if (d > 24 && d < 460) {
             const rem = ORBITAL_BALANCE.trackCorrectionMaxPx - (s.trackDriftPx ?? 0);
             const step = Math.min(rem, ORBITAL_BALANCE.trackCorrectionSpeed * dt, d * 0.35);
-            const pad = 210;
-            s.targetX = Math.max(pad, Math.min(WORLD_WIDTH - pad, s.targetX + (dx / d) * step));
-            s.targetY = Math.max(pad, Math.min(WORLD_HEIGHT - pad, s.targetY + (dy / d) * step));
-            s.trackDriftPx = (s.trackDriftPx ?? 0) + step;
+            const pad = ORBITAL_BALANCE.mapTargetPad;
+            const nextX = Math.max(pad, Math.min(WORLD_WIDTH - pad, s.targetX + (dx / d) * step));
+            const nextY = Math.max(pad, Math.min(WORLD_HEIGHT - pad, s.targetY + (dy / d) * step));
+            const fireAt = s.trackDuration + s.calibrateDuration + s.lockDuration + s.implosionDuration;
+            const remSec = Math.max(0.4, fireAt - s.elapsed);
+            const prof = SERPENTS[serpent.activeSerpent];
+            const traj = simulateEscapeTrajectories(serpent.headX, serpent.headY, serpent.headAngle, 178 * prof.speedMult, 4.1 * prof.turnRateMult, remSec + 0.4);
+            if (hasSafeOrbitalCorridor(traj, [{ x: nextX, y: nextY }], [remSec])) {
+              s.targetX = nextX;
+              s.targetY = nextY;
+              s.trackDriftPx = (s.trackDriftPx ?? 0) + step;
+            }
           }
         }
         // Damped spring acquisition curve onto the target coordinates

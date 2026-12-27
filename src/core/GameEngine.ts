@@ -879,6 +879,7 @@ export class GameEngine {
     this.touchJoystick = {
       active: true,
       engaged: false,
+      everEngaged: false,
       originX: screenX,
       originY: screenY,
       knobX: screenX,
@@ -900,13 +901,20 @@ export class GameEngine {
     if (dist < deadzone) {
       joy.knobX = screenX;
       joy.knobY = screenY;
-      if (joy.engaged) {
+      if (joy.engaged || joy.magnitude > 0) {
+        joy.engaged = false;
+        joy.dirX = 0;
+        joy.dirY = 0;
         joy.magnitude = 0;
         this.setSteeringInput({ steerTarget: null, steerDir: null });
       }
       return;
     }
     joy.engaged = true;
+    joy.everEngaged = true;
+    // Floating-Spawn, Anchored-While-Held (Honor of Kings / Brawl Stars / Genshin mainstream standard):
+    // Base stays firmly anchored at the touchdown point so thumb has a solid directional pivot;
+    // only the inner thumb cap glides and clamps cleanly along the outer rim.
     const clamped = Math.min(dist, joy.radius);
     joy.dirX = dx / dist;
     joy.dirY = dy / dist;
@@ -916,13 +924,16 @@ export class GameEngine {
     this.setSteeringInput({ steerTarget: null, steerDir: { x: joy.dirX, y: joy.dirY } });
   }
 
-  endTouchJoystick(): void {
-    if (this.touchJoystick.engaged && this.controlMode === 'auto_cruise') {
-      // Brief 0.55s glide grace after releasing joystick in Auto mode so snake doesn't snap back into red zones!
+  endTouchJoystick(cancelled = false): void {
+    if (cancelled) {
+      this.manualOverrideTimer = 0;
+    } else if (this.touchJoystick.everEngaged && this.controlMode === 'auto_cruise') {
+      // Brief 0.55s glide grace after normal joystick release in Auto mode so snake doesn't snap back into red zones!
       this.manualOverrideTimer = 0.55;
     }
     this.touchJoystick.active = false;
     this.touchJoystick.engaged = false;
+    this.touchJoystick.everEngaged = false;
     this.touchJoystick.dirX = 0;
     this.touchJoystick.dirY = 0;
     this.touchJoystick.magnitude = 0;
@@ -932,6 +943,7 @@ export class GameEngine {
   private resetTouchJoystick(): void {
     this.touchJoystick.active = false;
     this.touchJoystick.engaged = false;
+    this.touchJoystick.everEngaged = false;
     this.touchJoystick.dirX = 0;
     this.touchJoystick.dirY = 0;
     this.touchJoystick.magnitude = 0;

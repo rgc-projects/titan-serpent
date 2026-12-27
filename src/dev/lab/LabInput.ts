@@ -10,6 +10,8 @@ export interface LabInputHooks {
 export class LabInput {
   private dragging = false;
   private steering = false;
+  private activePointerId: number | null = null;
+  private pendingWorldTap: { x: number; y: number } | null = null;
   private readonly keys = new Set<string>();
   private keyTickId = 0;
 
@@ -22,21 +24,42 @@ export class LabInput {
     this.canvas.addEventListener('pointermove', this.onPointerMove);
     this.canvas.addEventListener('pointerup', this.onPointerUp);
     this.canvas.addEventListener('pointercancel', this.onPointerCancel);
+    this.canvas.addEventListener('lostpointercapture', this.onPointerCancel);
+    window.addEventListener('blur', this.resetInput);
     window.addEventListener('keydown', this.onKeyDown, true);
     window.addEventListener('keyup', this.onKeyUp, true);
     this.keyTickId = window.setInterval(this.syncKeyboardSteer, 32);
   }
 
   dispose(): void {
+    this.resetInput();
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);
     this.canvas.removeEventListener('pointercancel', this.onPointerCancel);
+    this.canvas.removeEventListener('lostpointercapture', this.onPointerCancel);
+    window.removeEventListener('blur', this.resetInput);
     window.removeEventListener('keydown', this.onKeyDown, true);
     window.removeEventListener('keyup', this.onKeyUp, true);
     window.clearInterval(this.keyTickId);
-    this.keys.clear();
   }
+
+  private readonly resetInput = (): void => {
+    const e = this.session.engine;
+    if (this.dragging) {
+      e.cancelDrag();
+      this.dragging = false;
+    }
+    if (this.steering) {
+      this.steering = false;
+      e.endTouchJoystick(true);
+    }
+    this.activePointerId = null;
+    this.pendingWorldTap = null;
+    this.keys.clear();
+    this.keyboardSteering = false;
+    e.setSteeringInput({ steerTarget: null, steerDir: null });
+  };
 
   private logicalPoint(event: PointerEvent): { x: number; y: number } {
     const rect = this.canvas.getBoundingClientRect();
@@ -48,7 +71,7 @@ export class LabInput {
   }
 
   private readonly onPointerDown = (event: PointerEvent): void => {
-    if (!event.isPrimary) return;
+    if (!event.isPrimary || this.activePointerId !== null || this.dragging || this.steering) return;
     this.session.sound.unlock();
     const e = this.session.engine;
     const pt = this.logicalPoint(event);
@@ -64,6 +87,7 @@ export class LabInput {
         } else if (uiAct === 'toggle_mute') {
           this.session.setMuted(!this.session.prefs.muted);
         } else if (uiAct === 'pause') {
+          this.resetInput();
           this.session.togglePause();
         } else if (uiAct === 'open_recipes') {
           this.session.overlay.modal = this.session.overlay.modal === 'recipes' ? 'none' : 'recipes';
@@ -84,38 +108,41 @@ export class LabInput {
     const drop = e.findAirdropAt(world.x, world.y);
     if (drop && e.beginDragFromAirdrop(drop.id, pt.x, pt.y)) {
       this.dragging = true;
+      this.activePointerId = event.pointerId;
       e.updateDrag(pt.x, pt.y);
       this.canvas.setPointerCapture(event.pointerId);
       this.session.renderFrame();
       return;
     }
 
-    if (!e.shouldPrioritizeJoystickAt(pt.x, pt.y)) {
-      const segHit = e.serpent.findSegmentAt(world.x, world.y, 34);
+    const steerPriority = e.shouldPrioritizeJoystickAt(pt.x, pt.y);
+    if (!steerPriority) {
+      const segHit = e.serpent.findSegmentAt(world.x, world.y, 34 / e.cameraZoom);
       if (segHit) {
         this.session.selectedSegmentId = segHit.segment.id;
         if (e.beginDragFromSegment(segHit.segment.id, pt.x, pt.y)) {
           this.dragging = true;
+          this.activePointerId = event.pointerId;
           e.updateDrag(pt.x, pt.y);
           this.canvas.setPointerCapture(event.pointerId);
           this.session.renderFrame();
           return;
         }
       }
-
-      if (e.handleWorldTap(world.x, world.y)) {
-        this.session.renderFrame();
-        return;
-      }
+      this.pendingWorldTap = { x: world.x, y: world.y };
+    } else {
+      this.pendingWorldTap = null;
     }
 
     this.steering = true;
+    this.activePointerId = event.pointerId;
+    this.keyboardSteering = false;
     e.beginTouchJoystick(pt.x, pt.y);
     this.canvas.setPointerCapture(event.pointerId);
   };
 
   private readonly onPointerMove = (event: PointerEvent): void => {
-    if (!event.isPrimary) return;
+    if (this.activePointerId !== null ? event.pointerId !== this.activePointerId : !event.isPrimary) return;
     const e = this.session.engine;
     const pt = this.logicalPoint(event);
     if (this.dragging) {
@@ -128,9 +155,11 @@ export class LabInput {
   };
 
   private readonly onPointerUp = (event: PointerEvent): void => {
-    if (!event.isPrimary) return;
+    if (this.activePointerId !== null ? event.pointerId !== this.activePointerId : !event.isPrimary) return;
+    this.activePointerId = null;
     const e = this.session.engine;
     if (this.dragging) {
+      this.pendingWorldTap = null;
       const pt = this.logicalPoint(event);
       e.updateDrag(pt.x, pt.y);
       e.endDrag();
@@ -138,13 +167,24 @@ export class LabInput {
       this.session.renderFrame();
     }
     if (this.steering) {
+      const shouldTap = this.pendingWorldTap !== null && !e.touchJoystick.everEngaged;
+      const tapWorld = this.pendingWorldTap;
       this.steering = false;
-      e.endTouchJoystick();
+      this.pendingWorldTap = null;
+      e.endTouchJoystick(false);
+      if (shouldTap && tapWorld && !this.session.clock.paused) {
+        e.handleWorldTap(tapWorld.x, tapWorld.y);
+      }
       this.session.renderFrame();
+    } else {
+      this.pendingWorldTap = null;
     }
   };
 
-  private readonly onPointerCancel = (): void => {
+  private readonly onPointerCancel = (event?: PointerEvent): void => {
+    if (event && this.activePointerId !== null && event.pointerId !== this.activePointerId) return;
+    this.activePointerId = null;
+    this.pendingWorldTap = null;
     const e = this.session.engine;
     if (this.dragging) {
       e.cancelDrag();
@@ -153,7 +193,7 @@ export class LabInput {
     }
     if (this.steering) {
       this.steering = false;
-      e.endTouchJoystick();
+      e.endTouchJoystick(true);
       this.session.renderFrame();
     }
   };
@@ -188,7 +228,7 @@ export class LabInput {
     const k = event.key.toLowerCase();
     this.keys.add(k);
 
-    if (event.code === 'Space') { event.preventDefault(); this.session.togglePause(); return; }
+    if (event.code === 'Space') { event.preventDefault(); this.resetInput(); this.session.togglePause(); return; }
     if (event.key === '.') { event.preventDefault(); this.session.stepOneTick(); return; }
     if (k === 'r' && !event.ctrlKey && !event.metaKey) {
       event.preventDefault();
@@ -233,17 +273,33 @@ export class LabInput {
     this.keys.delete(event.key.toLowerCase());
   };
 
+  private keyboardSteering = false;
+
   private readonly syncKeyboardSteer = (): void => {
-    if (this.session.clock.paused) return;
+    const e = this.session.engine;
+    if (this.session.clock.paused) {
+      if (this.keyboardSteering) {
+        this.keyboardSteering = false;
+        e.setSteeringInput({ steerTarget: null, steerDir: null });
+      }
+      return;
+    }
     const x = (this.keys.has('d') || this.keys.has('arrowright') ? 1 : 0) - (this.keys.has('a') || this.keys.has('arrowleft') ? 1 : 0);
     const y = (this.keys.has('s') || this.keys.has('arrowdown') ? 1 : 0) - (this.keys.has('w') || this.keys.has('arrowup') ? 1 : 0);
-    const e = this.session.engine;
     if (x !== 0 || y !== 0) {
+      this.keyboardSteering = true;
       e.setControlMode('manual');
       const len = Math.hypot(x, y) || 1;
       e.setSteeringInput({ steerTarget: null, steerDir: { x: x / len, y: y / len } });
-    } else if (e.steeringInput.steerDir) {
-      e.setSteeringInput({ steerTarget: null, steerDir: null });
+    } else if (this.keyboardSteering) {
+      this.keyboardSteering = false;
+      const joy = e.touchJoystick;
+      e.setSteeringInput({
+        steerTarget: null,
+        steerDir: this.steering && joy.active && joy.engaged && joy.magnitude > 0
+          ? { x: joy.dirX, y: joy.dirY }
+          : null,
+      });
     }
   };
 }

@@ -1539,6 +1539,8 @@ export class CanvasUiRenderer {
     const pauseSize = portrait ? 50 : 46;
     const hudBottomY = Math.max(ctrlY + pillH + 8, ctrlY - 3 + pauseSize + 6, top + (portrait ? 74 : 68));
     const firstPillY = hudBottomY + (portrait ? 32 : 18);
+    // Industry-standard upper-clear zone directly beneath top HUD (~46 logical px / ~24px CSS gap on portrait phones)
+    const strategicTopY = portrait ? hudBottomY + 46 : 102 + top;
     const bottomControlsTop = h - bottom - (portrait ? 112 : 98);
     return {
       portrait,
@@ -1546,7 +1548,8 @@ export class CanvasUiRenderer {
       hudBottomY,
       firstPillY,
       pillGap: 18,
-      strategicCenterY: Math.round(h * 0.31),
+      strategicTopY,
+      strategicCenterY: strategicTopY + (portrait ? 75 : 87),
       detectionCenterY: Math.round(h * 0.45),
       bottomControlsTop,
     };
@@ -1597,18 +1600,23 @@ export class CanvasUiRenderer {
     const crisis = engine.crisisBanner;
     if (!crisis || crisis.timer <= 0) return;
     const strikes = engine.combat.orbitalStrikes;
-    // Defer only while the full top Orbital Beat-2 banner is actively occupying the top band
-    const lead = strikes[0];
+    // Defer only while the full top Orbital Beat-2 banner is actively occupying the top band;
+    // inspect ALL non-firing strikes (not only strikes[0]) so mid-salvo crisis banners NEVER cover remaining countdown pills!
+    const pendingStrikes = strikes.filter((s) => s.phase !== 'firing');
     let topOrbitalPillH = 0;
-    if (lead && lead.phase !== 'firing') {
+    if (pendingStrikes.length > 0) {
+      const lead = strikes[0];
       const tm = this.getOrbitalUiTiming(lead);
-      if (lead.elapsed >= 0 && tm.acquireUiT < tm.fullBannerEnd) {
+      const anyActivePreFire = pendingStrikes.some((s) => s.elapsed >= 0);
+      const anyDetecting = pendingStrikes.some((s) => s.elapsed < 0);
+      if (anyActivePreFire && tm.acquireUiT < tm.fullBannerEnd) {
         return;
       }
-      const hasTopDetectPill = lead.elapsed < 0 && tm.detectUiT >= tm.pillStart;
-      const hasTopActivePill = strikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0) && tm.acquireUiT >= tm.fullBannerEnd;
-      if (hasTopDetectPill) topOrbitalPillH = h > w ? 38 : 40;
-      else if (hasTopActivePill) topOrbitalPillH = 30;
+      if (!anyActivePreFire && anyDetecting && tm.detectUiT >= tm.pillStart) {
+        topOrbitalPillH = h > w ? 38 : 40;
+      } else if (anyActivePreFire && tm.acquireUiT >= tm.fullBannerEnd) {
+        topOrbitalPillH = 30;
+      }
     }
     const ctx = this.ctx;
     const layout = this.getCombatHudLayout(w, h);
@@ -2042,7 +2050,7 @@ export class CanvasUiRenderer {
       const bandH = compact ? 106 : 122;
       const totalH = tapeH * 2 + bandH;
       const topTapeY = layout.portrait
-        ? Math.max(layout.hudBottomY + 16, Math.min(layout.bottomControlsTop - totalH - 16, Math.round(layout.strategicCenterY - totalH / 2)))
+        ? Math.max(layout.hudBottomY + 16, Math.min(layout.bottomControlsTop - totalH - 16, layout.strategicTopY))
         : 102 + this.safeArea.top;
       const bandY = topTapeY + tapeH;
       const botTapeY = bandY + bandH;
@@ -2428,7 +2436,7 @@ export class CanvasUiRenderer {
    */
   private drawTouchJoystick(engine: GameEngine): void {
     const joy = engine.touchJoystick;
-    if (!joy?.active || !joy.engaged) return;
+    if (!joy?.active || !joy.everEngaged) return;
     const ctx = this.ctx;
     const isOverride = engine.controlMode === 'auto_cruise';
     const r = joy.radius;
@@ -3962,13 +3970,13 @@ export class CanvasUiRenderer {
     ctx.fillStyle = vig;
     ctx.fillRect(0, 0, w, h);
 
-    // 2. Kinetic Top & Bottom Scrolling Hazard Warning Tape Strips (P0 portrait fix: centered at 0.31h + safeArea!)
+    // 2. Kinetic Top & Bottom Scrolling Hazard Warning Tape Strips (upper-clear zone below top HUD + safeArea!)
     const tapeH = compact ? 22 : 26;
     const cardH = compact ? 116 : 128;
     const totalH = tapeH * 2 + 10 + cardH + 8;
     const minTop = hasTopOrbitalPill ? layout.firstPillY + 46 : layout.hudBottomY + 16;
     const topTapeY = layout.portrait
-      ? Math.max(minTop, Math.min(layout.bottomControlsTop - totalH - 16, Math.round(layout.strategicCenterY - totalH / 2)))
+      ? Math.max(minTop, Math.min(layout.bottomControlsTop - totalH - 16, layout.strategicTopY))
       : Math.max(minTop, 108 + this.safeArea.top);
     const drawHazardTape = (ty: number, dir: number) => {
       ctx.save();

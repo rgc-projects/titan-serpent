@@ -98,6 +98,7 @@ export interface SteeringInput {
 export interface TouchJoystickState {
   active: boolean;
   engaged: boolean;
+  everEngaged?: boolean;
   originX: number;
   originY: number;
   knobX: number;

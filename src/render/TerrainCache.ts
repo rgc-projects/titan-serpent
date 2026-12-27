@@ -734,25 +734,6 @@ function paint(
     }
   }
 
-  // ------------------------------------------------------------
-  // World Perimeter Seawall / Firewall / Bio-Cliff Border (0..2400)
-  // ------------------------------------------------------------
-  const WMAX = TILE * GRID;
-  if (ox === 0 || oy === 0 || ox + TILE >= WMAX || oy + TILE >= WMAX) {
-    ctx.save();
-    const borderCol = industrial ? '#f4be4f' : cyber ? '#38e8ff' : '#a855f7';
-    const backingCol = industrial ? '#1b2430' : cyber ? '#071128' : '#1b0d2d';
-    ctx.strokeStyle = backingCol;
-    ctx.lineWidth = 28;
-    ctx.strokeRect(14, 14, WMAX - 28, WMAX - 28);
-    ctx.strokeStyle = borderCol;
-    ctx.lineWidth = 5;
-    ctx.setLineDash(industrial ? [22, 14] : cyber ? [34, 12] : [18, 10]);
-    ctx.strokeRect(20, 20, WMAX - 40, WMAX - 40);
-    ctx.setLineDash([]);
-    ctx.restore();
-  }
-
   ctx.restore();
 }
 

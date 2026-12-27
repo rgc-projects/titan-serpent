@@ -5,7 +5,17 @@ import {
   getBossFormationPlan,
   getDifficultyConfig,
 } from '../src/core/data/difficulty';
+import { SeededRng } from '@rgc/game-kit/core';
 import { GameEngine } from '../src/core/GameEngine';
+import { createDefaultSave } from '../src/core/save';
+import {
+  hasSafeOrbitalCorridor,
+  ORBITAL_BALANCE,
+  ORBITAL_TOTAL_TELEGRAPH,
+  pickOrbitalTargets,
+  simulateEscapeTrajectories,
+} from '../src/core/systems/OrbitalTargeting';
+import { SerpentSystem } from '../src/core/systems/SerpentSystem';
 import { activateDome } from '../src/core/systems/ShieldDomes';
 import { CanvasUiRenderer } from '../src/render/CanvasUiRenderer';
 import type { CoreTier, ThemeId } from '../src/core/types';
@@ -340,9 +350,30 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     expect(engine.touchJoystick.engaged).toBe(true);
     expect(engine.steeringInput.steerDir?.x).toBeCloseTo(1, 2);
     expect(engine.steeringInput.steerDir?.y).toBeCloseTo(0, 2);
+    // Floating-spawn, anchored-while-held: base stays firmly anchored at touchdown point while knob clamps on rim
+    expect(engine.touchJoystick.originX).toBe(200);
+    expect(engine.touchJoystick.originY).toBe(1100);
     expect(engine.touchJoystick.knobX).toBeCloseTo(200 + engine.touchJoystick.radius, 1);
 
+    // 1b. Holding virtual joystick actually steers serpent headAngle in BOTH auto_cruise override & manual mode!
+    engine.serpent.headX = 1200;
+    engine.serpent.headY = 1200;
+    engine.serpent.headAngle = 0;
+    engine.endTouchJoystick();
+    engine.beginTouchJoystick(220, 1100);
+    engine.updateTouchJoystick(220, 1180); // Drag straight DOWN (+Y => +PI/2)
+    for (let i = 0; i < 30; i += 1) engine.update(1 / 60);
+    expect(Math.sin(engine.serpent.headAngle)).toBeGreaterThan(0.85);
+
+    engine.setControlMode('manual');
+    engine.endTouchJoystick();
+    engine.beginTouchJoystick(220, 1100);
+    engine.updateTouchJoystick(140, 1100); // Drag straight LEFT (-X => PI)
+    for (let i = 0; i < 36; i += 1) engine.update(1 / 60);
+    expect(Math.cos(engine.serpent.headAngle)).toBeLessThan(-0.8);
+
     // 2. Lower-left dodge zone prioritizes steering during Orbital Strikes or Manual mode (prevents segment misgrab!)
+    engine.setControlMode('auto_cruise');
     expect(engine.shouldPrioritizeJoystickAt(180, 1200)).toBe(false);
     engine.combat.triggerOrbitalStrike(engine.serpent);
     expect(engine.shouldPrioritizeJoystickAt(180, 1200)).toBe(true);
@@ -358,9 +389,9 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     const mobile = ui.getCombatHudLayout(748, 1625);
     expect(mobile.portrait).toBe(true);
     expect(mobile.firstPillY).toBeGreaterThanOrEqual(mobile.hudBottomY + 30);
-    expect(mobile.strategicCenterY).toBeCloseTo(1625 * 0.31, -1);
+    expect(mobile.strategicTopY).toBe(mobile.hudBottomY + 46);
+    expect(mobile.strategicTopY + 150).toBeLessThan(1625 * 0.28);
     expect(mobile.detectionCenterY).toBeCloseTo(1625 * 0.45, -1);
-    expect(mobile.strategicCenterY - 75).toBeGreaterThan(mobile.hudBottomY);
     expect(mobile.detectionCenterY + 41).toBeLessThan(mobile.bottomControlsTop);
 
     ui.setSafeArea({ top: 0, bottom: 0, left: 0, right: 0 });
@@ -368,5 +399,121 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     expect(desktop.portrait).toBe(false);
     expect(desktop.firstPillY).toBeGreaterThanOrEqual(desktop.hudBottomY + 16);
     expect(desktop.detectionCenterY).toBeCloseTo(920 * 0.45, -1);
+  });
+
+  it('latches joystick everEngaged across deadzone returns, clears auto-override on cancel, stacks mid-salvo crisis banners cleanly, and matches real SerpentSystem corner escape physics at pad=145', () => {
+    const engine = new GameEngine();
+    engine.devRules = { autoSpawn: false, autoSupply: false, autoBoss: false, enemyWeapons: false, playerWeapons: false };
+    engine.startRun(2028);
+    engine.setViewport(748, 1625, 390, 844);
+    engine.setControlMode('auto_cruise');
+
+    // 1. Tap-vs-Drag everEngaged latch: dragging out then returning inside deadzone clears engaged & steerDir but KEEPS everEngaged=true!
+    engine.beginTouchJoystick(200, 1100);
+    expect(engine.touchJoystick.everEngaged).toBe(false);
+    engine.updateTouchJoystick(260, 1100);
+    expect(engine.touchJoystick.engaged).toBe(true);
+    expect(engine.touchJoystick.everEngaged).toBe(true);
+    engine.updateTouchJoystick(202, 1101);
+    expect(engine.touchJoystick.engaged).toBe(false);
+    expect(engine.touchJoystick.magnitude).toBe(0);
+    expect(engine.steeringInput.steerDir).toBeNull();
+    expect(engine.touchJoystick.everEngaged).toBe(true);
+
+    // Normal release grants 0.55s auto-override; cancelled release actively resets manualOverrideTimer to 0!
+    const internal = engine as unknown as { manualOverrideTimer: number };
+    engine.endTouchJoystick(false);
+    expect(internal.manualOverrideTimer).toBeCloseTo(0.55, 2);
+    engine.beginTouchJoystick(200, 1100);
+    engine.updateTouchJoystick(260, 1100);
+    engine.endTouchJoystick(true);
+    expect(internal.manualOverrideTimer).toBe(0);
+    expect(engine.touchJoystick.active).toBe(false);
+    expect(engine.touchJoystick.everEngaged).toBe(false);
+
+    // 2. P1-4: Mid-salvo Crisis Banner stacks BELOW remaining orbital countdown pill even after strikes[0] enters 'firing'!
+    engine.combat.triggerOrbitalBarrage(engine.serpent, 3);
+    expect(engine.combat.orbitalStrikes.length).toBeGreaterThanOrEqual(2);
+    engine.combat.orbitalStrikes[0].phase = 'firing';
+    engine.combat.orbitalStrikes[0].elapsed = ORBITAL_TOTAL_TELEGRAPH + 0.1;
+    engine.combat.orbitalStrikes[0].uiAcquireSec = 3.2;
+    for (let i = 1; i < engine.combat.orbitalStrikes.length; i += 1) {
+      engine.combat.orbitalStrikes[i].phase = 'implosion';
+      engine.combat.orbitalStrikes[i].elapsed = ORBITAL_TOTAL_TELEGRAPH - 0.35;
+      engine.combat.orbitalStrikes[i].uiAcquireSec = 3.2;
+    }
+    engine.crisisBanner = { text: '☠ 天基重创 · 蛇身损毁 ×1 节！', tone: 'critical', timer: 2.0, maxTimer: 2.35 };
+    const textYs: Record<string, number> = {};
+    const noop = () => {};
+    const fakeGrad = { addColorStop: noop };
+    const fakeCtx = new Proxy(
+      {
+        canvas: { width: 748, height: 1625 },
+        measureText: (t: string) => ({ width: t.length * 14 }),
+        createLinearGradient: () => fakeGrad,
+        createRadialGradient: () => fakeGrad,
+        fillText: (txt: string, _x: number, y: number) => {
+          if (txt.includes('天基齐射')) textYs.pill = y;
+          if (txt.includes('天基重创')) textYs.crisis = y;
+        },
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return (target as Record<PropertyKey, unknown>)[prop];
+          return noop;
+        },
+        set() { return true; },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+    const ui = new CanvasUiRenderer(fakeCtx);
+    ui.render(engine, createDefaultSave(), 'none');
+    expect(textYs.pill).toBeDefined();
+    expect(textYs.crisis).toBeDefined();
+    expect(textYs.crisis - textYs.pill).toBeGreaterThanOrEqual(42);
+
+    // 3. P1-3: pad=145 + GPT seed-6 TL corner counterexample & all 4 corners match REAL 60Hz SerpentSystem escape physics!
+    expect(ORBITAL_BALANCE.mapTargetPad).toBe(145);
+    const cornerCases = [
+      { x: 112, y: 112, ang: (3 * Math.PI) / 4, seed: 6 },
+      { x: 2288, y: 112, ang: Math.PI / 4, seed: 11 },
+      { x: 112, y: 2288, ang: -(3 * Math.PI) / 4, seed: 17 },
+      { x: 2288, y: 2288, ang: -Math.PI / 4, seed: 23 },
+    ];
+    for (const c of cornerCases) {
+      const targets = pickOrbitalTargets(
+        { headX: c.x, headY: c.y, headAngle: c.ang, speed: 178, turnRate: 4.1, segments: [], buildings: [], enemies: [] },
+        3,
+        0.44,
+        new SeededRng(c.seed),
+      );
+      const impactTimes = targets.map((_, idx) => ORBITAL_TOTAL_TELEGRAPH + idx * 0.44);
+      const simPaths = simulateEscapeTrajectories(c.x, c.y, c.ang, 178, 4.1, ORBITAL_TOTAL_TELEGRAPH + 2.0);
+      expect(hasSafeOrbitalCorridor(simPaths, targets, impactTimes)).toBe(true);
+
+      // Verify at least one of the 12 manual headings survives under REAL 60Hz SerpentSystem.update()!
+      let realSafeDirections = 0;
+      for (let h = 0; h < 12; h += 1) {
+        const desired = c.ang + (h * Math.PI * 2) / 12;
+        const serp = new SerpentSystem();
+        serp.reset([]);
+        serp.headX = c.x;
+        serp.headY = c.y;
+        serp.headAngle = c.ang;
+        let survivedAll = true;
+        const totalSteps = Math.ceil((Math.max(...impactTimes) + 0.05) * 60);
+        let nextIdx = 0;
+        for (let step = 1; step <= totalSteps; step += 1) {
+          serp.update(1 / 60, { steerTarget: null, steerDir: { x: Math.cos(desired), y: Math.sin(desired) } });
+          const tNow = step / 60;
+          while (nextIdx < impactTimes.length && tNow >= impactTimes[nextIdx] - 1 / 120) {
+            const d = Math.hypot(serp.headX - targets[nextIdx].x, serp.headY - targets[nextIdx].y);
+            if (d < ORBITAL_BALANCE.outerRadius + ORBITAL_BALANCE.safeMargin - 1) survivedAll = false;
+            nextIdx += 1;
+          }
+        }
+        if (survivedAll) realSafeDirections += 1;
+      }
+      expect(realSafeDirections).toBeGreaterThanOrEqual(1);
+    }
   });
 });
