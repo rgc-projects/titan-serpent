@@ -1,6 +1,6 @@
 # Third-Party Asset Notices
 
-This project (`titan-serpent` / 《泰坦巨蟒：拆城狂潮》) uses the following public-domain (CC0) game assets:
+This project (`titan-serpent` / 《泰坦巨蟒：星核狂潮》) uses the following public-domain (CC0) game assets:
 
 ## Kenney Game Assets (CC0 1.0 Universal — Public Domain)
 - **Author**: Kenney (Kenney Vleugels)
