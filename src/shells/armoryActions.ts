@@ -80,6 +80,7 @@ export function createArmoryActions(
   toast: (text: string) => void,
   close: () => void,
   sound?: ArmorySoundHooks,
+  deploy: (launch: () => void) => void = launch => launch(),
 ) {
   let pending = false;
 
@@ -140,11 +141,13 @@ export function createArmoryActions(
           pending = false;
         }
       }
-      if (getSave().activeRun?.runSeed !== approvedSeed) return toast('云端断点已更新，请重新确认开局');
-      if (engine.phase !== 'title' || (trial && !engine.startThemeTrial(trial))) return;
-      if (action === 'reset_easy_start') armory.selectSector(1);
-      close();
-      startNewRun(engine, getSave());
+      deploy(() => {
+        if (getSave().activeRun?.runSeed !== approvedSeed) return toast('云端断点已更新，请重新确认开局');
+        if (engine.phase !== 'title' || (trial && !engine.startThemeTrial(trial))) return;
+        if (action === 'reset_easy_start') armory.selectSector(1);
+        close();
+        startNewRun(engine, getSave());
+      });
       return;
     }
 

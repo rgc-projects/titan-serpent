@@ -8,6 +8,7 @@ import { createDefaultSave, hasAdProgress, hasVanguardReady, mergeGameSaves, mig
 import { createBattleActions } from '../battleActions';
 import { createArmoryActions, createRunLauncher, startNewRun } from '../armoryActions';
 import { bindCombatProgress, createPlatformServices } from '../platformServices';
+import { BattleTransitions, startLoading } from '../transitions';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -33,19 +34,9 @@ interface MiniGameGlobal {
 }
 
 async function bootstrapMiniGame(): Promise<void> {
-  await sdk.init({ autoLogin: true });
-  spriteRegistry.preloadAll();
-
   const wxApi = (globalThis as unknown as MiniGameGlobal).wx;
-  // Keep SDK dual-slot rotation/checksums when the host has no localStorage.
-  const localStore = sdk.storage.createLocalStore({
-    saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave,
-    backend: miniGameStorage(wxApi),
-  });
-  let save: GameSaveV2 = localStore.load();
   const engine = new GameEngine();
-  engine.hydrateFromSave(save);
-
+  const transitions = new BattleTransitions(engine, () => Date.now());
   const canvas = wxApi?.createCanvas?.();
   if (!canvas) { sdk.platform.signalGameReady(); return; }
   const ctx = canvas.getContext('2d');
@@ -59,6 +50,19 @@ async function bootstrapMiniGame(): Promise<void> {
   renderer.resize(logicalWidth, logicalHeight, sys.pixelRatio, sys.windowWidth, sys.windowHeight);
 
   const ui = new CanvasUiRenderer(ctx);
+  const bootStartMs = Date.now();
+  const handoff = startLoading(() => ui.renderLoading(engine.viewWidth, engine.viewHeight, 0));
+  await sdk.init({ autoLogin: true });
+
+  // Keep SDK dual-slot rotation/checksums when the host has no localStorage.
+  const localStore = sdk.storage.createLocalStore({
+    saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave,
+    backend: miniGameStorage(wxApi),
+  });
+  let save: GameSaveV2 = localStore.load();
+  engine.hydrateFromSave(save);
+  spriteRegistry.preloadAll(engine.themeId, 2, engine.activeSerpent);
+
   const sound = new SoundEngine(engine);
 
   const applyAudioSettings = (): void => {
@@ -98,7 +102,7 @@ async function bootstrapMiniGame(): Promise<void> {
     readLocal: () => save,
     merge: mergeGameSaves,
     writeLocal: (next) => {
-      if (engine.phase === 'title' || engine.phase === 'gameover') {
+      if (transitions.canSync && (engine.phase === 'title' || engine.phase === 'gameover')) {
         save = migrateGameSave(next); // Fresh installs can receive a pre-bounties cloud save directly.
         localStore.save(save);
         engine.hydrateFromSave(save);
@@ -121,12 +125,12 @@ async function bootstrapMiniGame(): Promise<void> {
       + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
   const runPendingCloudPull = (): void => {
-    if (!pendingStartupCloudPull || engine.phase === 'playing') return;
+    if (!pendingStartupCloudPull) return;
     pendingStartupCloudPull = false;
     void cloudSync.pullAndMerge();
   };
   setTimeout(() => {
-    if (engine.phase === 'playing') {
+    if (!transitions.canSync) {
       pendingStartupCloudPull = true;
       return;
     }
@@ -142,7 +146,6 @@ async function bootstrapMiniGame(): Promise<void> {
   let toast = '';
   let toastTimer = 0;
   let bootComplete = false;
-  const bootStartMs = Date.now();
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   const showToast = (text: string): void => { toast = text; toastTimer = 2.2; };
 
@@ -186,7 +189,7 @@ async function bootstrapMiniGame(): Promise<void> {
   ui.honorsState = services.honors;
   cloudSync.subscribe((snap) => services?.updateCloudSnapshot(snap));
   setTimeout(() => {
-    if (engine.phase === 'playing') return;
+    if (!transitions.canSync) return;
     services?.syncAll(save);
     services?.submitScores(save);
   }, 3000);
@@ -226,15 +229,17 @@ async function bootstrapMiniGame(): Promise<void> {
     pendingWorldTap = null;
   };
   const handleHide = (): void => {
+    if (!transitions.hide()) return;
     sound.suspend('hidden');
     resetTouchInput();
-    if (engine.phase === 'playing') {
-      engine.phase = 'paused';
-    }
     checkpointPersist(true);
+    runPendingCloudPull();
+    services?.syncAll(save);
+    services?.submitScores(save);
     services?.flushPendingSteps();
   };
   const handleShow = (): void => {
+    transitions.show();
     sound.resume('hidden');
   };
   wxApi?.onHide?.(handleHide);
@@ -249,7 +254,7 @@ async function bootstrapMiniGame(): Promise<void> {
 
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy);
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
     else if (ev === 'hover_sell') sound.playCoreHover('sell');
@@ -260,7 +265,7 @@ async function bootstrapMiniGame(): Promise<void> {
   };
   const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
-    if (armoryAction.isPending()) return;
+    if (transitions.busy || armoryAction.isPending()) return;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
@@ -296,11 +301,14 @@ async function bootstrapMiniGame(): Promise<void> {
       return;
     }
     if (action === 'resume_saved_run') {
-      if (save.activeRun && engine.resumeRun(save.activeRun)) {
+      const seed = save.activeRun?.runSeed;
+      if (seed !== undefined) transitions.deploy(() => {
+        if (save.activeRun?.runSeed !== seed) return showToast('云端断点已更新，请重新确认续战');
+        if (!engine.resumeRun(save.activeRun)) return;
         ui.titlePrepMode = false;
         modal = 'none';
         showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
-      }
+      });
       return;
     }
     if (action === 'discard_saved_run') {
@@ -335,12 +343,18 @@ async function bootstrapMiniGame(): Promise<void> {
     if (action.startsWith('armory:') || action.startsWith('ad_unlock_theme:') || action.startsWith('coin_unlock_theme:')
       || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
     if (action === 'request_restart') { modal = 'confirm_restart'; return; }
-    if (action === 'confirm_restart_now' && modal === 'confirm_restart' && engine.phase === 'paused') { persist(true, 'exit'); modal = 'none'; startNewRun(engine, save); return; }
-    if (action === 'restart' && engine.phase === 'gameover') { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); }
+    if (action === 'confirm_restart_now' && modal === 'confirm_restart' && engine.phase === 'paused') {
+      transitions.deploy(() => { persist(true, 'exit'); modal = 'none'; startNewRun(engine, save); });
+      return;
+    }
+    if (action === 'restart' && engine.phase === 'gameover') {
+      transitions.deploy(() => { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); });
+      return;
+    }
     else if (action === 'open_themes') modal = 'themes';
     else if (action === 'open_settings') modal = 'settings';
     else if (action === 'open_privacy') modal = 'privacy';
-    else if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); void services.refreshLeaderboard(); }
+    else if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); services.submitScores(save); void services.refreshLeaderboard(); }
     else if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); }
     else if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); }
     else if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); }
@@ -361,7 +375,7 @@ async function bootstrapMiniGame(): Promise<void> {
       modal = 'none';
       if (wasRecipes && resumeAfterModal && engine.phase === 'paused') {
         resumeAfterModal = false;
-        engine.phase = 'playing';
+        transitions.resume(true);
       }
     }
     else if (action === 'boost') { if (engine.activateBoost()) triggerVibrate('medium'); }
@@ -382,16 +396,14 @@ async function bootstrapMiniGame(): Promise<void> {
     else if (action === 'toggle_control') { engine.toggleControlMode(); persist(false); }
     else if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); }
     else if (action === 'pause') {
-      engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
-      if (engine.phase === 'paused') {
+      if (engine.phase === 'playing') {
+        engine.phase = 'paused';
         resetTouchInput();
         checkpointPersist(true);
-        runPendingCloudPull();
-        services?.syncAll(save);
-        services?.submitScores(save);
       }
+      return;
     }
-    else if (action === 'resume') engine.phase = 'playing';
+    else if (action === 'resume') { transitions.resume(); return; }
     else if (action === 'home') {
       if (engine.phase === 'gameover') {
         persist(true, 'gameover');
@@ -423,6 +435,13 @@ async function bootstrapMiniGame(): Promise<void> {
       const tid = touchIdOf(touch);
       if (tid === armoryTouchId || tid === dragTouchId || tid === steerTouchId) continue;
       const p = mapTouch(touch);
+      if (transitions.busy) {
+        if (transitions.ready && steerTouchId === null) {
+          steerTouchId = tid;
+          engine.beginTouchJoystick(p.x, p.y);
+        }
+        continue;
+      }
       if (modal === 'armory' && armoryTouchId === null && ui.beginArmoryDrag(engine, p.x, p.y)) {
         armoryTouchId = tid;
         continue;
@@ -530,15 +549,14 @@ async function bootstrapMiniGame(): Promise<void> {
     }
   });
 
-  let last = Date.now();
+  let sceneTime = 0;
   const tick = (): void => {
     const now = Date.now();
-    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
-    last = now;
+    const dt = transitions.advance(now);
 
     if (!bootComplete) {
       const prog = spriteRegistry.getProgress();
-      if ((prog.ready && now - bootStartMs > 280) || now - bootStartMs > 3500) {
+      if (prog.ready && now - bootStartMs > 280) {
         bootComplete = true;
       } else {
         ui.renderLoading(engine.viewWidth, engine.viewHeight, prog.ratio);
@@ -551,20 +569,20 @@ async function bootstrapMiniGame(): Promise<void> {
     if (engine.phase === 'playing' && now - lastAutoSaveAt >= 8000) {
       checkpointPersist(true);
     }
-    if (engine.phase === 'title') {
-      engine.updateTitle(dt);
-    } else {
-      engine.update(dt);
+    if (engine.phase !== 'paused' && !transitions.busy) {
+      sceneTime += dt;
+      if (engine.phase === 'title') engine.updateTitle(dt);
+      else engine.update(dt);
     }
     flushCombat();
     sound.updateBgm(engine);
-    renderer.render(engine, now / 1000);
-    ui.render(engine, save, modal, toast, sound.isMuted);
+    renderer.render(engine, sceneTime);
+    ui.render(engine, save, modal, toast, sound.isMuted, transitions.frame);
     requestAnimationFrame(tick);
   };
 
   sdk.platform.signalGameReady();
-  requestAnimationFrame(tick);
+  handoff(tick);
 }
 
 void bootstrapMiniGame();

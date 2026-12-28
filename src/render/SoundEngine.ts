@@ -160,6 +160,7 @@ export class SoundEngine {
   private boostWasActive = false;
   private bossWasPresent = false;
   private bossIntroEndsAt = 0;
+  private battlePaused = false;
   private currentBgmTargetVol = BGM_PLAY_VOLUME;
   private readonly orbitalSessions = new Map<number, {
     alert: Array<{ node: AudioNode; gain?: GainNode }>;
@@ -337,8 +338,8 @@ export class SoundEngine {
     });
 
     // Phase 0 (t = 0.00s, early-warning center flash): high-pitched movie command-center radar detection siren!
-    this.engine.events.on('orbital:lock', ({ isBarrage }) => {
-      this.playOrbitalDetectAlarm(isBarrage === true);
+    this.engine.events.on('orbital:lock', ({ isBarrage, salvoId }) => {
+      this.playOrbitalDetectAlarm(isBarrage === true, salvoId);
     });
 
     // Phase 1 (t = 2.60s, ground reticles drop + full-width crimson hazard tapes): restore original deep red alert + capacitor hum!
@@ -414,6 +415,12 @@ export class SoundEngine {
       for (const imp of sess.impacts) this.fadeOutOrbitalGroup(imp);
     }
     this.orbitalSessions.clear();
+    if (this.audio && this.sfxGain && this.sfxDuckUntil > this.audio.currentTime) {
+      const now = this.audio.currentTime;
+      this.sfxGain.gain.cancelScheduledValues(now);
+      this.sfxGain.gain.setTargetAtTime(0.92 * this.sfxVolumeScale, now, 0.04);
+    }
+    this.sfxDuckUntil = 0;
   }
 
   /** Brief ducking on non-priority combat SFX so strategic alerts & 140ms vacuum pause cut cleanly! */
@@ -589,7 +596,7 @@ export class SoundEngine {
    * - Unified 2 rising siren cycles (~2.05s single / ~1.97s barrage) locked cleanly to the center military plate's
    *   display & fade-out window so the plate NEVER disappears while the 2nd wail is still playing!
    */
-  private playOrbitalDetectAlarm(isBarrage = false): void {
+  private playOrbitalDetectAlarm(isBarrage = false, salvoId = 0): void {
     this.duckBgm(isBarrage ? 2.05 : 2.00);
     this.duckCombatSfx(0, 1.55, 0.28, isBarrage ? 0.66 : 0.68);
     this.playSfx(
@@ -598,7 +605,7 @@ export class SoundEngine {
       isBarrage ? 1.04 : 1.00,
       0.004,
       0,
-      'priority_alert',
+      'priority_alert', undefined, 0, salvoId,
     );
   }
 
@@ -612,7 +619,7 @@ export class SoundEngine {
     this.duckBgm(isBarrage ? 5.2 : 4.8);
     this.duckCombatSfx(0, 1.45, 0.28, 0.60);
     const baseRate = isBarrage ? 0.80 : 0.84;
-    this.playSfx('alert_warn', isBarrage ? 0.76 : 0.70, baseRate, 0.005, 0.00, 'priority_alert');
+    this.playSfx('alert_warn', isBarrage ? 0.76 : 0.70, baseRate, 0.005, 0.00, 'priority_alert', undefined, 0, salvoId);
     if (!this.audio || !this.orbitalGain || this.muted || this.audio.state !== 'running' || this.sfxVolumeScale <= 0.001) return;
 
     const ctx = this.audio;
@@ -771,7 +778,7 @@ export class SoundEngine {
     if (this.bgmGain && this.audio) {
       const now = this.audio.currentTime;
       this.bgmGain.gain.cancelScheduledValues(now);
-      this.bgmGain.gain.setTargetAtTime(this.currentBgmTargetVol * this.bgmVolumeScale, now, 0.05);
+      this.bgmGain.gain.setTargetAtTime(this.currentBgmTargetVol * this.bgmVolumeScale * (this.battlePaused ? 0.45 : 1), now, 0.05);
     }
     if (this.bgmVolumeScale <= 0.001) this.stopBgm(0.12);
   }
@@ -961,6 +968,7 @@ export class SoundEngine {
     this.sfxGain = null;
     this.orbitalGain = null;
     this.bgmGain = null;
+    this.battlePaused = false;
     this.samples.clear();
     this.bgmBuffers.clear();
     if (ctx && ctx.state !== 'closed') {
@@ -980,6 +988,22 @@ export class SoundEngine {
     this.boostWasActive = engine.serpent.isBoosting;
 
     if (!this.audio) return;
+    const paused = engine.phase === 'paused';
+    if (paused !== this.battlePaused) {
+      this.battlePaused = paused;
+      if (paused) this.stopOrbitalAudio();
+      const gain = this.bgmGain?.gain;
+      if (gain && (paused || engine.phase === 'playing')) {
+        const now = this.audio.currentTime;
+        const current = gain.value;
+        // Drop any queued duck release before ramping from the actual mix level.
+        gain.cancelScheduledValues(now);
+        gain.setValueAtTime(current, now);
+        gain.linearRampToValueAtTime(this.currentBgmTargetVol * this.bgmVolumeScale * (paused ? 0.45 : 1),
+          now + (paused ? 0.18 : 0.28));
+      }
+    }
+    if (paused) return;
     if (this.muted || this.bgmVolumeScale <= 0.001 || engine.phase === 'gameover') {
       this.desiredBgm = null;
       this.bossWasPresent = false;
@@ -1026,10 +1050,11 @@ export class SoundEngine {
     }
 
     const now = this.audio.currentTime;
-    const isMenu = engine.phase === 'title' || engine.phase === 'paused' || engine.phase === 'district_clear';
+    const isMenu = engine.phase === 'title' || engine.phase === 'district_clear';
     const wantVol = isMenu ? BGM_MENU_VOLUME : BGM_PLAY_VOLUME;
     if (this.bgmGain && Math.abs(this.currentBgmTargetVol - wantVol) > 0.01) {
       this.currentBgmTargetVol = wantVol;
+      this.bgmGain.gain.cancelScheduledValues(now);
       this.bgmGain.gain.setTargetAtTime(wantVol * this.bgmVolumeScale, now, 0.22);
     }
 
@@ -1140,7 +1165,7 @@ export class SoundEngine {
   }
 
   private duckBgm(durationSec: number): void {
-    if (!this.audio || !this.bgmGain || this.muted || this.bgmVolumeScale <= 0.001) return;
+    if (this.battlePaused || this.engine.phase === 'paused' || !this.audio || !this.bgmGain || this.muted || this.bgmVolumeScale <= 0.001) return;
     const now = this.audio.currentTime;
     this.bgmGain.gain.cancelScheduledValues(now);
     this.bgmGain.gain.setTargetAtTime(BGM_DUCK_VOLUME * this.bgmVolumeScale, now, 0.05);
@@ -1300,7 +1325,7 @@ export class SoundEngine {
       const decoded = await this.decodeAudioBuffer(audio, arr);
       if (this.audio !== audio) return;
       this.bgmBuffers.set(key, decoded);
-      if (this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.pauseReasons.size === 0 && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
+      if (this.engine.phase !== 'paused' && this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.pauseReasons.size === 0 && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
         this.crossfadeToBgm(key, decoded, 0.5, key !== 'bgm_boss_intro');
       }
     } catch (err) {
@@ -1453,6 +1478,7 @@ export class SoundEngine {
     category = CATEGORY[key],
     maxDurationSec?: number,
     fadeOutSec = 0,
+    orbitalSalvo?: number,
   ): void {
     const audio = this.audio;
     if (this.muted || this.sfxVolumeScale <= 0.001 || !audio || audio.state !== 'running') return;
@@ -1485,6 +1511,7 @@ export class SoundEngine {
       }
       source.connect(gain);
       source.onended = release;
+      if (orbitalSalvo !== undefined) this.getOrCreateOrbitalSession(orbitalSalvo).alert.push({ node: source, gain });
       source.start(start);
       if (category === 'arc') source.stop(start + 0.17);
       else if (maxDurationSec && maxDurationSec > 0.05) source.stop(start + maxDurationSec + 0.02);
@@ -1502,6 +1529,7 @@ export class SoundEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
     osc.connect(gain);
     osc.onended = release;
+    if (orbitalSalvo !== undefined) this.getOrCreateOrbitalSession(orbitalSalvo).alert.push({ node: osc, gain });
     osc.start(start);
     osc.stop(start + 0.125);
   }

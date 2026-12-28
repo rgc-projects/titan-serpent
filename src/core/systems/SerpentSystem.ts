@@ -1,3 +1,4 @@
+import type { OrbitalPose } from '../save';
 import { activateDome, covers, orbitalPower } from './ShieldDomes';
 import { ORBITAL_BALANCE, orbitalSegmentDestructionCap } from './OrbitalTargeting';
 import { START_CHAIN } from '../data/armory';
@@ -885,6 +886,27 @@ export class SerpentSystem {
   getHeadOrbitalDefenseTier(): 0 | 1 | 2 | 3 {
     const p = orbitalPower(this.getActiveShieldDomes(), this.headX, this.headY);
     return Math.max(0, Math.min(3, p)) as 0 | 1 | 2 | 3;
+  }
+
+  captureOrbitalPose(): OrbitalPose {
+    return {
+      x: this.headX, y: this.headY, angle: this.headAngle, trail: this.trail.capture(this.lastTailDist + 160),
+      salvoId: this.lastOrbitalSalvoId, headResolved: this.salvoHeadCoreResolved, headHit: this.salvoHeadHitInSalvo,
+      destroyed: this.salvoBodyCoreDestroyed, shockGrace: this.salvoShockGraceTimer,
+    };
+  }
+
+  restoreOrbitalPose(p: OrbitalPose): void {
+    this.headX = p.x;
+    this.headY = p.y;
+    this.headAngle = p.angle;
+    this.trail.restore(p.x, p.y, p.trail);
+    this.positionSegmentsAlongTrail();
+    this.lastOrbitalSalvoId = p.salvoId;
+    this.salvoHeadCoreResolved = p.headResolved;
+    this.salvoHeadHitInSalvo = p.headHit;
+    this.salvoBodyCoreDestroyed = p.destroyed;
+    this.salvoShockGraceTimer = p.shockGrace;
   }
 
   applyOrbitalStrike(strike: OrbitalStrike) {

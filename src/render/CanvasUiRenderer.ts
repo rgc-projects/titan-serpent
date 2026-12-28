@@ -1,3 +1,4 @@
+import type { TransitionFrame } from '../shells/transitions';
 import { domeStats } from '../core/systems/ShieldDomes';
 import { BOUNTIES, canClaim, dailyBounties } from '../core/data/bounties';
 import { ACHIEVEMENTS } from '../core/data/achievements';
@@ -226,7 +227,7 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
-  render(engine: GameEngine, save: GameSaveV2, modal: UiModal, toastText = '', isMuted = false): void {
+  render(engine: GameEngine, save: GameSaveV2, modal: UiModal, toastText = '', isMuted = false, transition: TransitionFrame | null = null): void {
     this.hitRects = [];
     const w = engine.viewWidth;
     const h = engine.viewHeight;
@@ -243,7 +244,7 @@ export class CanvasUiRenderer {
       this.drawTitle(engine, save, w, h);
     } else {
       this.drawTopHud(engine, w, h, isMuted);
-      if (engine.phase === 'playing') {
+      if (engine.phase === 'playing' || transition?.kind === 'ready') {
         this.drawBottomControls(engine, w, h);
         this.drawTouchJoystick(engine);
         // Decouple Boss Entrance & Orbital Alert so an active/fading beam NEVER swallows Boss intro UI!
@@ -270,7 +271,7 @@ export class CanvasUiRenderer {
       }
     }
     if (modal !== 'none' || engine.phase === 'paused' || engine.phase === 'gameover') this.hitRects = [];
-    if (modal === 'none' && (engine.phase === 'paused' || engine.phase === 'gameover')) this.drawStatusModal(engine, save, w, h);
+    if (transition?.kind !== 'ready' && modal === 'none' && (engine.phase === 'paused' || engine.phase === 'gameover')) this.drawStatusModal(engine, save, w, h);
     if (modal === 'armory') this.drawArmory(engine, save, w, h);
     if (modal === 'themes') this.drawThemeModal(engine, save, w, h);
     if (modal === 'difficulty') this.drawDifficultyModal(engine, w, h);
@@ -287,7 +288,61 @@ export class CanvasUiRenderer {
       const hasStrategicBanner = Boolean(engine.bossEntrance) || engine.combat.orbitalStrikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0);
       this.drawToast(toastText, w, h, modal, engine.phase, hasStrategicBanner);
     }
+    if (transition) {
+      this.hitRects = [];
+      this.drawTransition(transition, w, h);
+    }
     this.ctx.restore();
+  }
+
+  private drawTransition({ kind, ms }: TransitionFrame, w: number, h: number): void {
+    const ctx = this.ctx;
+    const ready = kind === 'ready';
+    const p = Math.min(1, ms / 500);
+    const alpha = ready ? Math.min(1, (1 - p) * 5) : Math.min(1, ms / 130, (400 - ms) / 150);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = ready ? 'rgba(3,16,31,0.30)' : '#061325';
+    ctx.fillRect(0, 0, w, h);
+    ctx.translate(w / 2, h / 2);
+    if (ready) {
+      const r = 96 - 23 * p;
+      ctx.fillStyle = 'rgba(5,23,40,0.77)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 68, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 2; i++) {
+        const a = i * Math.PI - Math.PI / 2;
+        ctx.strokeStyle = i ? '#ffd466' : '#62f8ff';
+        ctx.lineWidth = 6;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, a, a + Math.PI * (0.08 + 0.91 * p));
+        ctx.stroke();
+      }
+    } else {
+      const y = (ms < 180 ? alpha - 1 : 1 - alpha) * (h / 2 + 60);
+      const beam = ctx.createLinearGradient(0, y - 78, 0, y + 34);
+      beam.addColorStop(0, 'rgba(18,184,243,0)');
+      beam.addColorStop(0.69, 'rgba(18,184,243,0.34)');
+      beam.addColorStop(1, 'rgba(18,184,243,0)');
+      ctx.fillStyle = beam;
+      ctx.fillRect(-w / 2, y - 78, w, 112);
+      ctx.fillStyle = '#79f8ff';
+      ctx.fillRect(-w / 2, y, w, 3);
+      ctx.fillStyle = '#061325';
+      this.fillRounded(-132, -38, 264, 76, 12);
+      for (const side of [-1, 1]) {
+        ctx.fillStyle = '#52edff';
+        ctx.fillRect(112 * side - 2, -14, 4, 28);
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '900 ' + (ready ? 25 : 40) + 'px system-ui, sans-serif';
+    ctx.fillStyle = '#ffe08b';
+    ctx.fillText(ready ? '战术就绪' : '战术部署', 0, 0);
+    ctx.restore();
   }
 
   renderBossEntrance(engine: GameEngine): void {

@@ -1,3 +1,5 @@
+import type { ThemeId } from '../core/types';
+
 export type SpriteKey =
   | 'crater_dark' | 'crater_round'
   | 'rocket_red' | 'rocket_sm' | 'bullet_yellow' | 'bullet_blue' | 'bullet_green' | 'bullet_dark'
@@ -250,39 +252,56 @@ const HD_MAP: ReadonlyArray<readonly [SpriteKey, string]> = [
 export interface SpriteLike { width: number; height: number; complete?: boolean; naturalWidth?: number; }
 export type ImageFactory = () => {
   src: string; width: number; height: number; complete?: boolean; naturalWidth?: number;
+  decode?: () => Promise<void>;
   onload: (() => void) | null; onerror: (() => void) | null;
 };
 
 export class SpriteRegistry {
   private readonly loaded = new Map<string, CanvasImageSource & SpriteLike>();
   private started = false;
-  private totalCount = 0;
+  private totalCount = HD_MAP.length + KENNEY_KEYS.length;
   private settledCount = 0;
+  private ready = false;
+  private decoding = 0;
 
   constructor(private readonly createImage?: ImageFactory) {}
 
-  preloadAll(): void {
+  preloadAll(theme: ThemeId = 'industrial', concurrency: 2 | 3 = 3, skin: ThemeId = 'industrial'): void {
     if (this.started) return;
     this.started = true;
-    this.totalCount = HD_MAP.length + KENNEY_KEYS.length;
-    this.settledCount = 0;
+    type Job = readonly [SpriteKey, string];
+    const essential: Job[] = [], current: Job[] = [], background: Job[] = [];
     for (const [key, file] of HD_MAP) {
-      this.loadOne(key, `./sprites/hd/${file}.webp`);
+      const region = file.includes('cyber') ? 'cyber' : file.includes('alien') ? 'alien' : 'industrial';
+      const serpent = /^(head|tail|chassis|pod|turret)_/.test(file);
+      const priority = file === 'hero_emblem' || (serpent && (region === 'industrial' || region === skin));
+      const queue = priority ? essential : region === theme || file.startsWith('poi_') ? current : background;
+      queue.push([key, './sprites/hd/' + file + '.webp']);
     }
-    for (const key of KENNEY_KEYS) {
-      this.loadOne(key, `./sprites/kenney/${key}.webp`);
-    }
+    for (const key of KENNEY_KEYS) essential.push([key, './sprites/kenney/' + key + '.webp']);
+    const jobs = essential.concat(current, background);
+    this.totalCount = essential.length + current.length;
+    const deadline = Date.now() + 900;
+    const timer = setTimeout(() => { this.ready = true; }, 900);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < jobs.length) {
+        const index = cursor++;
+        const [key, src] = jobs[index];
+        const first = index < this.totalCount;
+        if (!first) await new Promise(resolve => setTimeout(resolve, 12));
+        await this.loadOne(key, src, first ? deadline : 0, concurrency);
+        if (first && ++this.settledCount === this.totalCount) {
+          clearTimeout(timer);
+          this.ready = true;
+        }
+      }
+    };
+    for (let i = 0; i < concurrency; i++) void worker();
   }
 
   getProgress(): { loaded: number; total: number; ratio: number; ready: boolean } {
-    const total = Math.max(1, this.totalCount);
-    const loaded = Math.min(total, this.settledCount);
-    return {
-      loaded,
-      total: this.totalCount,
-      ratio: this.totalCount === 0 ? 1 : loaded / total,
-      ready: this.started && loaded >= this.totalCount,
-    };
+    return { loaded: this.settledCount, total: this.totalCount, ratio: this.settledCount / this.totalCount, ready: this.ready };
   }
 
   get(key: SpriteKey | `hd_${string}`): (CanvasImageSource & SpriteLike) | null {
@@ -292,24 +311,33 @@ export class SpriteRegistry {
     return img;
   }
 
-  private loadOne(key: SpriteKey, src: string): void {
-    const img = this.makeImage();
-    if (!img) {
-      this.settledCount += 1;
-      return;
-    }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      this.settledCount += 1;
-    };
-    img.onload = () => {
-      this.loaded.set(key, img as unknown as CanvasImageSource & SpriteLike);
-      finish();
-    };
-    img.onerror = finish;
-    img.src = src;
+  private loadOne(key: SpriteKey, src: string, deadline: number, limit: number): Promise<void> {
+    return new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 450);
+      try {
+        const img = this.makeImage();
+        if (!img) return finish();
+        img.onload = () => {
+          this.loaded.set(key, img as unknown as CanvasImageSource & SpriteLike);
+          // A timeout releases the loader, but decode() itself cannot be cancelled.
+          if (done || this.decoding >= limit || Date.now() >= deadline || typeof img.decode !== 'function') return finish();
+          this.decoding++;
+          const decoded = () => { this.decoding--; finish(); };
+          try {
+            Promise.resolve(img.decode()).then(decoded, decoded);
+          } catch { decoded(); }
+        };
+        img.onerror = finish;
+        img.src = src;
+      } catch { finish(); }
+    });
   }
 
   private makeImage(): ReturnType<ImageFactory> | null {

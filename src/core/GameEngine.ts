@@ -1262,6 +1262,10 @@ export class GameEngine {
     if (this.serpent.segments.length === 0) return null;
     return {
       version: 1,
+      snapshotVersion: 2,
+      reviveGrace: this.serpent.reviveGrace,
+      ...this.combat.captureOrbitals(),
+      orbitalPose: this.combat.orbitalStrikes.length ? this.serpent.captureOrbitalPose() : undefined,
       savedAt: Date.now(),
       runSeed: this.runSeed,
       district: this.district,
@@ -1312,7 +1316,7 @@ export class GameEngine {
     };
   }
 
-  /** Resumes a previously auto-saved mid-run battle with 2.2s spawn invulnerability grace. */
+  /** Both shells checkpoint on run:started, upgrading legacy grace exactly once. */
   resumeRun(snapshot: ActiveRunSnapshot): boolean {
     if (!snapshot || snapshot.headCoreHp <= 0 || snapshot.segments.length === 0) return false;
     this.setDifficultyTier(snapshot.difficultyTier);
@@ -1403,7 +1407,9 @@ export class GameEngine {
     this.serpent.headHealSuppressTimer = snapshot.headHealSuppressTimer ?? 0;
     this.serpent.headShieldHp = Math.max(0, snapshot.headShieldHp);
     this.serpent.headShieldTimer = Math.max(0, snapshot.headShieldTimer);
-    this.serpent.reviveGrace = 2.2;
+    const legacy = snapshot.snapshotVersion !== 2;
+    this.serpent.reviveGrace = legacy ? 2.2 : snapshot.reviveGrace ?? 0;
+    if (!legacy && snapshot.orbitalPose) this.serpent.restoreOrbitalPose(snapshot.orbitalPose);
     this.serpent.colorMixUnlocked = true;
     this.nextMilestone = Math.max(50, (Math.floor(this.serpent.segments.length / 50) + 1) * 50);
     this.resetReviveSnapshots();
@@ -1420,6 +1426,7 @@ export class GameEngine {
       ? this.runSeed
       : (this.runSeed ^ Math.imul(this.district, 2654435761)) >>> 0;
     this.combat.reset(this.district, this.buildCombatCallbacks(), districtSeed, this.themeId);
+    if (!legacy) this.combat.restoreOrbitals(snapshot);
     this.combat.destruction = Math.min(this.combat.destructionTarget * 0.96, Math.max(0, snapshot.destruction));
     this.combat.districtElapsedSec = Math.max(0, snapshot.districtElapsedSec);
     this.destruction = this.combat.destruction;
@@ -1441,7 +1448,7 @@ export class GameEngine {
       }
     }
     for (const d of snapshot.tacticalDrops ?? []) this.rewardDrops.addTactical(d.color, d.sector, d.ttl);
-    this.bannerText = `✓ 已恢复战局 · 第 ${this.district} 区 · ${this.serpent.segments.length} 节（2秒无敌保护）`;
+    this.bannerText = `✓ 已恢复战局 · 第 ${this.district} 区 · ${this.serpent.segments.length} 节`;
     this.bannerTimer = 2.6;
     this.events.emit('run:started', { seed: this.runSeed });
     return true;

@@ -522,7 +522,7 @@ describe('Commercial Difficulty System V1.0 invariants', () => {
     expect(freshEngine.themeId).toBe('cyber');
     expect(freshEngine.score).toBe(123456);
     expect(freshEngine.serpent.headCoreHp).toBeCloseTo(188, 1);
-    expect(freshEngine.serpent.reviveGrace).toBeGreaterThanOrEqual(2.0);
+    expect(freshEngine.serpent.reviveGrace).toBe(engine.serpent.reviveGrace);
     expect(freshEngine.serpent.segments.length).toBe(3);
     expect(freshEngine.serpent.segments[0].hp).toBeCloseTo(77, 1);
     expect(freshEngine.serpent.segments[2].color).toBe('purple');

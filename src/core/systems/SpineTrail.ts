@@ -31,6 +31,28 @@ export class SpineTrail {
     }
   }
 
+  // Only the occupied arc is needed to keep a locked strike aligned with the body.
+  capture(distance: number): number[] {
+    const points = [this.remainder];
+    const count = Math.min(CAPACITY, Math.ceil(distance / TRAIL_STEP) + 1);
+    for (let i = 0; i < count; i++) {
+      const at = (this.cursor - i) & MASK;
+      points.push(this.xs[at], this.ys[at]);
+    }
+    return points;
+  }
+
+  restore(x: number, y: number, points: number[]): void {
+    this.x = x;
+    this.y = y;
+    this.remainder = Math.max(0, Math.min(TRAIL_STEP, points[0]));
+    for (let i = 1; i < points.length; i += 2) {
+      const at = (this.cursor - (i - 1) / 2) & MASK;
+      this.xs[at] = points[i];
+      this.ys[at] = points[i + 1];
+    }
+  }
+
   advance(x: number, y: number): void {
     const dx = x - this.x, dy = y - this.y;
     const length = Math.hypot(dx, dy);

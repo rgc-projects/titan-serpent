@@ -11,7 +11,8 @@ import { REWARD_LIFETIME } from './systems/RewardDropSystem';
 import { SERPENTS, type SerpentId } from './data/serpents';
 import { META_COSTS } from './data/metaTech';
 import type { RunEconomySnapshot } from './systems/RunEconomy';
-import type { PersonalShieldSource, ControlMode, CoreColor, CoreTier, DifficultyTierId, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId, VanguardDropSnapshot } from './types';
+import { WORLD_HEIGHT, WORLD_WIDTH } from './types';
+import type { OrbitalStrike, PersonalShieldSource, ControlMode, CoreColor, CoreTier, DifficultyTierId, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId, VanguardDropSnapshot } from './types';
 
 export type { ArmorySave, StartSector } from './data/armory';
 
@@ -32,7 +33,22 @@ export interface ActiveRunSegmentSnapshot {
   healSuppressTimer?: number;
 }
 
+export interface OrbitalPose {
+  x: number; y: number; angle: number; trail: number[];
+  salvoId: number; headResolved: boolean; headHit: boolean; destroyed: number; shockGrace: number;
+}
+
 export interface ActiveRunSnapshot {
+  snapshotVersion?: 2;
+  reviveGrace?: number;
+  orbitalCooldownTimer?: number;
+  orbitalBarrageTimer?: number;
+  bossOrbitalHoldTimer?: number;
+  nextOrbitalSalvoId?: number;
+  hasSeenSingleOrbital?: boolean;
+  hasSeenOrbitalBarrage?: boolean;
+  orbitalStrikes?: OrbitalStrike[];
+  orbitalPose?: OrbitalPose;
   version: 1;
   savedAt: number;
   runSeed: number;
@@ -231,6 +247,46 @@ function migrateArmory(raw: unknown) {
     presets: Array.isArray(a.presets) ? a.presets.map(chain) : undefined };
 }
 
+function readOrbitals(raw: unknown): OrbitalStrike[] {
+  const strikes: OrbitalStrike[] = [];
+  if (!Array.isArray(raw)) return strikes;
+  for (const s of raw.slice(0, 12)) {
+    if (!s || !['detecting', 'tracking', 'calibrating', 'locked', 'implosion', 'firing'].includes(s.phase)) continue;
+    if (![s.x, s.y, s.startX, s.startY, s.targetX, s.targetY, s.elapsed].every(n => Number.isFinite(n) && Math.abs(n) <= 10000)) continue;
+    if (![s.coreRadius, s.outerRadius, s.trackDuration, s.calibrateDuration, s.lockDuration,
+      s.implosionDuration, s.fireDuration].every(n => Number.isFinite(n) && n > 0 && n <= 500)) continue;
+    const salvoCount = finiteInt(s.salvoCount, 1, 1, 3);
+    strikes.push({
+      id: finiteInt(s.id, 1, 1), theme: normalizeTheme(s.theme), phase: s.phase, elapsed: s.elapsed,
+      x: s.x, y: s.y, startX: s.startX, startY: s.startY, targetX: s.targetX, targetY: s.targetY,
+      salvoId: finiteInt(s.salvoId, 1, 1), salvoCount, salvoIndex: finiteInt(s.salvoIndex, 0, 0, salvoCount - 1),
+      coreRadius: s.coreRadius, outerRadius: s.outerRadius, detectDuration: bounded(s.detectDuration, 30),
+      trackDuration: s.trackDuration, calibrateDuration: s.calibrateDuration, lockDuration: s.lockDuration,
+      implosionDuration: s.implosionDuration, fireDuration: s.fireDuration,
+      acquired: s.acquired === true, forcedTarget: s.forcedTarget === true, acquireNotified: s.acquireNotified === true,
+      calibrateStep: finiteInt(s.calibrateStep, 0, 0, 4), calibrateNotifiedStep: finiteInt(s.calibrateNotifiedStep, 0, 0, 4),
+      lockedNotified: s.lockedNotified === true, implosionNotified: s.implosionNotified === true,
+      impacted: s.impacted === true, isFirstEncounter: s.isFirstEncounter === true,
+      trackDriftPx: bounded(s.trackDriftPx, 500), fireVisualSec: bounded(s.fireVisualSec, 120),
+      uiDetectSec: bounded(s.uiDetectSec, 120), uiAcquireSec: bounded(s.uiAcquireSec, 120),
+    });
+  }
+  return strikes;
+}
+
+function readOrbitalPose(raw: unknown): OrbitalPose | undefined {
+  const p = raw as OrbitalPose;
+  if (!p || !Number.isFinite(p.angle) || bounded(p.x, WORLD_WIDTH) == null || bounded(p.y, WORLD_HEIGHT) == null
+    || !Array.isArray(p.trail)
+    || p.trail.length < 3 || p.trail.length > 8193 || p.trail.length % 2 !== 1
+    || !p.trail.every(n => Number.isFinite(n) && Math.abs(n) <= 10000)) return;
+  return {
+    x: p.x, y: p.y, angle: p.angle, trail: p.trail.slice(), salvoId: finiteInt(p.salvoId, -1, -1),
+    headResolved: p.headResolved === true, headHit: p.headHit === true,
+    destroyed: finiteInt(p.destroyed, 0, 0, 200), shockGrace: bounded(p.shockGrace, 0.45) ?? 0,
+  };
+}
+
 function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
@@ -288,6 +344,15 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
     : 1;
   return {
     version: 1,
+    ...(r.snapshotVersion === 2 ? {
+      snapshotVersion: 2 as const, reviveGrace: bounded(r.reviveGrace, 3) ?? 0,
+      orbitalCooldownTimer: bounded(r.orbitalCooldownTimer, 3600),
+      orbitalBarrageTimer: bounded(r.orbitalBarrageTimer, 3600),
+      bossOrbitalHoldTimer: bounded(r.bossOrbitalHoldTimer, 3),
+      nextOrbitalSalvoId: finiteInt(r.nextOrbitalSalvoId, 1, 1),
+      hasSeenSingleOrbital: r.hasSeenSingleOrbital === true, hasSeenOrbitalBarrage: r.hasSeenOrbitalBarrage === true,
+      orbitalStrikes: readOrbitals(r.orbitalStrikes), orbitalPose: readOrbitalPose(r.orbitalPose),
+    } : {}),
     savedAt: finiteInt(r.savedAt, Date.now(), 0),
     runSeed: finiteInt(r.runSeed, 1337, 1),
     district,

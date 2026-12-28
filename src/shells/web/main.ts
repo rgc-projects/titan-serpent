@@ -7,6 +7,7 @@ import { createDefaultSave, hasAdProgress, hasVanguardReady, mergeGameSaves, mig
 import { createBattleActions } from '../battleActions';
 import { createArmoryActions, createRunLauncher, startNewRun } from '../armoryActions';
 import { bindCombatProgress, createPlatformServices } from '../platformServices';
+import { BattleTransitions, startLoading } from '../transitions';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -15,14 +16,106 @@ import { SoundEngine } from '../../render/SoundEngine';
 import { spriteRegistry } from '../../render/SpriteRegistry';
 
 async function bootstrap(): Promise<void> {
+  const engine = new GameEngine();
+  const transitions = new BattleTransitions(engine, () => performance.now());
+  const canvas = document.createElement('canvas');
+  document.getElementById('app')?.appendChild(canvas);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const renderer = new CanvasRenderer(ctx);
+  const ui = new CanvasUiRenderer(ctx);
+  // Probe CSS env(safe-area-inset-*) once per resize so full-screen notched WebViews work even if host omits JS safeArea
+  const probeEnvSafe = (): { top: number; bottom: number; left: number; right: number } => {
+    try {
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
+      document.body.appendChild(el);
+      const cs = window.getComputedStyle(el);
+      const res = {
+        top: parseFloat(cs.paddingTop) || 0,
+        right: parseFloat(cs.paddingRight) || 0,
+        bottom: parseFloat(cs.paddingBottom) || 0,
+        left: parseFloat(cs.paddingLeft) || 0,
+      };
+      el.remove();
+      return res;
+    } catch {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+  };
+
+  let lastVpW = -1;
+  let lastVpH = -1;
+  let lastVpDpr = -1;
+  let cachedEnvSafe = { top: 0, right: 0, bottom: 0, left: 0 };
+  let vpRafPending = false;
+  const updateViewport = (initial = false): void => {
+    const cssW = Math.max(1, window.innerWidth);
+    const cssH = Math.max(1, window.innerHeight);
+    const dpr = window.devicePixelRatio || 1;
+    if (cssW === lastVpW && cssH === lastVpH && dpr === lastVpDpr) return;
+    lastVpW = cssW;
+    lastVpH = cssH;
+    lastVpDpr = dpr;
+    const ratio = cssW / cssH;
+    const { width, height } = battlefieldViewport(ratio);
+    engine.setViewport(width, height, cssW, cssH);
+    renderer.resize(width, height, dpr, cssW, cssH);
+    if (initial) return;
+    const insets = sdk.platform.getSafeInsets();
+    cachedEnvSafe = probeEnvSafe();
+    const envSafe = cachedEnvSafe;
+    const isPortrait = cssH > cssW;
+    const isTallFullScreen = isPortrait && cssH / cssW >= 1.85;
+    const gHost = globalThis as unknown as { tap?: unknown; wx?: unknown };
+    const inMiniHost = Boolean(
+      insets.hasCapsule || gHost.tap || gHost.wx || /TapTap|MiniGame/i.test(navigator.userAgent ?? ''),
+    );
+    // Clear TapTap/WeChat top-right capsule (`... | O`) cleanly on full-screen phones!
+    const topCss = Math.max(
+      insets.top,
+      envSafe.top,
+      insets.hasCapsule ? insets.capsuleBottom : 0,
+      isPortrait && inMiniHost ? 52 : 0,
+    );
+    // Keep bottom HUD clear of full-screen corner radius & home indicator gesture bar
+    const bottomCss = Math.max(
+      insets.bottom,
+      envSafe.bottom,
+      isTallFullScreen ? 24 : isPortrait && sdk.platform.isTouchDevice() ? 14 : 0,
+    );
+    const leftCss = Math.max(insets.left, envSafe.left);
+    const rightCss = Math.max(insets.right, envSafe.right);
+    const sx = width / cssW;
+    const sy = height / cssH;
+    ui.setSafeArea({
+      top: topCss * sy,
+      bottom: bottomCss * sy,
+      left: leftCss * sx,
+      right: rightCss * sx,
+    });
+  };
+  const scheduleViewportUpdate = (): void => {
+    if (vpRafPending) return;
+    vpRafPending = true;
+    requestAnimationFrame(() => {
+      vpRafPending = false;
+      updateViewport();
+    });
+  };
+  updateViewport(true);
+  const bootStartMs = performance.now();
+  const handoff = startLoading(() => ui.renderLoading(engine.viewWidth, engine.viewHeight, 0));
   await sdk.init({ autoLogin: true });
-  spriteRegistry.preloadAll();
+  lastVpW = -1;
+  updateViewport();
 
   const localStore = sdk.storage.createLocalStore({ saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave });
   let save: GameSaveV2 = localStore.load();
   let sandbox = false;
-  const engine = new GameEngine();
   engine.hydrateFromSave(save);
+  spriteRegistry.preloadAll(engine.themeId, 3, engine.activeSerpent);
 
   let pendingStartupCloudPull = false;
   const cloudSync = sdk.storage.createCloudSync({
@@ -32,7 +125,7 @@ async function bootstrap(): Promise<void> {
     writeLocal: (next) => {
       if (import.meta.env.DEV && sandbox) return;
       // Never interrupt an active mid-run battle or clobber in-flight activeRun when startup cloud pull completes
-      if (engine.phase === 'title' || engine.phase === 'gameover') {
+      if (transitions.canSync && (engine.phase === 'title' || engine.phase === 'gameover')) {
         save = migrateGameSave(next); // Fresh installs can receive a pre-bounties cloud save directly.
         localStore.save(save);
         engine.hydrateFromSave(save);
@@ -56,27 +149,20 @@ async function bootstrap(): Promise<void> {
   });
   let services: ReturnType<typeof createPlatformServices> | null = null;
   const runPendingCloudPull = (): void => {
-    if (!pendingStartupCloudPull || engine.phase === 'playing') return;
+    if (!pendingStartupCloudPull) return;
     pendingStartupCloudPull = false;
     void cloudSync.pullAndMerge();
   };
   // Defer startup cloud pull by 2.2s so Web Audio MP3 decoding & BGM start cleanly;
-  // if player already entered active combat, defer until pause / gameover / home!
+  // if player already entered active combat, defer until background / gameover / home.
   setTimeout(() => {
-    if (engine.phase === 'playing') {
+    if (!transitions.canSync) {
       pendingStartupCloudPull = true;
       return;
     }
     void cloudSync.pullAndMerge();
   }, 2200);
 
-  const canvas = document.createElement('canvas');
-  document.getElementById('app')?.appendChild(canvas);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const renderer = new CanvasRenderer(ctx);
-  const ui = new CanvasUiRenderer(ctx);
   const sound = new SoundEngine(engine);
   // Guarantee Web Audio cleanly suspends during rewarded ads and resumes immediately on close!
   sdk.ads.setHooks({
@@ -134,7 +220,7 @@ async function bootstrap(): Promise<void> {
   // Defer initial native achievement/leaderboard sync so startup audio decoding stays silky-smooth;
   // skip if player already entered active combat (will flush cleanly at district clear / gameover / home)
   setTimeout(() => {
-    if (engine.phase === 'playing') return;
+    if (!transitions.canSync) return;
     services?.syncAll(save);
     services?.submitScores(save);
   }, 3000);
@@ -165,86 +251,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  // Probe CSS env(safe-area-inset-*) once per resize so full-screen notched WebViews work even if host omits JS safeArea
-  const probeEnvSafe = (): { top: number; bottom: number; left: number; right: number } => {
-    try {
-      const el = document.createElement('div');
-      el.style.cssText = 'position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
-      document.body.appendChild(el);
-      const cs = window.getComputedStyle(el);
-      const res = {
-        top: parseFloat(cs.paddingTop) || 0,
-        right: parseFloat(cs.paddingRight) || 0,
-        bottom: parseFloat(cs.paddingBottom) || 0,
-        left: parseFloat(cs.paddingLeft) || 0,
-      };
-      el.remove();
-      return res;
-    } catch {
-      return { top: 0, right: 0, bottom: 0, left: 0 };
-    }
-  };
-
-  let lastVpW = -1;
-  let lastVpH = -1;
-  let lastVpDpr = -1;
-  let cachedEnvSafe = { top: 0, right: 0, bottom: 0, left: 0 };
-  let vpRafPending = false;
-  const updateViewport = (): void => {
-    const cssW = Math.max(1, window.innerWidth);
-    const cssH = Math.max(1, window.innerHeight);
-    const dpr = window.devicePixelRatio || 1;
-    if (cssW === lastVpW && cssH === lastVpH && dpr === lastVpDpr) return;
-    lastVpW = cssW;
-    lastVpH = cssH;
-    lastVpDpr = dpr;
-    const ratio = cssW / cssH;
-    const { width, height } = battlefieldViewport(ratio);
-    engine.setViewport(width, height, cssW, cssH);
-    renderer.resize(width, height, dpr, cssW, cssH);
-    const insets = sdk.platform.getSafeInsets();
-    cachedEnvSafe = probeEnvSafe();
-    const envSafe = cachedEnvSafe;
-    const isPortrait = cssH > cssW;
-    const isTallFullScreen = isPortrait && cssH / cssW >= 1.85;
-    const gHost = globalThis as unknown as { tap?: unknown; wx?: unknown };
-    const inMiniHost = Boolean(
-      insets.hasCapsule || gHost.tap || gHost.wx || /TapTap|MiniGame/i.test(navigator.userAgent ?? ''),
-    );
-    // Clear TapTap/WeChat top-right capsule (`... | O`) cleanly on full-screen phones!
-    const topCss = Math.max(
-      insets.top,
-      envSafe.top,
-      insets.hasCapsule ? insets.capsuleBottom : 0,
-      isPortrait && inMiniHost ? 52 : 0,
-    );
-    // Keep bottom HUD clear of full-screen corner radius & home indicator gesture bar
-    const bottomCss = Math.max(
-      insets.bottom,
-      envSafe.bottom,
-      isTallFullScreen ? 24 : isPortrait && sdk.platform.isTouchDevice() ? 14 : 0,
-    );
-    const leftCss = Math.max(insets.left, envSafe.left);
-    const rightCss = Math.max(insets.right, envSafe.right);
-    const sx = width / cssW;
-    const sy = height / cssH;
-    ui.setSafeArea({
-      top: topCss * sy,
-      bottom: bottomCss * sy,
-      left: leftCss * sx,
-      right: rightCss * sx,
-    });
-  };
-  const scheduleViewportUpdate = (): void => {
-    if (vpRafPending) return;
-    vpRafPending = true;
-    requestAnimationFrame(() => {
-      vpRafPending = false;
-      updateViewport();
-    });
-  };
-  updateViewport();
-
   let modal: UiModal = 'none';
   let resumeAfterModal = false;
   let keyboardSteering = false;
@@ -259,7 +265,6 @@ async function bootstrap(): Promise<void> {
     new URLSearchParams(window.location.search).get('lab') === '1'
     || new URLSearchParams(window.location.search).get('director') === '1'
   );
-  const bootStartMs = performance.now();
   const keys = new Set<string>();
   const logicalPoint = (event: PointerEvent): { x: number; y: number } => {
     const rect = canvas.getBoundingClientRect();
@@ -270,7 +275,7 @@ async function bootstrap(): Promise<void> {
   };
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy);
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
@@ -282,7 +287,7 @@ async function bootstrap(): Promise<void> {
   };
   const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
-    if (armoryAction.isPending()) return;
+    if (transitions.busy || armoryAction.isPending()) return;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
@@ -318,12 +323,14 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (action === 'resume_saved_run') {
-      if (save.activeRun && engine.resumeRun(save.activeRun)) {
+      const seed = save.activeRun?.runSeed;
+      if (seed !== undefined) transitions.deploy(() => {
+        if (save.activeRun?.runSeed !== seed) return showToast('云端断点已更新，请重新确认续战');
+        if (!engine.resumeRun(save.activeRun)) return;
         ui.titlePrepMode = false;
         modal = 'none';
-        // engine.resumeRun() already emits 'run:started' which performs the initial checkpoint save
         showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
-      }
+      });
       return;
     }
     if (action === 'discard_saved_run') {
@@ -359,16 +366,17 @@ async function bootstrap(): Promise<void> {
       || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
     if (action === 'request_restart') { modal = 'confirm_restart'; return; }
     if (action === 'confirm_restart_now' && modal === 'confirm_restart' && engine.phase === 'paused') {
-      persist(true, 'exit');
-      modal = 'none';
-      startNewRun(engine, save);
+      transitions.deploy(() => { persist(true, 'exit'); modal = 'none'; startNewRun(engine, save); });
       return;
     }
-    if (action === 'restart' && engine.phase === 'gameover') { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); return; }
+    if (action === 'restart' && engine.phase === 'gameover') {
+      transitions.deploy(() => { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); });
+      return;
+    }
     if (action === 'open_themes') { modal = 'themes'; return; }
     if (action === 'open_settings') { modal = 'settings'; return; }
     if (action === 'open_privacy') { modal = 'privacy'; return; }
-    if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); void services.refreshLeaderboard(); return; }
+    if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); services.submitScores(save); void services.refreshLeaderboard(); return; }
     if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); return; }
     if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); return; }
     if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); return; }
@@ -390,22 +398,19 @@ async function bootstrap(): Promise<void> {
       modal = 'none';
       if (wasRecipes && resumeAfterModal && engine.phase === 'paused') {
         resumeAfterModal = false;
-        engine.phase = 'playing';
+        transitions.resume(true);
       }
       return;
     }
     if (action === 'pause') {
-      engine.phase = engine.phase === 'playing' ? 'paused' : 'playing';
-      if (engine.phase === 'paused') {
+      if (engine.phase === 'playing') {
+        engine.phase = 'paused';
         resetGameplayInput();
         checkpointPersist(true);
-        runPendingCloudPull();
-        services?.syncAll(save);
-        services?.submitScores(save);
       }
       return;
     }
-    if (action === 'resume') { engine.phase = 'playing'; return; }
+    if (action === 'resume') { transitions.resume(); return; }
     if (action === 'home') {
       if (engine.phase === 'gameover') {
         persist(true, 'gameover');
@@ -482,6 +487,15 @@ async function bootstrap(): Promise<void> {
     const point = logicalPoint(event);
     const pid = event.pointerId;
     if (pid === armoryPointerId || pid === dragPointerId || pid === steerPointerId) return;
+
+    if (transitions.busy) {
+      if (transitions.ready && steerPointerId === null) {
+        steerPointerId = pid;
+        engine.beginTouchJoystick(point.x, point.y);
+        safeCapture(pid);
+      }
+      return;
+    }
 
     // 1. Armory modal drag (single pointer inside modal)
     if (modal === 'armory' && armoryPointerId === null && ui.beginArmoryDrag(engine, point.x, point.y)) {
@@ -632,7 +646,7 @@ async function bootstrap(): Promise<void> {
   }
   window.addEventListener('keydown', (event) => {
     sound.unlock();
-    if (labSuspended || !bootComplete) return;
+    if (labSuspended || !bootComplete || transitions.busy) return;
     keys.add(event.key.toLowerCase());
     if (event.key === ' ') { event.preventDefault(); engine.activateBoost(); }
     if (event.key === 'Escape' && modal !== 'none') { void handleAction('close_modal'); }
@@ -646,10 +660,14 @@ async function bootstrap(): Promise<void> {
     if (document.hidden) {
       sound.suspend('hidden');
       resetGameplayInput();
-      if (engine.phase === 'playing') engine.phase = 'paused';
+      transitions.hide();
       checkpointPersist(true);
+      runPendingCloudPull();
+      services?.syncAll(save);
+      services?.submitScores(save);
       services?.flushPendingSteps();
     } else {
+      transitions.show();
       sound.resume('hidden');
     }
   });
@@ -699,7 +717,7 @@ async function bootstrap(): Promise<void> {
         onClose: (): void => {
           labSuspended = false;
           sound.setMuted(soundMutedBeforeLab);
-          last = performance.now();
+          transitions.show();
         },
       };
       void import('../../dev/DevVfxLab').then(({ mountDevLabFab }) => mountDevLabFab(labHooks));
@@ -711,20 +729,17 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  let last = performance.now();
+  let sceneTime = 0;
   const loop = (now: number): void => {
     if (labSuspended) {
-      last = now;
       requestAnimationFrame(loop);
       return;
     }
-    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
-    last = now;
+    const dt = transitions.advance(now);
 
     if (!bootComplete) {
       const prog = spriteRegistry.getProgress();
-      const timedOut = now - bootStartMs > 3500;
-      if ((prog.ready && now - bootStartMs > 280) || timedOut) {
+      if (prog.ready && now - bootStartMs > 280) {
         bootComplete = true;
       } else {
         ui.renderLoading(engine.viewWidth, engine.viewHeight, prog.ratio);
@@ -739,7 +754,7 @@ async function bootstrap(): Promise<void> {
     }
     const x = (keys.has('d') || keys.has('arrowright') ? 1 : 0) - (keys.has('a') || keys.has('arrowleft') ? 1 : 0);
     const y = (keys.has('s') || keys.has('arrowdown') ? 1 : 0) - (keys.has('w') || keys.has('arrowup') ? 1 : 0);
-    if (engine.phase === 'playing' && (x !== 0 || y !== 0)) {
+    if (!transitions.busy && engine.phase === 'playing' && (x !== 0 || y !== 0)) {
       keyboardSteering = true;
       if (engine.controlMode !== 'manual') engine.setControlMode('manual');
       const len = Math.hypot(x, y) || 1;
@@ -754,22 +769,22 @@ async function bootstrap(): Promise<void> {
           : null,
       });
     }
-    if (engine.phase === 'title') {
-      engine.updateTitle(dt);
-    } else {
-      engine.update(dt);
+    if (engine.phase !== 'paused' && !transitions.busy) {
+      sceneTime += dt;
+      if (engine.phase === 'title') engine.updateTitle(dt);
+      else engine.update(dt);
     }
     flushCombat();
     sound.updateBgm(engine);
     if (import.meta.env.DEV) {
       document.body.classList.toggle('titan-modal-open', modal !== 'none');
     }
-    renderer.render(engine, now / 1000);
-    ui.render(engine, save, modal, toast, sound.isMuted);
+    renderer.render(engine, sceneTime);
+    ui.render(engine, save, modal, toast, sound.isMuted, transitions.frame);
     requestAnimationFrame(loop);
   };
   sdk.platform.signalGameReady();
-  requestAnimationFrame(loop);
+  handoff(loop);
 }
 
 void bootstrap();

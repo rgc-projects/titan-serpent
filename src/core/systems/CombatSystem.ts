@@ -1,3 +1,4 @@
+import type { ActiveRunSnapshot } from '../save';
 import { SeededRng, type TypedEventBus } from '@rgc/game-kit/core';
 import {
   BIO_ENERGY_BONUS,
@@ -655,6 +656,29 @@ export class CombatSystem {
       });
     }
     return created;
+  }
+
+  captureOrbitals() {
+    return {
+      orbitalCooldownTimer: this.orbitalCooldownTimer, orbitalBarrageTimer: this.orbitalBarrageTimer,
+      bossOrbitalHoldTimer: this.bossOrbitalHoldTimer, nextOrbitalSalvoId: this.nextOrbitalSalvoId,
+      hasSeenSingleOrbital: this.hasSeenSingleOrbital, hasSeenOrbitalBarrage: this.hasSeenOrbitalBarrage,
+      orbitalStrikes: this.orbitalStrikes.map(s => ({ ...s })),
+    };
+  }
+
+  restoreOrbitals(run: ActiveRunSnapshot): void {
+    this.orbitalCooldownTimer = run.orbitalCooldownTimer ?? this.orbitalCooldownTimer;
+    this.orbitalBarrageTimer = run.orbitalBarrageTimer ?? this.orbitalBarrageTimer;
+    this.bossOrbitalHoldTimer = run.bossOrbitalHoldTimer ?? 0;
+    this.hasSeenSingleOrbital = !!run.hasSeenSingleOrbital;
+    this.hasSeenOrbitalBarrage = !!run.hasSeenOrbitalBarrage;
+    this.nextOrbitalSalvoId = run.nextOrbitalSalvoId ?? 1;
+    this.orbitalStrikes = (run.orbitalStrikes ?? []).map(s => ({ ...s }));
+    for (const s of this.orbitalStrikes) {
+      this.nextOrbitalSalvoId = Math.max(this.nextOrbitalSalvoId, s.salvoId + 1);
+      this.nextGameplayId = Math.max(this.nextGameplayId, s.id + 1);
+    }
   }
 
   private updateOrbitalStrikes(dt: number, serpent: SerpentSystem, allowAutoOrbital: boolean): void {
