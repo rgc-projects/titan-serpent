@@ -296,7 +296,7 @@ async function bootstrap(): Promise<void> {
     const battleResult = battleAction(action, modal);
     if (battleResult !== false) return battleResult;
     if (action === 'open_armory' || action.startsWith('theme_step:') || action === 'exit_new_run_prep'
-      || (action === 'close_modal' && (modal === 'armory' || modal === 'confirm_expand' || modal === 'confirm_vanguard_new_run'))) {
+      || (action === 'close_modal' && (modal === 'armory' || modal === 'confirm_vanguard_new_run'))) {
       return armoryAction(action);
     }
     if (action === 'open_difficulty') { modal = 'difficulty'; return; }

@@ -50,7 +50,15 @@ export function canClaim(b: Bounties, i: number): boolean {
   return b.claimed[i] === 0 && b.progress[i] >= BOUNTIES[i].target;
 }
 
-export function claimBounty(save: GameSaveV2, i: number, date: string, double: boolean): number {
+export function remainingBountyCoins(b: Bounties): number {
+  let total = 0;
+  for (let i = 0; i < BOUNTIES.length; i++) {
+    if (b.claimed[i] === 0) total += BOUNTIES[i].coins;
+  }
+  return total;
+}
+
+export function claimBounty(save: GameSaveV2, i: number, date: string, double = false): number {
   const today = localDay();
   const b = dailyBounties(save, today);
   if (date !== b.date || date !== today || !canClaim(b, i)) return 0;
@@ -58,4 +66,20 @@ export function claimBounty(save: GameSaveV2, i: number, date: string, double: b
   const reward = BOUNTIES[i].coins * b.claimed[i];
   save.coins += reward;
   return reward;
+}
+
+/** Watch 1 rewarded ad to claim all remaining daily bounties at once (no double-claim exploit). */
+export function claimAllBountiesWithAd(save: GameSaveV2, date: string): number {
+  const today = localDay();
+  const b = dailyBounties(save, today);
+  if (date !== b.date || date !== today) return 0;
+  let total = 0;
+  for (let i = 0; i < BOUNTIES.length; i++) {
+    if (b.claimed[i] !== 0) continue;
+    b.progress[i] = BOUNTIES[i].target;
+    b.claimed[i] = 1;
+    total += BOUNTIES[i].coins;
+  }
+  if (total > 0) save.coins += total;
+  return total;
 }

@@ -60,6 +60,8 @@ export interface RunOptions {
 const MIN_DROP_COOLDOWN = 2.2;
 const DRAG_SCALE = 0.18;
 
+const VANGUARD_COLORS = new Set<string>(['red', 'yellow', 'blue', 'green', 'shield']);
+
 export class GameEngine {
   readonly events = new TypedEventBus<CoreEventMap>();
   readonly stepper = new FixedStepAccumulator(1 / 60);
@@ -667,7 +669,13 @@ export class GameEngine {
     }
     if (this.vanguardActive) {
       this.rewardDrops.commit({ id: 'vanguard', source: 'vanguard', committed: false,
-        cores: [{ color: 'red', tier: 2 }, { color: 'yellow', tier: 2 }] });
+        cores: [
+          { color: 'red', tier: 2 },
+          { color: 'yellow', tier: 2 },
+          { color: 'blue', tier: 2 },
+          { color: 'green', tier: 2 },
+          { color: 'shield', tier: 2 },
+        ] });
     }
     if (this.tech.starter) {
       this.rewardDrops.commit({ id: 'starter', source: 'starter', cores: [{ color: 'blue', tier: 1 }], committed: false });
@@ -1340,8 +1348,8 @@ export class GameEngine {
       doubleCoinsClaimed: this.doubleCoinsClaimed,
       vanguardActive: this.vanguardActive,
       vanguardOverdriveTimer: this.vanguardOverdriveTimer,
-      vanguardDrops: this.airdrops.flatMap(d => d.source === 'vanguard' && (d.color === 'red' || d.color === 'yellow')
-        ? [{ color: d.color, tier: 2 as const, ttl: d.ttl }] : []),
+      vanguardDrops: this.airdrops.flatMap(d => d.source === 'vanguard' && VANGUARD_COLORS.has(d.color)
+        ? [{ color: d.color as import('./types').VanguardDropColor, tier: 2 as const, ttl: d.ttl }] : []),
       tacticalAirdropSectors: [...this.tacticalAirdropSectors],
       tacticalDrops: this.airdrops.filter(d => d.tacticalSector !== undefined).map(d => ({
         color: d.color, ttl: d.ttl, sector: d.tacticalSector!,

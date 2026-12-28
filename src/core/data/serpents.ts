@@ -53,7 +53,7 @@ export const SERPENTS = {
     purple: { name: '攻城重激光', shortLabel: '激光' },
   },
   cyber: {
-    ...base, unlockCoins: 3600, unlockAdsRequired: 3, name: '量子灵蛇', role: '高速破盾', breath: 'emp' as const,
+    ...base, unlockCoins: 3600, unlockAdsRequired: 1, name: '量子灵蛇', role: '高速破盾', breath: 'emp' as const,
     headHpMult: 0.92, speedMult: 1.10, turnRateMult: 1.10, boostCooldownDelta: -2,
     red: { name: '离子追踪微导', shortLabel: '微导', mutated: true, cooldownMult: 0.86, slowSeconds: 1.2 },
     yellow: { name: '磁轨电弧炮', shortLabel: '磁轨', mutated: true, speedMult: 1.25, arcEvery: 4, arcRange: 135, arcRatio: 0.45 },
@@ -64,7 +64,7 @@ export const SERPENTS = {
     purple: { name: '量子折射镜', shortLabel: '折射', mutated: true, extraPierce: 1, shieldMult: 1.35 },
   },
   alien: {
-    ...base, unlockCoins: 6800, unlockAdsRequired: 5, name: '星核利维坦', role: '续航长蛇', breath: 'acid' as const,
+    ...base, unlockCoins: 6800, unlockAdsRequired: 1, name: '星核利维坦', role: '续航长蛇', breath: 'acid' as const,
     weaponDmgMult: 0.94, poiOrBossHealRatio: 0.10,
     red: { name: '爆裂噬虫巢', shortLabel: '噬虫', mutated: true, vulnerableSeconds: 2.2, leechHeal: 4 },
     yellow: { name: '毒针连射腺', shortLabel: '毒针' },

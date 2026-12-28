@@ -798,7 +798,7 @@ export class ArmoryHangarRenderer {
       const labelMaxW = skinBtnW - Math.round(36 * s);
       ctx.fillStyle = isSelected ? '#ffffff' : unlocked ? '#cbd5e1' : '#94a3b8';
       ctx.font = `900 ${Math.round(11.2 * s)}px system-ui, sans-serif`;
-      const txt = unlocked ? sk.name : host.adsAvailable ? `${sk.name} 🔒${ads}/${SERPENTS[sk.id].unlockAdsRequired}` : `${sk.name} 🔒`;
+      const txt = unlocked ? sk.name : `${sk.name} 🔒`;
       ctx.fillText(txt, labelX, skinBarY + skinBarH * 0.64, labelMaxW);
 
       host.hitRects.push({ id: `armory:skin:${sk.id}`, x: sx, y: skinBarY, w: skinBtnW, h: skinBarH });
@@ -1350,7 +1350,7 @@ export class ArmoryHangarRenderer {
     const full = a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
     const refund = getCoreSellValue(selected.color, selected.tier);
     const armed = host.sale?.slot === selected && Date.now() < host.sale.until;
-    host.drawConsoleKey('armory:roll', '抽取星核', a.freeRolls ? `免费 ×${a.freeRolls}` : `◉ ${CORE_ROLL_COST} 金币`,
+    host.drawConsoleKey('armory:roll', '抽取星核', `◉ ${CORE_ROLL_COST} 金币`,
       'gold', deckX, holoCardY, mainW, holoCardH, s, nowSec, true);
     let keyX = deckX + mainW + gap;
     if (host.adsAvailable) {
@@ -1361,7 +1361,7 @@ export class ArmoryHangarRenderer {
       keyX += keyW + gap;
     }
     host.drawConsoleKey(full ? null : 'armory:expand', full ? '扩编已满' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
-      full ? `上限 ${a.unlockedSlots} 节` : armory.nextExpandPackCost + (host.adsAvailable ? '/广告' : ' 金币'),
+      full ? `上限 ${a.unlockedSlots} 节` : `◉ ${armory.nextExpandPackCost} 金币`,
       'steel', keyX, holoCardY, keyW, holoCardH, s, nowSec);
     host.drawConsoleKey(`armory:sell:${host.armorySlot}`, armed ? `确认卖出 ★${selected.tier}?` : `卖出第 ${host.armorySlot + 1} 节`,
       armed ? `再点回收 +${refund}` : `+${refund} 金币`, armed ? 'armed' : 'red',

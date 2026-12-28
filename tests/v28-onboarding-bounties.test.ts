@@ -138,7 +138,7 @@ describe('daily bounties', () => {
     const { save, action, persist } = lobby(false);
     await action('bounty:base:0', 'bounties');
     save.bounties.progress[0] = 40;
-    await action('bounty:double:0', 'bounties');
+    await action('bounty:claim_all_ad', 'bounties');
     await action('bounty:base:0', 'bounties');
     await action('bounty:base:0', 'bounties');
     expect(showRewarded).not.toHaveBeenCalled();
@@ -147,43 +147,46 @@ describe('daily bounties', () => {
     expect(persist).toHaveBeenCalledOnce();
   });
 
-  it('requires completed playback and serializes ad and normal claims', async () => {
+  it('claims all remaining daily bounties via 1 rewarded ad and serializes concurrent taps', async () => {
     const { save, action, persist, cue } = lobby();
-    save.bounties.progress[1] = 4;
+    // Already claimed bounty 0 for free; 1 & 2 still have 0 progress
+    save.bounties.progress[0] = 40;
+    await action('bounty:base:0', 'bounties');
+    expect(save.coins).toBe(200);
+
     showRewarded.mockRejectedValueOnce(new Error()).mockResolvedValueOnce({ rewarded: false }).mockResolvedValueOnce({ rewarded: true });
-    await action('bounty:double:1', 'bounties');
-    await action('bounty:double:1', 'bounties');
-    expect(save.coins).toBe(0);
-    expect(persist).not.toHaveBeenCalled();
-    await Promise.all([action('bounty:double:1', 'bounties'), action('bounty:base:1', 'bounties'), action('bounty:double:1', 'bounties')]);
-    await action('bounty:base:1', 'bounties');
+    await action('bounty:claim_all_ad', 'bounties');
+    await action('bounty:claim_all_ad', 'bounties');
+    expect(save.coins).toBe(200);
+
+    await Promise.all([action('bounty:claim_all_ad', 'bounties'), action('bounty:claim_all_ad', 'bounties')]);
+    await action('bounty:claim_all_ad', 'bounties'); // already all claimed -> no-op
     expect(showRewarded).toHaveBeenCalledWith('daily_bounty');
     expect(showRewarded).toHaveBeenCalledTimes(3);
-    expect(save.coins).toBe(480);
-    expect(save.bounties.claimed[1]).toBe(2);
-    expect(persist).toHaveBeenCalledOnce();
-    expect(cue).toHaveBeenCalledOnce();
+    expect(save.coins).toBe(200 + 240 + 320);
+    expect(save.bounties.claimed).toEqual([1, 1, 1]);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(cue).toHaveBeenCalledTimes(2);
   });
 
-  it('rechecks a replacement cloud save and the date after the ad', async () => {
+  it('rechecks a replacement cloud save and the date after the claim-all ad', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 28));
     const { save, state, action, persist } = lobby();
-    save.bounties.progress[2] = 1;
     showRewarded.mockImplementationOnce(async () => {
       state.save = migrateGameSave(save);
-      state.save.bounties.claimed[2] = 1;
+      state.save.bounties.claimed = [1, 1, 1];
       return { rewarded: true };
     }).mockImplementationOnce(async () => {
       vi.setSystemTime(new Date(2026, 11, 29));
-      dailyBounties(state.save).progress[2] = 1;
+      dailyBounties(state.save);
       return { rewarded: true };
     });
-    await action('bounty:double:2', 'bounties');
+    await action('bounty:claim_all_ad', 'bounties');
     state.save = save;
-    await action('bounty:double:2', 'bounties');
+    await action('bounty:claim_all_ad', 'bounties');
     expect(save.coins).toBe(0);
-    expect(save.bounties.claimed[2]).toBe(0);
+    expect(save.bounties.claimed).toEqual([0, 0, 0]);
     expect(persist).not.toHaveBeenCalled();
   });
 });
@@ -206,7 +209,7 @@ it.each([[748, 1620], [1680, 920]])('separates lobby and bounty targets at %i ×
     if (r !== b) expect(r.y + r.h <= b.y || r.y >= b.y + b.h || r.x >= b.x + b.w || r.x + r.w <= b.x).toBe(true);
   }
   ui.render(engine, save, 'bounties');
-  expect(ui.hitRects.map(r => r.id)).toEqual(['close_modal', 'bounty:base:0', 'bounty:double:0']);
+  expect(ui.hitRects.map(r => r.id)).toEqual(['close_modal', 'bounty:base:0', 'bounty:claim_all_ad']);
   ui.adsAvailable = false;
   ui.render(engine, save, 'bounties');
   expect(ui.hitRects.map(r => r.id)).toEqual(['close_modal', 'bounty:base:0']);

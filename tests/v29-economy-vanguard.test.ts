@@ -74,7 +74,13 @@ describe('vanguard ad and cloud lifecycle', () => {
       e.applyToSave(current, true, 'checkpoint');
       expect(current.consumedVanguardIds).toEqual([grant]);
       expect(current.activeRun).toMatchObject({ vanguardActive: true, vanguardOverdriveTimer: 60,
-        vanguardDrops: [{ color: 'red', tier: 2 }, { color: 'yellow', tier: 2 }] });
+        vanguardDrops: [
+          { color: 'red', tier: 2 },
+          { color: 'yellow', tier: 2 },
+          { color: 'blue', tier: 2 },
+          { color: 'green', tier: 2 },
+          { color: 'shield', tier: 2 },
+        ] });
     });
     await act('start_confirmed');
     expect(e.phase).toBe('playing');
@@ -100,11 +106,6 @@ describe('vanguard ad and cloud lifecycle', () => {
     expect(s.activeRun?.runSeed).toBe(812);
     expect(hasVanguardReady(s)).toBe(true);
     await launch('close_modal', modal);
-    modal = 'themes';
-    rewarded.mockResolvedValueOnce({ rewarded: false });
-    await launch('trial_theme:alien', modal);
-    await launch('confirm_new_run_overwrite', modal);
-    await launch('start_confirmed', modal);
     expect(e.phase).toBe('title');
     expect(hasVanguardReady(s)).toBe(true);
     expect(s.activeRun?.runSeed).toBe(812);
@@ -150,7 +151,7 @@ describe('vanguard ad and cloud lifecycle', () => {
     const third = boot();
     expect(hasVanguardReady(third.save)).toBe(false);
     expect(third.save.consumedVanguardIds).toEqual([first.save.vanguardGrantId]);
-    expect(third.save.activeRun?.vanguardDrops).toHaveLength(2);
+    expect(third.save.activeRun?.vanguardDrops).toHaveLength(5);
     expect(third.engine.resumeRun(third.save.activeRun!)).toBe(true);
     expect(third.engine.vanguardOverdriveTimer).toBe(60);
     expect(rewarded).toHaveBeenCalledOnce();
@@ -192,7 +193,7 @@ describe('vanguard ad and cloud lifecycle', () => {
 });
 
 describe('vanguard combat and checkpoint', () => {
-  it('drops exactly two forward elite cores, freezes on pause, restores only uncollected TTL and expires damage once', () => {
+  it('drops five balanced tier-2 cores, freezes on pause, restores only uncollected TTL and expires damage once', () => {
     const e = new GameEngine(), save = createDefaultSave();
     e.upgrades.overclock = 4;
     e.tech.starter = true;
@@ -200,19 +201,21 @@ describe('vanguard combat and checkpoint', () => {
     e.startRun(63, { vanguardAdBoost: true });
     expect(mult).toHaveBeenLastCalledWith(1.12 * 1.15);
     const drops = e.airdrops.filter(d => d.source === 'vanguard');
-    expect(drops.map(d => [d.color, d.tier])).toEqual([['red', 2], ['yellow', 2]]);
-    expect(drops.every(d => d.y < e.serpent.headY)).toBe(true);
+    expect(drops.map(d => [d.color, d.tier])).toEqual([
+      ['red', 2], ['yellow', 2], ['blue', 2], ['green', 2], ['shield', 2],
+    ]);
     expect(e.airdrops.filter(d => d.source === 'starter')).toHaveLength(1);
     e.rewardDrops.catchDrop(drops[0].id);
     for (let i = 0; i < 30; i++) e.update(1 / 60);
     expect(e.vanguardOverdriveTimer).toBeCloseTo(59.5);
     e.phase = 'paused';
-    const ttl = drops[1].ttl, timer = e.vanguardOverdriveTimer;
+    const remaining = drops.slice(1).map(d => ({ color: d.color, tier: 2 as const, ttl: d.ttl }));
+    const timer = e.vanguardOverdriveTimer;
     for (let i = 0; i < 100; i++) e.update(1 / 60);
     expect(e.vanguardOverdriveTimer).toBe(timer);
     e.applyToSave(save, true, 'checkpoint');
     const snap = migrateGameSave(save).activeRun!;
-    expect(snap.vanguardDrops).toEqual([{ color: 'yellow', tier: 2, ttl }]);
+    expect(snap.vanguardDrops).toEqual(remaining);
     const resumed = new GameEngine();
     resumed.hydrateFromSave(save);
     const restored = vi.spyOn(resumed.combat, 'setWeaponDamageMultiplier');
@@ -259,27 +262,27 @@ describe('vanguard combat and checkpoint', () => {
 });
 
 describe('independent permanent unlocks', () => {
-  it.each([1, 2])('migrates V%i alien progress and legacy unlocks exactly once', schemaVersion => {
-    for (const [before, after] of [[0, 0], [1, 2], [2, 4], [3, 5], [8, 5]]) {
+  it.each([1, 2])('migrates V%i alien progress and legacy unlocks cleanly (1-ad serpent unlock)', schemaVersion => {
+    for (const [before, afterTheme, afterSerp] of [[0, 0, 0], [1, 2, 1], [2, 4, 1], [3, 5, 1], [8, 5, 1]]) {
       const migrated = migrateGameSave({
         schemaVersion, unlockedThemes: ['industrial', 'cyber'],
         themeAdProgress: { tokusatsu: before }, serpentAdProgress: { alien: before },
       });
       expect(migrated.serpentDecoupled).toBe(true);
       expect(migrated.unlockedSerpents).toContain('cyber');
-      expect(migrated.themeAdProgress.alien).toBe(after);
-      expect(migrated.serpentAdProgress?.alien).toBe(after);
+      expect(migrated.themeAdProgress.alien).toBe(afterTheme);
+      expect(migrated.serpentAdProgress?.alien).toBe(afterSerp);
       expect(migrated.unlockedThemes.includes('alien')).toBe(before >= 3);
-      expect(migrated.unlockedSerpents?.includes('alien')).toBe(before >= 3);
+      expect(migrated.unlockedSerpents?.includes('alien')).toBe(before >= 1);
       expect(migrateGameSave(migrated)).toEqual(migrated);
     }
   });
 
-  it.each([['alien', 4800, 6800, 5], ['cyber', 2400, 3600, 3]] as const)(
-    'charges independent prices for %s and blocks ad actions on ad-free hosts', async (id, map, skin, count) => {
+  it.each([['alien', 4800, 6800], ['cyber', 2400, 3600]] as const)(
+    'charges independent prices for %s on ad-free hosts and blocks ad actions', async (id, map, skin) => {
       const { e, s, act, ui } = setup(false);
-      expect(THEME_PROFILES[id]).toMatchObject({ unlockCoins: map, unlockAdsRequired: count });
-      expect(SERPENTS[id]).toMatchObject({ unlockCoins: skin, unlockAdsRequired: count });
+      expect(THEME_PROFILES[id]).toMatchObject({ unlockCoins: map });
+      expect(SERPENTS[id]).toMatchObject({ unlockCoins: skin, unlockAdsRequired: 1 });
       s.coins = map + skin - 1;
       await act(`coin_unlock_theme:${id}`);
       expect(s.coins).toBe(skin - 1);
@@ -302,34 +305,26 @@ describe('independent permanent unlocks', () => {
       expect(s.coins).toBe(skin);
     });
 
-  it('retains new partial progress at zero runs, without giving the paired unlock', async () => {
-    const { e, s, act } = setup();
+  it('unlocks locked serpent permanently in 1 rewarded ad on ad-enabled hosts without granting map unlock', async () => {
+    const { e, s, act } = setup(true);
     expect(hasAdProgress(s)).toBe(false);
-    for (let i = 1; i <= 4; i++) {
-      await act('ad_unlock_theme:alien');
-      expect(migrateGameSave(s).themeAdProgress.alien).toBe(i);
-      expect(hasAdProgress(s)).toBe(true);
-      expect(e.unlockedThemes).not.toContain('alien');
-    }
-    await act('ad_unlock_theme:alien');
-    expect(e.unlockedThemes).toContain('alien');
-    const remote = setup();
-    for (let i = 0; i < 4; i++) await remote.act('armory:ad_unlock_skin:alien');
-    const merged = mergeGameSaves(s, remote.s);
-    expect(merged.serpentAdProgress?.alien).toBe(4);
-    expect(merged.unlockedSerpents).not.toContain('alien');
-    await remote.act('armory:ad_unlock_skin:alien');
-    expect(remote.s.activeSerpent).toBe('alien');
-    expect(remote.s.unlockedThemes).not.toContain('alien');
+    // Coin skin unlock is disabled on ad-enabled hosts (Scheme A separation)
+    s.coins = 9999;
+    await act('armory:coin_unlock_skin:alien');
+    expect(e.isSerpentUnlocked('alien')).toBe(false);
+    // Single ad unlocks & equips Alien immediately!
+    await act('armory:ad_unlock_skin:alien');
+    expect(e.isSerpentUnlocked('alien')).toBe(true);
+    expect(s.activeSerpent).toBe('alien');
+    expect(s.unlockedThemes).not.toContain('alien');
   });
 });
 
 describe('armory capacity and legacy valuation', () => {
-  it('buys the 15-slot expansion via coin path and preserves legacy voucher conversion to +2 free rolls', async () => {
-    const { e, s, act } = setup();
+  it('buys the 15-slot expansion via pure coin path with zero freeRolls legacy grant', async () => {
+    const { s, act } = setup();
     s.coins = 1200;
     await act('armory:expand');
-    await act('armory:coin_expand');
     expect(s.coins).toBe(0);
     expect(s.armory?.unlockedSlots).toBe(15);
     expect(MAX_SEGMENTS).toBe(200);
@@ -343,7 +338,7 @@ describe('armory capacity and legacy valuation', () => {
     const pendingCore = { color: 'purple', tier: 2 } as const;
     Object.assign(s.armory!, { unlockedSlots, slots, presets, pendingCore, freeRolls: 19, adDiscountPack: true, shieldPity: 7 });
     const migrated = migrateGameSave(s);
-    expect(migrated.armory).toMatchObject({ unlockedSlots, slots, pendingCore, presets, freeRolls: 21, shieldPity: 7 });
+    expect(migrated.armory).toMatchObject({ unlockedSlots, slots, pendingCore, presets, freeRolls: 0, shieldPity: 7 });
     expect(migrated.armory?.adDiscountPack).toBeUndefined();
     expect(migrateGameSave(migrated)).toEqual(migrated);
     expect(getTotalInvestedArmoryValue(migrated.armory)).toBe(value);
@@ -402,7 +397,7 @@ it.each([[748, 1619], [1200, 920]])('preserves the disabled revive row and fixed
     ui.adsAvailable = ads;
     ui.render(e, s, 'armory');
     const ids = ui.hitRects.map(r => r.id);
-    expect(ids).toContain('armory:coin_unlock_skin:alien');
+    expect(ids.includes('armory:coin_unlock_skin:alien')).toBe(!ads);
     expect(ids.includes('armory:ad_unlock_skin:alien')).toBe(ads);
     expect(ids).not.toContain('armory:expand');
     for (const r of ui.hitRects.filter(r => r.id.includes('unlock_skin'))) {

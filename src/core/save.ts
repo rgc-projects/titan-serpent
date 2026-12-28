@@ -331,9 +331,10 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
     }
   }
   const vanguardDrops: VanguardDropSnapshot[] = [];
+  const validVanguard = new Set<string>(['red', 'yellow', 'blue', 'green', 'shield']);
   if (r.vanguardActive === true && Array.isArray(r.vanguardDrops)) {
     for (const d of r.vanguardDrops) {
-      if ((d?.color !== 'red' && d?.color !== 'yellow') || d.tier !== 2 || vanguardDrops.some(v => v.color === d.color)) continue;
+      if (!validVanguard.has(d?.color) || d.tier !== 2 || vanguardDrops.some(v => v.color === d.color)) continue;
       const ttl = bounded(d.ttl, REWARD_LIFETIME);
       if (ttl) vanguardDrops.push({ color: d.color, tier: 2, ttl });
     }

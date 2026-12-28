@@ -121,16 +121,21 @@ describe('extraction and battle rewards', () => {
     expect(engine.bannerText.includes('凯旋撤离')).toBe(tier === 'easy' || tier === 'normal');
   });
 
-  it('drops one rare forward escort only after a completed paused ad, once per sector across reloads', async () => {
-    const { engine, save, action } = battle();
+  it('keeps pause overlay clean without tactical_airdrop ad button while preserving engine tactical drop API', () => {
+    const { engine, save } = battle();
     expect(engine.claimTacticalAirdrop()).toBe(false);
     engine.phase = 'paused';
-    showRewarded.mockResolvedValueOnce({ rewarded: false }).mockResolvedValueOnce({ rewarded: true });
-    await action('tactical_airdrop', 'none');
-    expect(engine.canTacticalAirdrop).toBe(true);
-    await Promise.all([action('tactical_airdrop', 'none'), action('tactical_airdrop', 'none')]);
-    expect(showRewarded).toHaveBeenCalledTimes(2);
-    expect(showRewarded).toHaveBeenCalledWith('tactical_airdrop');
+    const noop = () => {};
+    const gradient = () => ({ addColorStop: noop });
+    const ui = new CanvasUiRenderer(new Proxy({
+      canvas: { width: 748, height: 1620 }, measureText: (s: string) => ({ width: s.length * 14 }),
+      createLinearGradient: gradient, createRadialGradient: gradient,
+    }, { get: (o, k) => Reflect.get(o, k) ?? noop }) as unknown as CanvasRenderingContext2D);
+    ui.adsAvailable = true;
+    engine.setViewport(748, 1620, 390, 844);
+    ui.render(engine, save, 'none');
+    expect(ui.hitRects.map(r => r.id)).not.toContain('tactical_airdrop');
+    expect(engine.claimTacticalAirdrop()).toBe(true);
     expect(engine.phase).toBe('playing');
     const drops = engine.airdrops.filter(d => d.source === 'tactical');
     expect(drops).toHaveLength(1);
@@ -139,6 +144,7 @@ describe('extraction and battle rewards', () => {
     expect(['green', 'orange', 'purple']).toContain(drop.color);
     const { headX, headY, headAngle } = engine.serpent;
     expect((drop.x - headX) * Math.cos(headAngle) + (drop.y - headY) * Math.sin(headAngle)).toBeGreaterThan(0);
+    engine.applyToSave(save, true, 'checkpoint');
     const restored = migrateGameSave(save);
     expect(restored.activeRun?.tacticalAirdropSectors).toEqual([0]);
     const next = new GameEngine();
@@ -305,7 +311,8 @@ it.each([[748, 1625], [1200, 920]])('isolates HUD, pause, confirm and settlement
   expect(draw()).toContain('cycle_zoom');
   expect(draw()).not.toContain('tactical_airdrop');
   engine.phase = 'paused';
-  expect(draw()).toEqual(expect.arrayContaining(['home', 'request_restart', 'request_extract', 'tactical_airdrop']));
+  expect(draw()).toEqual(expect.arrayContaining(['home', 'request_restart', 'request_extract']));
+  expect(draw()).not.toContain('tactical_airdrop');
   expect(draw('settings')).toEqual(expect.arrayContaining(['cycle_zoom', 'toggle_auto_zoom']));
   expect(draw('confirm_extract')).toEqual(['confirm_extract_now', 'close_modal']);
   engine.economy.addBonusLootCoins(3);

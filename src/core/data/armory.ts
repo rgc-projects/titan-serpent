@@ -165,11 +165,8 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
     slots: [],
     shieldPity: Number.isInteger(a.shieldPity) ? Math.max(0, Math.min(10, a.shieldPity!)) : 0,
     pendingCore: isValidSegmentSeed(a.pendingCore) ? { color: a.pendingCore.color, tier: a.pendingCore.tier } : null,
-    freeRolls: typeof a.freeRolls === 'number' && Number.isFinite(a.freeRolls) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(a.freeRolls))) : 0,
+    freeRolls: 0,
   };
-  if (a.adDiscountPack === true || typeof a.adDiscountSlot === 'number') {
-    state.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (state.freeRolls ?? 0) + 2);
-  }
   const slots = a.slots && validateArmorySlots(a.slots, state)
     ? a.slots
     : START_CHAIN;

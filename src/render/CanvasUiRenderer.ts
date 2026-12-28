@@ -1,6 +1,6 @@
 import type { TransitionFrame } from '../shells/transitions';
 import { domeStats } from '../core/systems/ShieldDomes';
-import { BOUNTIES, canClaim, dailyBounties } from '../core/data/bounties';
+import { BOUNTIES, canClaim, dailyBounties, remainingBountyCoins } from '../core/data/bounties';
 import { ACHIEVEMENTS } from '../core/data/achievements';
 import type { HonorsViewState } from '../shells/platformServices';
 import { getSerpentShortLabel, getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -18,7 +18,7 @@ import { findNextMerge } from '../core/systems/MergeResolver';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
 import { WORLD_HEIGHT } from '../core/types';
 import type { BossEntranceState, CoreColor, CoreTier, PrimaryColor, TechKey, ThemeId, UpgradeKey } from '../core/types';
-import { EXPAND_AD_LIMIT, ARMORY_NEW_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
+import { ARMORY_NEW_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
 import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
@@ -27,7 +27,7 @@ function zoomLabel(preset: CameraZoomPreset): string {
   return (preset === 'standard' ? '1.0' : CAMERA_ZOOMS[preset]) + '×';
 }
 
-export type UiModal = 'confirm_expand' | 'confirm_vanguard_new_run' | 'bounties' | 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
+export type UiModal = 'confirm_vanguard_new_run' | 'bounties' | 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -55,7 +55,7 @@ export type UiActionId =
   | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
   | `armory:save:${number}` | `armory:load:${number}`
   | 'open_armory' | 'quick_dock' | 'cycle_dock'
-  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:confirm_vanguard' | 'armory:exit_preview' | 'armory:coin_expand' | 'armory:ad_expand' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
+  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:confirm_vanguard' | 'armory:exit_preview' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
   | `armory:template:${ArmoryTemplate}` | `armory:slot:${number}` | `armory:swap:${number}:${number}` | `armory:assign:${number}:${CoreColor}` | `armory:sector:${StartSector}` | `armory:color:${CoreColor}`
   | 'open_themes'
   | 'open_upgrades'
@@ -63,7 +63,8 @@ export type UiActionId =
   | 'open_settings'
   | 'open_privacy'
   | 'open_bounties'
-  | `bounty:${'base' | 'double'}:${number}`
+  | `bounty:base:${number}`
+  | 'bounty:claim_all_ad'
   | 'open_honors'
   | 'honors_tab_board'
   | 'honors_tab_ach'
@@ -74,7 +75,7 @@ export type UiActionId =
   | 'cloud_sync_now'
   | 'close_modal'
   | 'cycle_zoom' | 'toggle_auto_zoom'
-  | 'request_extract' | 'confirm_extract_now' | 'tactical_airdrop'
+  | 'request_extract' | 'confirm_extract_now'
   | 'pause'
   | 'resume'
   | 'revive_ad'
@@ -98,8 +99,6 @@ export type UiActionId =
   | 'upgrade_tab:core'
   | 'upgrade_tab:tech'
   | `select_theme:${ThemeId}`
-  | `trial_theme:${ThemeId}`
-  | `ad_unlock_theme:${ThemeId}`
   | `coin_unlock_theme:${ThemeId}`
   | `buy_upgrade:${UpgradeKey}`
   | `buy_tech:${TechKey}`;
@@ -275,10 +274,10 @@ export class CanvasUiRenderer {
     if (modal !== 'none' || engine.phase === 'paused' || engine.phase === 'gameover') this.hitRects = [];
     if (transition?.kind !== 'ready' && modal === 'none' && (engine.phase === 'paused' || engine.phase === 'gameover')) this.drawStatusModal(engine, save, w, h);
     if (modal !== 'armory' || (this.sale && (Date.now() >= this.sale.until || this.sale.slot !== engine.armory.state.slots[this.armorySlot]))) this.sale = null;
-    if (modal === 'armory' || modal === 'confirm_expand') this.drawArmory(engine, save, w, h);
-    if (modal === 'confirm_expand' || modal === 'confirm_vanguard_new_run') {
+    if (modal === 'armory') this.drawArmory(engine, save, w, h);
+    if (modal === 'confirm_vanguard_new_run') {
       this.hitRects = [];
-      this.drawOffer(engine, save, w, h, modal === 'confirm_expand');
+      this.drawOffer(engine, save, w, h);
     }
     if (modal === 'themes') this.drawThemeModal(engine, save, w, h);
     if (modal === 'difficulty') this.drawDifficultyModal(engine, w, h);
@@ -715,19 +714,20 @@ export class CanvasUiRenderer {
   drawUnlock(engine: GameEngine, skin: ThemeId | null, x: number, y: number, w: number, h: number, s: number): void {
     const id = skin ?? engine.displayTheme;
     const profile = skin ? SERPENTS[id] : THEME_PROFILES[id];
-    const progress = (skin ? engine.serpentAdProgress : engine.themeAdProgress)[id];
-    const gap = 9 * s;
-    const bw = this.adsAvailable ? (w - gap) / 2 : w;
-    if (this.adsAvailable) this.drawConsoleKey(skin ? `armory:ad_unlock_skin:${id}` : `ad_unlock_theme:${id}`,
-      '▶ 看广告解锁', `已完成 ${progress}/${profile.unlockAdsRequired}`, 'purple', x, y, bw, h, s, engine.elapsedSec, true);
+    if (skin && this.adsAvailable) {
+      this.drawConsoleKey(`armory:ad_unlock_skin:${id}`, '▶ 看广告免费解锁', '观看 1 次广告永久可用',
+        'purple', x, y, w, h, s, engine.elapsedSec, true);
+      return;
+    }
     this.drawConsoleKey(skin ? `armory:coin_unlock_skin:${id}` : `coin_unlock_theme:${id}`,
-      `${profile.unlockCoins.toLocaleString('en-US')} 金币`, '立即解锁', 'gold', x + w - bw, y, bw, h, s, engine.elapsedSec, true);
+      `${profile.unlockCoins.toLocaleString('en-US')} 金币`, skin ? '立即解锁泰坦' : '立即解锁战场',
+      'gold', x, y, w, h, s, engine.elapsedSec, true);
   }
 
-  private drawOffer(engine: GameEngine, save: GameSaveV2, w: number, h: number, expand: boolean): void {
+  private drawOffer(engine: GameEngine, save: GameSaveV2, w: number, h: number): void {
     this.drawBackdrop(w, h);
     const ctx = this.ctx, s = this.titleScale(w, h);
-    const mw = Math.min(w - 32 * s, 382 * s), mh = (expand ? 232 : 200) * s;
+    const mw = Math.min(w - 32 * s, 382 * s), mh = 200 * s;
     const x = (w - mw) / 2, y = (h - mh) / 2;
     const left = x + 14 * s, bw = mw - 28 * s, half = (bw - 10 * s) / 2;
     ctx.save();
@@ -735,20 +735,13 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffdd89';
     ctx.font = `900 ${18 * s}px system-ui, sans-serif`;
-    ctx.fillText(expand ? '扩编至 15 节' : '先锋增援仅对新开一局生效', w / 2, y + 38 * s);
+    ctx.fillText('先锋增援仅对新开一局生效', w / 2, y + 38 * s);
     ctx.fillStyle = '#d5e9ff';
     ctx.font = `700 ${13 * s}px system-ui, sans-serif`;
-    ctx.fillText(expand ? `当前上限 ${engine.armory.state.unlockedSlots} 节  ·  持有 ${save.coins.toLocaleString('en-US')} 金币`
-      : `不会作用于当前保留的第 ${save.activeRun?.district} 区战局`, w / 2, y + 70 * s, bw);
+    ctx.fillText(`不会作用于当前保留的第 ${save.activeRun?.district} 区战局`, w / 2, y + 70 * s, bw);
     const by = y + 94 * s, t = engine.elapsedSec;
-    if (expand) {
-      if (this.adsAvailable) this.drawConsoleKey('armory:ad_expand', '▶ 看广告免费扩编', `已完成 ${engine.armory.state.expandAdProgress ?? 0}/${EXPAND_AD_LIMIT}`,
-        'purple', left, by, half, 62 * s, s, t);
-      this.drawConsoleKey('armory:coin_expand', `${engine.armory.nextExpandPackCost.toLocaleString('en-US')} 金币`, '立即扩编', 'gold',
-        this.adsAvailable ? left + bw - half : left, by, this.adsAvailable ? half : bw, 62 * s, s, t, true);
-    } else this.drawConsoleKey('armory:confirm_vanguard', '确认看广告领取', '', 'purple', left, by, half, 58 * s, s, t, true);
-    this.drawConsoleKey('close_modal', '取消', '', 'steel', expand ? left : left + bw - half, expand ? by + 74 * s : by,
-      expand ? bw : half, (expand ? 44 : 58) * s, s, t, true);
+    this.drawConsoleKey('armory:confirm_vanguard', '确认看广告领取', '', 'purple', left, by, half, 58 * s, s, t, true);
+    this.drawConsoleKey('close_modal', '取消', '', 'steel', left + bw - half, by, half, 58 * s, s, t, true);
     ctx.restore();
   }
 
@@ -1121,8 +1114,9 @@ export class CanvasUiRenderer {
     const themeAccent = engine.displayTheme === 'cyber' ? '#38bdf8' : engine.displayTheme === 'alien' ? '#4ade80' : '#fb923c';
     const mapLocked = !engine.unlockedThemes.includes(engine.displayTheme);
     const skinLocked = !engine.isSerpentUnlocked(engine.displaySerpent);
-    const lockInfo = (profile: { unlockCoins: number; unlockAdsRequired: number }, n: number) =>
-      (this.adsAvailable ? `广告 ${n}/${profile.unlockAdsRequired} 或 ` : '') + `${profile.unlockCoins.toLocaleString('en-US')} 金币`;
+    const mapLockInfo = (profile: { unlockCoins: number }) => `${profile.unlockCoins.toLocaleString('en-US')} 金币解锁`;
+    const skinLockInfo = (profile: { unlockCoins: number }) =>
+      this.adsAvailable ? '看 1 次广告永久解锁' : `${profile.unlockCoins.toLocaleString('en-US')} 金币解锁`;
     const activeRun = save.activeRun;
     if (!activeRun && this.titlePrepMode) this.titlePrepMode = false;
     const inResumeMode = Boolean(activeRun) && !this.titlePrepMode;
@@ -1367,7 +1361,7 @@ export class CanvasUiRenderer {
         ctx.fillStyle = '#ffdc8a';
         ctx.textAlign = 'center';
         ctx.font = `800 ${10.5 * s}px system-ui, sans-serif`;
-        ctx.fillText(lockInfo(themeProfile, engine.themeAdProgress[engine.displayTheme]), mapX + mapW / 2, ctrlY + ctrlH * 0.86, mapW - 70 * s);
+        ctx.fillText(mapLockInfo(themeProfile), mapX + mapW / 2, ctrlY + ctrlH * 0.86, mapW - 70 * s);
         ctx.restore();
       }
       this.hitRects.push({ id: 'theme_step:-1', x: mapX - 4, y: ctrlY - mArrowHitPadY, w: mArrowHitW, h: ctrlH + mArrowHitPadY * 2 });
@@ -1385,14 +1379,14 @@ export class CanvasUiRenderer {
         isHighDiff ? sm.accent : sm.accent + '55',
       );
       const diffIcon = activeSector >= 10 ? '☠' : activeSector >= 7 ? '⚠' : '●';
-      const diffTxt = mapLocked ? (this.adsAvailable ? '▶ 广告试玩' : '免费试玩') : `${diffIcon} ${sm.short} ▾`;
+      const diffTxt = `${diffIcon} ${sm.short} ▾`;
       ctx.font = `900 ${Math.round((portrait ? 11.8 : 12.2) * s)}px system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillStyle = isHighDiff ? sm.accent : '#e2e8f0';
       ctx.fillText(diffTxt, diffX + diffW / 2, ctrlY + ctrlH * 0.65, diffW - 10 * s);
       ctx.restore();
 
-      this.hitRects.push({ id: mapLocked ? `trial_theme:${engine.displayTheme}` : 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
+      this.hitRects.push({ id: 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
 
       // ==================== 5. PROMINENT HERO MONSTER SELECTOR CARD (LOWER COMMAND DECK) ====================
       const serpentBadge = {
@@ -1519,7 +1513,7 @@ export class CanvasUiRenderer {
         ctx.fillStyle = '#ffe09a';
         ctx.textAlign = 'left';
         ctx.font = `800 ${12 * s}px system-ui, sans-serif`;
-        ctx.fillText(lockInfo(SERPENTS[engine.displaySerpent], engine.serpentAdProgress[engine.displaySerpent]), txtLeft, dotY, txtMaxW);
+        ctx.fillText(skinLockInfo(SERPENTS[engine.displaySerpent]), txtLeft, dotY, txtMaxW);
       } else for (const tag of serpentBadge.tags) {
         const tw = ctx.measureText(tag.label).width;
         if (curTx + tw + 10 * s > innerRight + 4) break;
@@ -1618,7 +1612,7 @@ export class CanvasUiRenderer {
           ctx.fillText(ready ? '✓ 先锋增援已就绪' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
           ctx.font = `800 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
           ctx.fillStyle = ready ? '#fef08a' : '#fde047';
-          ctx.fillText(ready ? '下局生效 · 2★2+过载+20%金' : '看广告 · 2★2+过载+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 16 * s);
+          ctx.fillText(ready ? '下局生效 · +5核★2+20%金' : '看广告 · +5核★2+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 16 * s);
           ctx.restore();
           this.hitRects.push({ id: 'armory:vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
         }
@@ -3424,27 +3418,15 @@ export class CanvasUiRenderer {
         ctx.fillText(active ? '✓ 已装备' : '切换该战场', rx + rw / 2, btnY + btnH * 0.65, rw - 10 * s);
         this.hitRects.push({ id: `select_theme:${id}`, x: rx, y: btnY, w: rw, h: btnH + btnDepth });
       } else {
-        const bGap = Math.round(6 * s);
-        const btns: Array<{ id: UiActionId; lbl: string; t: string; b: string; l: string; r: string; tc: string }> = this.adsAvailable
-          ? [
-              { id: `trial_theme:${id}`, lbl: '试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
-              { id: `ad_unlock_theme:${id}`, lbl: `广告${engine.themeAdProgress[id]}/${p.unlockAdsRequired}`, t: '#a855f7', b: '#6d28d9', l: '#3b0764', r: 'rgba(233,213,255,0.65)', tc: '#ffffff' },
-              { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
-            ]
-          : [
-              { id: `trial_theme:${id}`, lbl: '免费试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
-              { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币解锁`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
-            ];
-        const bw = (rw - bGap * (btns.length - 1)) / btns.length;
-        btns.forEach((bt, bi) => {
-          const bx = rx + bi * (bw + bGap);
-          this.drawModernButton(bx, btnY, bw, btnH, Math.round(9 * s), btnDepth, bt.t, bt.b, bt.l, bt.r);
-          ctx.fillStyle = bt.tc;
-          ctx.font = `900 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.fillText(bt.lbl, bx + bw / 2, btnY + btnH * 0.65, bw - 6 * s);
-          this.hitRects.push({ id: bt.id, x: bx, y: btnY, w: bw, h: btnH + btnDepth });
-        });
+        this.drawModernButton(
+          rx, btnY, rw, btnH, Math.round(10 * s), btnDepth,
+          '#facc15', '#ca8a04', '#713f12', 'rgba(254, 249, 195, 0.75)',
+        );
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `900 ${Math.round(12.2 * s)}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(`${p.unlockCoins.toLocaleString('en-US')} 金币解锁战场`, rx + rw / 2, btnY + btnH * 0.65, rw - 10 * s);
+        this.hitRects.push({ id: `coin_unlock_theme:${id}`, x: rx, y: btnY, w: rw, h: btnH + btnDepth });
       }
     });
     ctx.restore();
@@ -3988,13 +3970,12 @@ export class CanvasUiRenderer {
     const reviveRow = this.adsAvailable && !isPaused && engine.runEndReason === 'defeat';
     const canRevive = reviveRow && !engine.reviveUsed;
     const offerExtract = isPaused && engine.canExtract;
-    const offerDrop = this.adsAvailable && engine.canTacticalAirdrop;
     const extraRow = compact ? 72 : 52;
     const mw = isPaused
       ? (compact ? w - 40 : Math.min(410, w - 32))
       : (compact ? w - 34 : Math.min(480, w - 30));
     const mh = isPaused
-      ? (compact ? 514 : 386) + (Number(offerDrop) + Number(offerExtract)) * extraRow
+      ? (compact ? 514 : 386) + Number(offerExtract) * extraRow
       : (compact ? 438 : 348) + (Number(canDouble) + Number(reviveRow)) * (compact ? 72 : 50);
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
@@ -4060,11 +4041,6 @@ export class CanvasUiRenderer {
 
       // Keep the optional ad and extraction separate from save-and-return.
       let utilY = resumeY + resumeH + (compact ? 18 : 14);
-      if (offerDrop) {
-        this.addButton('tactical_airdrop', x + pad, utilY, mw - pad * 2, extraRow - 12,
-          '▶ 看广告 · 战术空投 · 必得 ★2 核心（本星区 1/1）', '#7c3aed', '#4c1d95', '#fef08a', fs);
-        utilY += extraRow;
-      }
       if (offerExtract) {
         this.addButton('request_extract', x + pad, utilY, mw - pad * 2, extraRow - 12,
           '✦ 凯旋撤离 · 立即结算', '#0e7490', '#115e59', '#fde68a', fs + 1);
@@ -4334,11 +4310,14 @@ export class CanvasUiRenderer {
     this.drawBackdrop(w, h);
     const ctx = this.ctx;
     const b = save.bounties;
+    const rem = remainingBountyCoins(b);
+    const showAdAll = this.adsAvailable;
     const mw = Math.min(w - 40, 660);
-    const mh = Math.min(h - 48, 666);
+    const mh = Math.min(h - 48, showAdAll ? 748 : 666);
     const x = (w - mw) / 2, y = (h - mh) / 2;
     const left = x + 38, right = x + mw - 38;
-    const row = (mh - 108) / 3;
+    const footerH = showAdAll ? 94 : 0;
+    const row = (mh - 108 - footerH) / 3;
     this.drawMattePill(x, y, mw, mh, 24, '#0a1526', '#46d6cf');
     ctx.textAlign = 'left';
     ctx.fillStyle = '#affff4';
@@ -4346,7 +4325,7 @@ export class CanvasUiRenderer {
     ctx.fillText('每日悬赏', x + 26, y + 46);
     ctx.font = '700 19px system-ui';
     ctx.fillStyle = '#9fb5ce';
-    ctx.fillText(this.adsAvailable ? '每日零点刷新 · 每项限领一次 · 看广告领双倍' : '每日零点刷新 · 每项限领一次', x + 26, y + 77, mw - 155);
+    ctx.fillText(showAdAll ? '每日零点刷新 · 完成后免费领 · 或看 1 次广告一键全领' : '每日零点刷新 · 完成后免费领取', x + 26, y + 77, mw - 155);
     this.addButton('close_modal', x + mw - 120, y + 22, 96, 54, '关闭', '#475569', '#26344a', '#fff', 21);
     BOUNTIES.forEach(({ name, coins, target }, i) => {
       const top = y + 98 + i * row;
@@ -4369,29 +4348,34 @@ export class CanvasUiRenderer {
       ctx.fillStyle = tint;
       if (ratio) this.fillRounded(left, top + 64, track * ratio, 12, 6);
       ctx.fillText(`${b.progress[i]} / ${target}`, right, top + 77, 96);
-      const by = top + row - 87;
+      const by = top + row - 84;
       if (ready) {
-        const bw = this.adsAvailable ? (right - left - 16) / 2 : right - left;
-        this.addButton(`bounty:base:${i}`, left, by, bw, 56, `领取 +${coins}`, '#60eddd', '#29b5b2', INK, 22);
-        if (this.adsAvailable) {
-          this.addButton(`bounty:double:${i}`, right - bw, by, bw, 56,
-            `双倍 +${coins * 2}`, '#ffe794', '#f4af35', INK, 22);
-          const px = right - bw / 2 - 85;
-          ctx.fillStyle = INK;
-          ctx.beginPath(); ctx.moveTo(px, by + 18); ctx.lineTo(px + 16, by + 28); ctx.lineTo(px, by + 38); ctx.fill();
-        }
+        this.addButton(`bounty:base:${i}`, left, by, right - left, 54, `免费领取 +${coins} 金币`, '#60eddd', '#29b5b2', INK, 22);
       } else {
         ctx.fillStyle = claimed ? tint : '#a6bad3';
         ctx.textAlign = 'center';
-        ctx.fillText(claimed ? `已领取 +${claimed * coins}` : `进行中  ${Math.floor(ratio * 100)}%`, w / 2, by + 36);
+        ctx.fillText(claimed ? `已领取 +${claimed * coins}` : `进行中  ${Math.floor(ratio * 100)}%`, w / 2, by + 35);
         if (claimed) {
           ctx.strokeStyle = tint;
           ctx.lineWidth = 4;
-          ctx.beginPath(); ctx.moveTo(w / 2 - 90, by + 28); ctx.lineTo(w / 2 - 83, by + 35);
-          ctx.lineTo(w / 2 - 70, by + 21); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(w / 2 - 90, by + 27); ctx.lineTo(w / 2 - 83, by + 34);
+          ctx.lineTo(w / 2 - 70, by + 20); ctx.stroke();
         }
       }
     });
+    if (showAdAll) {
+      const fy = y + mh - 84;
+      if (rem > 0) {
+        this.drawConsoleKey('bounty:claim_all_ad', `▶ 看广告一键全领 (+${rem} 金币)`, '免任务进度 · 立即领取今日全部剩余悬赏',
+          'purple', x + 18, fy, mw - 36, 68, 1.45, this.displayTime, true);
+      } else {
+        this.drawMattePill(x + 18, fy + 6, mw - 36, 56, 14, '#102432', '#2f6a64');
+        ctx.fillStyle = '#5eead4';
+        ctx.textAlign = 'center';
+        ctx.font = '800 22px system-ui';
+        ctx.fillText('✓ 今日全部悬赏均已领取', w / 2, fy + 42);
+      }
+    }
   }
 
   /** Cross-platform Honors Hall Modal: Leaderboards + 10 Achievements (Native TapTap hooks + built-in fallback) */

@@ -1,5 +1,5 @@
 import { sdk } from 'virtual:rgc-sdk';
-import { canClaim, claimBounty, dailyBounties } from '../core/data/bounties';
+import { canClaim, claimAllBountiesWithAd, claimBounty, dailyBounties, remainingBountyCoins } from '../core/data/bounties';
 import { showUpgradeHint } from '../core/data/metaTech';
 import type { GameEngine } from '../core/GameEngine';
 import type { GameSaveV2 } from '../core/save';
@@ -11,17 +11,16 @@ export function createBattleActions(
   toast: (text: string) => void, upgradeSound: () => void, pullCloud?: () => Promise<boolean>,
 ) {
   let pending = false;
-  async function collect(i: number, double: boolean) {
+
+  async function collectBase(i: number) {
     const b = dailyBounties(getSave());
-    if (!canClaim(b, i) || (double && !ui.adsAvailable)) return;
+    if (!canClaim(b, i)) return;
     pending = true;
     try {
-      // The cloud pull and the ad can both replace the active save.
       await pullCloud?.();
       const current = dailyBounties(getSave());
       if (current.date !== b.date || !canClaim(current, i)) return toast('悬赏状态已更新');
-      if (double && (await sdk.ads.showRewarded('daily_bounty')).rewarded !== true) return toast('完整观看广告后可领取双倍赏金');
-      const amount = claimBounty(getSave(), i, b.date, double);
+      const amount = claimBounty(getSave(), i, b.date, false);
       if (!amount) return toast('悬赏状态已更新');
       persist();
       upgradeSound();
@@ -33,7 +32,29 @@ export function createBattleActions(
     }
   }
 
-  async function reward(placement: 'tactical_airdrop' | 'revive' | 'double_coins') {
+  async function collectAllWithAd() {
+    if (!ui.adsAvailable) return;
+    const b = dailyBounties(getSave());
+    if (remainingBountyCoins(b) <= 0) return toast('今日悬赏已全部领取');
+    pending = true;
+    try {
+      await pullCloud?.();
+      const current = dailyBounties(getSave());
+      if (current.date !== b.date || remainingBountyCoins(current) <= 0) return toast('悬赏状态已更新');
+      if ((await sdk.ads.showRewarded('daily_bounty')).rewarded !== true) return toast('完整观看广告后可一键领取全部悬赏');
+      const amount = claimAllBountiesWithAd(getSave(), b.date);
+      if (!amount) return toast('悬赏状态已更新');
+      persist();
+      upgradeSound();
+      toast(`✓ 已一键领取全部悬赏 +${amount} 金币`);
+    } catch {
+      toast('领取失败，请稍后重试');
+    } finally {
+      pending = false;
+    }
+  }
+
+  async function reward(placement: 'revive' | 'double_coins') {
     if (!ui.adsAvailable) return;
     const seed = engine.runSeed;
     pending = true;
@@ -46,12 +67,7 @@ export function createBattleActions(
       pending = false;
     }
     if (engine.runSeed !== seed) return;
-    if (placement === 'tactical_airdrop') {
-      if (!engine.claimTacticalAirdrop()) return;
-      checkpoint(true);
-      upgradeSound();
-      toast('✓ 战术空投抵达 · ★2 稀有核心已投放');
-    } else if (placement === 'revive') {
+    if (placement === 'revive') {
       if (engine.reviveWithAd()) checkpoint(true);
     } else {
       const bonus = engine.claimDoubleCoinsWithAd(getSave());
@@ -66,10 +82,13 @@ export function createBattleActions(
   // Only unhandled actions fall through to the platform shell.
   return (action: UiActionId, modal: UiModal): false | void | Promise<void> => {
     if (pending) return;
-    if (action.startsWith('bounty:')) {
+    if (action === 'bounty:claim_all_ad') {
+      if (modal === 'bounties' && engine.phase === 'title') return collectAllWithAd();
+      return;
+    }
+    if (action.startsWith('bounty:base:')) {
       if (modal === 'bounties' && engine.phase === 'title') {
-        const [, kind, index] = action.split(':');
-        return collect(Number(index), kind === 'double');
+        return collectBase(Number(action.slice('bounty:base:'.length)));
       }
       return;
     }
@@ -99,9 +118,6 @@ export function createBattleActions(
           setModal('none');
           engine.extractRun();
         }
-        return;
-      case 'tactical_airdrop':
-        if (modal === 'none' && engine.canTacticalAirdrop) return reward('tactical_airdrop');
         return;
       case 'revive_ad':
         if (engine.phase === 'gameover' && engine.runEndReason === 'defeat' && !engine.reviveUsed) return reward('revive');

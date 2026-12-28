@@ -186,8 +186,9 @@ export interface TraySlot {
 }
 
 export type QuickDockPolicy = 'expand' | 'merge' | 'free_mix';
+export type VanguardDropColor = 'red' | 'yellow' | 'blue' | 'green' | 'shield';
 export interface VanguardDropSnapshot {
-  color: 'red' | 'yellow';
+  color: VanguardDropColor;
   tier: 2;
   ttl: number;
 }

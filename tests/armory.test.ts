@@ -150,14 +150,10 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     expect(ui.armoryPreviewSkin).toBe('cyber');
     expect(engine.activeSerpent).toBe('industrial');
 
-    // 3 rewarded ads unlock and auto-equip cyber skin!
+    // 1 rewarded ad unlocks and auto-equips cyber skin immediately!
     rewarded.mockResolvedValue({ rewarded: true });
     await handle('armory:ad_unlock_skin:cyber');
     expect(engine.serpentAdProgress.cyber).toBe(1);
-    expect(engine.isSerpentUnlocked('cyber')).toBe(false);
-    await handle('armory:ad_unlock_skin:cyber');
-    expect(engine.serpentAdProgress.cyber).toBe(2);
-    await handle('armory:ad_unlock_skin:cyber');
     expect(engine.isSerpentUnlocked('cyber')).toBe(true);
     expect(engine.activeSerpent).toBe('cyber');
     expect(ui.armoryPreviewSkin).toBeNull();
@@ -205,33 +201,19 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     }
   });
 
-  it('handles dual-path +5 expansion (3 ads or 1200 coins) and single-flight ad dedupe', async () => {
+  it('handles pure-coin +5 expansion (1200 coins -> 15 slots) with no free-roll bypass', async () => {
+    rewarded.mockClear();
     const engine = new GameEngine();
     const save = createDefaultSave();
     save.coins = 5000;
     engine.hydrateFromSave(save);
-    let modal = 'armory';
     const ui = { armorySlot: 0, conflicts: [] as number[], adsAvailable: true };
-    const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn(), undefined, undefined, next => { modal = next; });
+    const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
 
-    await handle('armory:expand');
-    expect(modal).toBe('confirm_expand');
-
-    rewarded.mockResolvedValueOnce({ rewarded: false });
-    await handle('armory:ad_expand');
-    expect(engine.armory.state.expandAdProgress ?? 0).toBe(0);
-
-    rewarded.mockResolvedValueOnce({ rewarded: true });
-    await Promise.all([
-      handle('armory:ad_expand'),
-      handle('armory:ad_expand'),
-    ]);
-    expect(engine.armory.state.expandAdProgress).toBe(1);
-    expect(engine.armory.state.unlockedSlots).toBe(10);
-
-    // Coin path finishes expansion immediately
+    expect(engine.armory.rollCost).toBe(180);
     const coinsBefore = save.coins;
-    await handle('armory:coin_expand');
+    await handle('armory:expand');
+    expect(rewarded).not.toHaveBeenCalled();
     expect(engine.armory.state.unlockedSlots).toBe(15);
     expect(save.coins).toBe(coinsBefore - 1200);
     expect(getTotalInvestedMetaValue(save.upgrades, save.tech, engine.armory.state)).toBe(1200);

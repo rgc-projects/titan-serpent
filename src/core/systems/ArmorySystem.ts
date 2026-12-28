@@ -98,7 +98,7 @@ export class ArmorySystem {
   }
 
   get rollCost(): number {
-    return (this.state.freeRolls ?? 0) > 0 ? 0 : CORE_ROLL_COST;
+    return CORE_ROLL_COST;
   }
 
   get nextPackTarget(): number {
@@ -171,7 +171,7 @@ export class ArmorySystem {
   }
 
   private drawCore(coins: number, rng: () => number, ad: boolean): CoreRollResult {
-    const hasFree = ad || (this.state.freeRolls ?? 0) > 0;
+    const hasFree = ad;
     const cost = hasFree ? 0 : CORE_ROLL_COST;
     const replacedPendingRefund = this.state.pendingCore
       ? getCoreSellValue(this.state.pendingCore.color, this.state.pendingCore.tier)

@@ -116,7 +116,7 @@ describe('shell transitions', () => {
     expect(t.canSync).toBe(false);
   });
 
-  it.each(['start', 'trial_theme:alien'] as const)('defers %s through overwrite and high difficulty approval', async action => {
+  it('defers start through overwrite and high difficulty approval', async () => {
     const e = new GameEngine(), save = createDefaultSave();
     e.startRun(45);
     e.applyToSave(save, true, 'checkpoint');
@@ -129,7 +129,7 @@ describe('shell transitions', () => {
     const act = createArmoryActions(e, { armorySlot: 0, conflicts: [], adsAvailable: true },
       () => save, vi.fn(), vi.fn(), close, undefined, t.deploy);
     const launch = createRunLauncher(e, () => save, act, next => { modal = next; });
-    await launch(action, modal);
+    await launch('start', modal);
     expect(modal).toBe('confirm_overwrite_run');
     await launch('confirm_new_run_overwrite', modal);
     expect(modal).toBe('confirm_high_diff');
@@ -143,7 +143,7 @@ describe('shell transitions', () => {
     t.advance(190);
     expect(close).toHaveBeenCalledOnce();
     expect(e.phase).toBe('playing');
-    expect(e.themeId).toBe(action === 'start' ? 'industrial' : 'alien');
+    expect(e.themeId).toBe('industrial');
   });
 
   it('separates cover and pre-render even when RAF skips the whole window', () => {

@@ -37,7 +37,7 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     ]);
   });
 
-  it('supports in-place preview and direct unlock of locked serpents & themes on the Home Lobby', async () => {
+  it('supports in-place preview and clean single-CTA unlock (1-ad serpent on ad hosts, pure-coin maps & ad-free fallback)', async () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
     save.coins = 5000;
@@ -47,7 +47,7 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     ui.adsAvailable = true;
     const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
 
-    // Step to locked Cyber serpent directly in Lobby (no dead-end rejection!)
+    // Step to locked Cyber serpent directly in Lobby -> single 1-ad unlock button!
     await act('armory:serpent_step:1');
     expect(engine.displaySerpent).toBe('cyber');
     expect(engine.activeSerpent).toBe('industrial');
@@ -55,15 +55,23 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     ui.render(engine, save, 'none');
     const ids = ui.hitRects.map((r) => r.id);
     expect(ids).toContain('armory:ad_unlock_skin:cyber');
-    expect(ids).toContain('armory:coin_unlock_skin:cyber');
+    expect(ids).not.toContain('armory:coin_unlock_skin:cyber');
     expect(ids).not.toContain('start');
 
-    // Coin-unlock directly in place -> immediately equips Cyber serpent and returns Start button!
-    await act('armory:coin_unlock_skin:cyber');
+    // 1 rewarded ad unlocks & equips Cyber serpent immediately!
+    await act('armory:ad_unlock_skin:cyber');
     expect(engine.activeSerpent).toBe('cyber');
-    expect(save.coins).toBe(1400);
     ui.render(engine, save, 'none');
     expect(ui.hitRects.map((r) => r.id)).toContain('start');
+
+    // Locked map -> pure coin unlock button!
+    await act('theme_step:1');
+    expect(engine.displayTheme).toBe('cyber');
+    ui.render(engine, save, 'none');
+    expect(ui.hitRects.map((r) => r.id)).toContain('coin_unlock_theme:cyber');
+    await act('coin_unlock_theme:cyber');
+    expect(engine.themeId).toBe('cyber');
+    expect(save.coins).toBe(2600);
   });
 
   it('requires two-tap arm-then-confirm to sell a segment and resets after 3s or slot change', async () => {
@@ -91,7 +99,7 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     expect(save.coins).toBeGreaterThan(0);
   });
 
-  it('hides armory editing buttons when previewing a locked serpent and displays dedicated unlock CTAs', () => {
+  it('hides armory editing buttons when previewing a locked serpent and displays single clean unlock CTA', () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
     engine.hydrateFromSave(save);
@@ -103,16 +111,23 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     const ids = ui.hitRects.map((r) => r.id);
 
     expect(ids).toContain('armory:ad_unlock_skin:cyber');
-    expect(ids).toContain('armory:coin_unlock_skin:cyber');
+    expect(ids).not.toContain('armory:coin_unlock_skin:cyber');
     expect(ids).not.toContain('armory:roll');
     expect(ids).not.toContain('armory:ad_roll');
     expect(ids).not.toContain('armory:expand');
     expect(ids.some((id) => id.startsWith('armory:sell:'))).toBe(false);
+
+    // Ad-free web portal falls back cleanly to single coin unlock button
+    ui.adsAvailable = false;
+    ui.render(engine, save, 'armory');
+    expect(ui.hitRects.map((r) => r.id)).toContain('armory:coin_unlock_skin:cyber');
+    expect(ui.hitRects.map((r) => r.id)).not.toContain('armory:ad_unlock_skin:cyber');
   });
 
-  it('prompts confirm_vanguard_new_run when an activeRun exists and supports 3-ad expansion with cloud merge', async () => {
+  it('prompts confirm_vanguard_new_run when an activeRun exists and expands directly with 1200 coins', async () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
+    save.coins = 2000;
     engine.hydrateFromSave(save);
     engine.startRun(77);
     engine.applyToSave(save, true, 'checkpoint');
@@ -126,20 +141,10 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     expect(modal).toBe('confirm_vanguard_new_run');
     expect(rewarded).not.toHaveBeenCalled();
 
-    // 3-ad expansion unlocks 15 slots and merges cleanly across cloud devices
+    // Pure-coin expansion unlocks 15 slots immediately with zero ad prompt
     await act('armory:expand');
-    expect(modal).toBe('confirm_expand');
-    await act('armory:ad_expand');
-    await act('armory:ad_expand');
-    expect(save.armory?.expandAdProgress).toBe(2);
-    expect(save.armory?.unlockedSlots).toBe(10);
-
-    const other = createDefaultSave();
-    other.armory!.expandAdProgress = 1;
-    expect(mergeGameSaves(other, migrateGameSave(save)).armory?.expandAdProgress).toBe(2);
-
-    await act('armory:ad_expand');
     expect(save.armory?.unlockedSlots).toBe(15);
+    expect(save.coins).toBe(800);
   });
 
   it('opens Armory on centerpiece serpent tap and switches serpent on horizontal stage swipe', () => {

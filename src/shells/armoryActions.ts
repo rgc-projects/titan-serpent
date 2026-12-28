@@ -1,7 +1,7 @@
 import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
-  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue, EXPAND_AD_LIMIT,
+  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue,
   type StartSector,
 } from '../core/data/armory';
 import { getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -51,12 +51,10 @@ export function createRunLauncher(
   armoryAction: ReturnType<typeof createArmoryActions>,
   setModal: (modal: UiModal) => void,
 ) {
-  let trial: ThemeId | undefined;
   let overwriteSeed: number | undefined;
   return (action: UiActionId, modal: UiModal): false | void | Promise<void> => {
     if (engine.phase !== 'title') return false;
-    if (action === 'start' || action.startsWith('trial_theme:')) {
-      trial = action === 'start' ? undefined : action.slice(12) as ThemeId;
+    if (action === 'start') {
       overwriteSeed = undefined;
     } else if (action === 'confirm_new_run_overwrite' && modal === 'confirm_overwrite_run') {
       overwriteSeed = getSave().activeRun?.runSeed;
@@ -68,7 +66,7 @@ export function createRunLauncher(
     if (checkpoint && checkpoint.runSeed !== overwriteSeed) return setModal('confirm_overwrite_run');
     const confirmed = action === 'start_confirmed' || action === 'reset_easy_start';
     if (!confirmed && engine.armory.selectedStartDistrict >= 7) return setModal('confirm_high_diff');
-    return armoryAction(confirmed ? action : 'start', trial);
+    return armoryAction(confirmed ? action : 'start');
   };
 }
 
@@ -112,7 +110,7 @@ export function createArmoryActions(
     }
   };
 
-  const handle = async (action: UiActionId, trial?: ThemeId) => {
+  const handle = async (action: UiActionId) => {
     if (pending) return;
     if (!action.startsWith('armory:sell:')) ui.sale = null;
     if (action === 'quick_dock') {
@@ -141,7 +139,7 @@ export function createArmoryActions(
       ui.cancelArmoryDrag?.();
       engine.previewTitle();
       if (action === 'exit_new_run_prep') ui.titlePrepMode = false;
-      return prompt(action === 'open_armory' || choice === 'confirm_expand' ? 'armory' : 'none');
+      return prompt(action === 'open_armory' ? 'armory' : 'none');
     }
     if (action.startsWith('theme_step:') || kind === 'serpent_step' || kind === 'serpent') {
       const map = action.startsWith('theme_step:');
@@ -159,19 +157,9 @@ export function createArmoryActions(
 
     if (action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') {
       const approvedSeed = save.activeRun?.runSeed;
-      if (trial && ui.adsAvailable) {
-        pending = true;
-        try {
-          if (!(await sdk.ads.showRewarded('trial_' + trial)).rewarded) return toast('完整观看广告后可试玩');
-        } catch {
-          return toast('广告暂不可用，请稍后再试');
-        } finally {
-          pending = false;
-        }
-      }
       deploy(() => {
         if (getSave().activeRun?.runSeed !== approvedSeed) return toast('云端断点已更新，请重新确认开局');
-        if (engine.phase !== 'title' || (trial && !engine.startThemeTrial(trial))) return;
+        if (engine.phase !== 'title') return;
         if (action === 'reset_easy_start') armory.selectSector(1);
         close();
         startNewRun(engine, getSave());
@@ -179,32 +167,16 @@ export function createArmoryActions(
       return;
     }
 
-    if (action.startsWith('ad_unlock_theme:') || action.startsWith('coin_unlock_theme:')) {
+    if (action.startsWith('coin_unlock_theme:')) {
       const id = kind as ThemeId;
       if (engine.unlockedThemes.includes(id)) return;
       const profile = getThemeProfile(id);
-      if (action.startsWith('coin_')) {
-        if (!engine.unlockThemeWithCoins(id, save.coins)) return toast('金币不足，还差 ' + (profile.unlockCoins - save.coins) + ' 金币');
-        save.coins -= profile.unlockCoins;
-      } else {
-        if (!ui.adsAvailable) return;
-        pending = true;
-        try {
-          if (!(await sdk.ads.showRewarded('unlock_' + id)).rewarded) return toast('完整观看广告后可累计战场解锁进度');
-          engine.recordThemeAd(id);
-        } catch {
-          return toast('广告暂不可用，请稍后再试');
-        } finally {
-          pending = false;
-        }
-      }
-      const unlocked = engine.setActiveTheme(id);
+      if (!engine.unlockThemeWithCoins(id, save.coins)) return toast('金币不足，还差 ' + (profile.unlockCoins - save.coins) + ' 金币');
+      save.coins -= profile.unlockCoins;
+      engine.setActiveTheme(id);
       persist();
-      if (unlocked) {
-        sound?.playUpgrade();
-        return toast(`✓ 已永久解锁并装备 ${profile.name}！`);
-      }
-      return toast(`✓ 战场解锁进度 ${engine.themeAdProgress[id]}/${profile.unlockAdsRequired}`);
+      sound?.playUpgrade();
+      return toast(`✓ 已永久解锁并装备 ${profile.name}！`);
     }
 
     // ==================== 1. SERPENT SKIN SWITCHING & AD UNLOCK ====================
@@ -230,6 +202,7 @@ export function createArmoryActions(
         return toast(`✓ 已装备 ${SERPENTS[target].name}`);
       }
       if (kind === 'coin_unlock_skin') {
+        if (ui.adsAvailable !== false) return;
         const price = SERPENTS[target].unlockCoins;
         if (!engine.unlockSerpentWithCoins(target, save.coins)) return toast(`金币不足，还差 ${price - save.coins} 金币`);
         save.coins -= price;
@@ -429,34 +402,13 @@ export function createArmoryActions(
       return toast(`✓ 已回收 ${soldName} ★${res.sold!.tier}，返还 +${res.refund} 金币`);
     }
 
-    // ==================== 5. +5 SLOT PACK EXPANSION ====================
-    if (kind === 'expand' || kind === 'coin_expand' || kind === 'ad_expand') {
+    // ==================== 5. +5 SLOT PACK EXPANSION (PURE COIN) ====================
+    if (kind === 'expand') {
       if (a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS) return toast(`已达最大编队上限（${a.unlockedSlots} 节）`);
-      if (kind === 'expand') return prompt('confirm_expand');
-      if (choice !== 'confirm_expand') return;
-      if (kind === 'coin_expand') {
-        const res = armory.purchaseExpandPack(save.coins);
-        if (!res.ok) return toast(`扩编 +${ARMORY_EXPAND_STEP} 节还差 ${armory.nextExpandPackCost - save.coins} 金币`);
-        save.coins = res.coins;
-      } else {
-        if (ui.adsAvailable === false) return;
-        pending = true;
-        try {
-          if (!(await sdk.ads.showRewarded('armory_expand')).rewarded) return toast('完整观看广告后可累计扩编进度');
-          if (engine.phase !== 'title') return;
-          const progress = armory.recordExpandAd();
-          if (progress < EXPAND_AD_LIMIT) {
-            persist();
-            return toast(`✓ 免费扩编进度 ${progress}/${EXPAND_AD_LIMIT}`);
-          }
-        } catch {
-          return toast('广告暂不可用，请稍后再试');
-        } finally {
-          pending = false;
-        }
-      }
+      const res = armory.purchaseExpandPack(save.coins);
+      if (!res.ok) return toast(`扩编 +${ARMORY_EXPAND_STEP} 节还差 ${armory.nextExpandPackCost - save.coins} 金币`);
+      save.coins = res.coins;
       persist();
-      prompt('armory');
       sound?.playUpgrade();
       return toast(`✓ 编队上限已扩编至 ${armory.state.unlockedSlots} 节！`);
     }
