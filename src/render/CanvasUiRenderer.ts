@@ -110,6 +110,7 @@ export class CanvasUiRenderer {
   armoryPresetsOpen = false;
   armoryPreviewSkin: ThemeId | null = null;
   armoryDrag: ArmoryDragState | null = null;
+  adsAvailable = true;
   onArmorySfx?: (event: ArmorySfxEvent) => void;
   private armoryEngineRef: GameEngine | null = null;
   private readonly armoryHangar = new ArmoryHangarRenderer();
@@ -1015,7 +1016,7 @@ export class CanvasUiRenderer {
       ctx.fillText('新开一局', newX + newW / 2, ctaY + ctaH * 0.44, newW - 10 * s);
       ctx.font = `700 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
       ctx.fillStyle = '#c4b5fd';
-      ctx.fillText('可选先锋增援', newX + newW / 2, ctaY + ctaH * 0.76, newW - 10 * s);
+      ctx.fillText(this.adsAvailable ? '可选先锋增援' : '切换星域 / 巨蟒', newX + newW / 2, ctaY + ctaH * 0.76, newW - 10 * s);
       ctx.restore();
       this.hitRects.push({ id: 'enter_new_run_prep', x: newX, y: ctaY, w: newW, h: ctaH + ctaDepth });
     } else {
@@ -1298,9 +1299,10 @@ export class CanvasUiRenderer {
       this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + serpW - stepHitW, y: serpY, w: stepHitW, h: serpH });
       this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
 
-      // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + VANGUARD) ====================
-      const boostW = portrait ? Math.round(rowW * 0.30) : 132;
-      const rowGap = Math.round(10 * s);
+      // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + OPTIONAL VANGUARD) ====================
+      const showVanguard = this.adsAvailable;
+      const boostW = showVanguard ? (portrait ? Math.round(rowW * 0.30) : 132) : 0;
+      const rowGap = showVanguard ? Math.round(10 * s) : 0;
       const playW = rowW - boostW - rowGap;
 
       const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
@@ -1331,24 +1333,26 @@ export class CanvasUiRenderer {
       ctx.restore();
       this.hitRects.push({ id: 'start', x: rowX, y: ctaY, w: playW, h: ctaH + ctaDepth });
 
-      const boostX = rowX + playW + rowGap;
-      this.drawModernButton(
-        boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
-        this.vanguard ? '#10b981' : '#7c3aed',
-        this.vanguard ? '#047857' : '#5b21b6',
-        this.vanguard ? '#064e3b' : '#3b0764',
-        this.vanguard ? 'rgba(167, 243, 208, 0.72)' : 'rgba(221, 214, 254, 0.62)',
-      );
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(this.vanguard ? '✓ 已启用' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
-      ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
-      ctx.fillStyle = this.vanguard ? '#d1fae5' : '#fde047';
-      ctx.fillText(this.vanguard ? '开局+5核含★2' : '看视频+5核★2', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
-      ctx.restore();
-      this.hitRects.push({ id: 'armory:toggle_vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
+      if (showVanguard) {
+        const boostX = rowX + playW + rowGap;
+        this.drawModernButton(
+          boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
+          this.vanguard ? '#10b981' : '#7c3aed',
+          this.vanguard ? '#047857' : '#5b21b6',
+          this.vanguard ? '#064e3b' : '#3b0764',
+          this.vanguard ? 'rgba(167, 243, 208, 0.72)' : 'rgba(221, 214, 254, 0.62)',
+        );
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(this.vanguard ? '✓ 已启用' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
+        ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
+        ctx.fillStyle = this.vanguard ? '#d1fae5' : '#fde047';
+        ctx.fillText(this.vanguard ? '开局+5核含★2' : '看视频+5核★2', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
+        ctx.restore();
+        this.hitRects.push({ id: 'armory:toggle_vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
+      }
     }
 
     // ==================== 7. SLEEK MODERN FLAT-VECTOR BOTTOM NAVIGATION BAR ====================
@@ -1521,7 +1525,8 @@ export class CanvasUiRenderer {
     const segCount = engine.serpent.segments.length;
     const nearCap = segCount >= MAX_SEGMENTS - 10;
     const lossFlash = engine.segmentLossFlashTimer > 0 ? Math.min(1, engine.segmentLossFlashTimer / 0.42) : 0;
-    const showSegBadge = lossFlash > 0 || nearCap || (segCount >= 10 && barW >= 220);
+    // Always display current segment count from segment 1 upward (never hide when < 10!)
+    const showSegBadge = barW >= 160;
     let badgeWidth = 0;
     if (showSegBadge) {
       const full = segCount >= MAX_SEGMENTS;
@@ -2423,33 +2428,50 @@ export class CanvasUiRenderer {
 
   private drawBottomControls(engine: GameEngine, w: number, h: number): void {
     const ctx = this.ctx;
-    const x = w - 52 - this.safeArea.right, y = h - 54 - this.safeArea.bottom;
+    const portrait = h > w;
     const s = engine.serpent;
     const cooling = s.boostCooldown > 0 && !s.isBoosting;
+    // Portrait mobile ergonomics (Thumb Comfort Arc): lift Boost & Quick-Dock out of the cramped bottom-right corner
+    // into the right thumb's natural resting arc, well clear of full-screen rounded corners & gesture bar!
+    const boostR = portrait ? 36 : 27;
+    const x = portrait ? w - 72 - this.safeArea.right : w - 52 - this.safeArea.right;
+    const y = portrait ? h - 134 - this.safeArea.bottom : h - 54 - this.safeArea.bottom;
+    const hpY = portrait ? h - 62 - this.safeArea.bottom : y;
+
     ctx.save();
     ctx.translate(x, y);
-    const glass = ctx.createLinearGradient(0, -27, 0, 27);
+    const glass = ctx.createLinearGradient(0, -boostR, 0, boostR);
     glass.addColorStop(0, cooling ? '#748197bd' : '#fff3a3ee');
     glass.addColorStop(0.48, cooling ? '#334155da' : '#ffb000e8');
     glass.addColorStop(1, cooling ? '#152037ed' : '#ed5202de');
-    ctx.beginPath(); ctx.arc(0, 0, 27, 0, Math.PI * 2);
+    ctx.beginPath(); ctx.arc(0, 0, boostR, 0, Math.PI * 2);
     ctx.fillStyle = glass; ctx.fill();
-    ctx.strokeStyle = INK; ctx.lineWidth = 6; ctx.stroke();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.strokeStyle = INK; ctx.lineWidth = portrait ? 6.5 : 6; ctx.stroke();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = portrait ? 3.2 : 3; ctx.stroke();
     ctx.fillStyle = '#fff';
     if (cooling) {
       ctx.beginPath();
-      ctx.arc(0, 0, 28, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - s.boostCooldown / s.boostMaxCooldown));
-      ctx.strokeStyle = '#ffb21b'; ctx.lineWidth = 5; ctx.stroke();
-      ctx.textAlign = 'center'; ctx.font = '900 20px system-ui';
-      ctx.fillText(Math.ceil(s.boostCooldown) + 's', 0, 7);
+      ctx.arc(0, 0, boostR + 1, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - s.boostCooldown / s.boostMaxCooldown));
+      ctx.strokeStyle = '#ffb21b'; ctx.lineWidth = portrait ? 5.5 : 5; ctx.stroke();
+      ctx.textAlign = 'center'; ctx.font = `900 ${portrait ? 24 : 20}px system-ui`;
+      ctx.fillText(Math.ceil(s.boostCooldown) + 's', 0, portrait ? 8 : 7);
     } else {
-      ctx.lineJoin = 'round'; ctx.strokeStyle = INK; ctx.lineWidth = 4;
+      const k = portrait ? 1.24 : 1;
+      ctx.lineJoin = 'round'; ctx.strokeStyle = INK; ctx.lineWidth = 4 * k;
       for (const dx of [-14, 1]) {
-        ctx.beginPath(); ctx.moveTo(dx,-12); ctx.lineTo(dx + 8,-12); ctx.lineTo(dx + 17,0);
-        ctx.lineTo(dx + 8,12); ctx.lineTo(dx,12); ctx.lineTo(dx + 8,0); ctx.closePath();
+        ctx.beginPath(); ctx.moveTo(dx * k, -12 * k); ctx.lineTo((dx + 8) * k, -12 * k); ctx.lineTo((dx + 17) * k, 0);
+        ctx.lineTo((dx + 8) * k, 12 * k); ctx.lineTo(dx * k, 12 * k); ctx.lineTo((dx + 8) * k, 0); ctx.closePath();
         ctx.stroke(); ctx.fill();
       }
+    }
+    if (portrait) {
+      ctx.textAlign = 'center';
+      ctx.font = '900 13px system-ui';
+      ctx.strokeStyle = INK; ctx.lineWidth = 3.6;
+      const lbl = s.isBoosting ? '冲刺中' : cooling ? '充能' : '冲刺加速';
+      ctx.strokeText(lbl, 0, boostR + 19);
+      ctx.fillStyle = cooling ? '#cbd5e1' : '#fef08a';
+      ctx.fillText(lbl, 0, boostR + 19);
     }
     ctx.restore();
     const hp = s.headCoreHp / s.headCoreMaxHp;
@@ -2460,24 +2482,24 @@ export class CanvasUiRenderer {
     const color = headBarColor(engine);
     const barW = 236;
     ctx.save();
-    ctx.fillStyle = '#101c2ded'; this.fillRounded(left, y - 30, barW, 60, 12);
+    ctx.fillStyle = '#101c2ded'; this.fillRounded(left, hpY - 30, barW, 60, 12);
     ctx.fillStyle = color;
     ctx.textAlign = 'left'; ctx.font = '900 18px system-ui';
     const status = engine.ospGrace > 0 ? '保护' : hp < 0.25 ? '危急' : hp <= 0.5 ? '坚韧' : '头甲';
     const hpText = `${status} ${Math.ceil(s.headCoreHp)}/${s.headCoreMaxHp}`;
-    ctx.fillText(hpText, left + 12, y - 4, barW - (hasHeadShield || hasHeadSuppress ? 82 : 24));
+    ctx.fillText(hpText, left + 12, hpY - 4, barW - (hasHeadShield || hasHeadSuppress ? 82 : 24));
     if (hasHeadSuppress && !hasHeadShield) {
       ctx.fillStyle = 'rgba(168, 85, 247, 0.34)';
-      this.fillRounded(left + barW - 54, y - 22, 44, 20, 7);
+      this.fillRounded(left + barW - 54, hpY - 22, 44, 20, 7);
       ctx.fillStyle = '#e9d5ff';
       ctx.font = '900 12px system-ui';
       ctx.textAlign = 'center';
-      ctx.fillText('减疗', left + barW - 32, y - 8);
+      ctx.fillText('减疗', left + barW - 32, hpY - 8);
     } else if (hasHeadShield) {
       // Crisp cyan vector shield pill (avoids monochrome system emoji outlines!)
       const spW = 64;
       const spX = left + barW - spW - 10;
-      const spY = y - 22;
+      const spY = hpY - 22;
       ctx.fillStyle = 'rgba(14, 116, 144, 0.42)';
       this.fillRounded(spX, spY, spW, 20, 7);
       ctx.strokeStyle = '#38e8ff';
@@ -2501,33 +2523,35 @@ export class CanvasUiRenderer {
     }
     const innerW = barW - 24;
     ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.fillRect(left + 12, y + 6, innerW, 10);
+    ctx.fillRect(left + 12, hpY + 6, innerW, 10);
     ctx.fillStyle = color;
-    ctx.fillRect(left + 12, y + 6, innerW * Math.max(0, hp), 10);
+    ctx.fillRect(left + 12, hpY + 6, innerW * Math.max(0, hp), 10);
     // Dedicated cyan Head Shield bar right below HP bar so players always know if Head can tank Orbital Core!
     if (hasHeadShield) {
       const shieldRatio = Math.min(1, shield.hp / shield.maxHp);
       ctx.fillStyle = '#38e8ff';
-      ctx.fillRect(left + 12, y + 18, innerW * shieldRatio, 5);
+      ctx.fillRect(left + 12, hpY + 18, innerW * shieldRatio, 5);
     }
     if (engine.ospGrace > 0) {
-      ctx.strokeStyle = color; ctx.lineWidth = 4; this.strokeRounded(left, y - 30, barW, 60, 12);
+      ctx.strokeStyle = color; ctx.lineWidth = 4; this.strokeRounded(left, hpY - 30, barW, 60, 12);
     } else if (hasHeadShield) {
-      ctx.strokeStyle = '#38e8ff'; ctx.lineWidth = 2.4; this.strokeRounded(left, y - 30, barW, 60, 12);
+      ctx.strokeStyle = '#38e8ff'; ctx.lineWidth = 2.4; this.strokeRounded(left, hpY - 30, barW, 60, 12);
     } else if (hasHeadSuppress) {
-      ctx.strokeStyle = '#c084fc'; ctx.lineWidth = 2.4; this.strokeRounded(left, y - 30, barW, 60, 12);
+      ctx.strokeStyle = '#c084fc'; ctx.lineWidth = 2.4; this.strokeRounded(left, hpY - 30, barW, 60, 12);
     }
     ctx.restore();
     const count = engine.airdrops.length - engine.rewardDrops.ambientCount;
     if (count && !engine.drag && !engine.serpentCollapseTimer) {
       const label = engine.quickDockActive ? '装配中' : '一键装配';
-      const pw = h > w ? 206 : 168, ph = h > w ? 66 : 48;
-      this.addButton('quick_dock', x + 34 - pw, y - ph - 54, pw, ph, label + ' ×' + count, '#14b8a6', '#115e59', '#fff', h > w ? 26 : 20);
+      const pw = portrait ? 204 : 168, ph = portrait ? 64 : 48;
+      const dockX = portrait ? w - 26 - this.safeArea.right - pw : x + 34 - pw;
+      const dockY = portrait ? y - boostR - 22 - ph : y - ph - 54;
+      this.addButton('quick_dock', dockX, dockY, pw, ph, label + ' ×' + count, '#14b8a6', '#115e59', '#fff', portrait ? 25 : 20);
     }
     if (s.overdriveTimer > 0) {
-      // Dynamically center Overdrive pill between Head HP bar right edge and Boost button left edge (zero clip on narrow phones!)
+      // Dynamically center Overdrive pill cleanly clear of Head HP bar and Boost orb
       const leftBound = left + barW + 10;
-      const rightBound = x - 44;
+      const rightBound = portrait ? w - 26 - this.safeArea.right : x - 44;
       const availW = Math.max(136, rightBound - leftBound);
       const odW = Math.min(220, availW);
       const odCx = leftBound + availW / 2;
@@ -2535,12 +2559,13 @@ export class CanvasUiRenderer {
       ctx.textAlign = 'center';
       ctx.font = `900 ${odW < 185 ? 16 : 19}px system-ui`;
       ctx.fillStyle = INK;
-      this.fillRounded(odCx - odW / 2, y - 20, odW, 40, 12);
+      this.fillRounded(odCx - odW / 2, hpY - 20, odW, 40, 12);
       ctx.fillStyle = '#fde047';
-      ctx.fillText('超载  +35%   ' + Math.ceil(s.overdriveTimer) + 's', odCx, y + 7, odW - 14);
+      ctx.fillText('超载  +35%   ' + Math.ceil(s.overdriveTimer) + 's', odCx, hpY + 7, odW - 14);
       ctx.restore();
     }
-    this.hitRects.push({ id: 'boost', x: x - 40, y: y - 40, w: 80, h: 80 });
+    const hitR = portrait ? 52 : 40;
+    this.hitRects.push({ id: 'boost', x: x - hitR, y: y - hitR, w: hitR * 2, h: hitR * 2 });
   }
 
   /**
@@ -3031,12 +3056,17 @@ export class CanvasUiRenderer {
         this.hitRects.push({ id: `select_theme:${id}`, x: rx, y: btnY, w: rw, h: btnH + btnDepth });
       } else {
         const bGap = Math.round(6 * s);
-        const bw = (rw - bGap * 2) / 3;
-        const btns: Array<{ id: UiActionId; lbl: string; t: string; b: string; l: string; r: string; tc: string }> = [
-          { id: `trial_theme:${id}`, lbl: '试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
-          { id: `ad_unlock_theme:${id}`, lbl: `广告${engine.themeAdProgress[id]}/3`, t: '#a855f7', b: '#6d28d9', l: '#3b0764', r: 'rgba(233,213,255,0.65)', tc: '#ffffff' },
-          { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
-        ];
+        const btns: Array<{ id: UiActionId; lbl: string; t: string; b: string; l: string; r: string; tc: string }> = this.adsAvailable
+          ? [
+              { id: `trial_theme:${id}`, lbl: '试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
+              { id: `ad_unlock_theme:${id}`, lbl: `广告${engine.themeAdProgress[id]}/3`, t: '#a855f7', b: '#6d28d9', l: '#3b0764', r: 'rgba(233,213,255,0.65)', tc: '#ffffff' },
+              { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
+            ]
+          : [
+              { id: `trial_theme:${id}`, lbl: '免费试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
+              { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币解锁`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
+            ];
+        const bw = (rw - bGap * (btns.length - 1)) / btns.length;
         btns.forEach((bt, bi) => {
           const bx = rx + bi * (bw + bGap);
           this.drawModernButton(bx, btnY, bw, btnH, Math.round(9 * s), btnDepth, bt.t, bt.b, bt.l, bt.r);
@@ -3732,7 +3762,7 @@ export class CanvasUiRenderer {
       const bh = compact ? 50 : 42;
       const step = compact ? 60 : 50;
       const fs = compact ? 18 : 14.5;
-      if (!engine.reviveUsed) {
+      if (this.adsAvailable && !engine.reviveUsed) {
         const previewCnt = engine.revivePreviewSegmentCount;
         const curCnt = engine.serpent.segments.length;
         const reviveLabel = previewCnt > curCnt
@@ -3741,7 +3771,7 @@ export class CanvasUiRenderer {
         this.addButton('revive_ad', x + 32, btnY, mw - 64, bh, reviveLabel, '#fb923c', '#ea580c', '#ffffff', fs);
         btnY += step;
       }
-      if (canDouble) {
+      if (this.adsAvailable && canDouble) {
         this.addButton('double_coins_ad', x + 32, btnY, mw - 64, bh, `▶ 看广告本局金币 ×2（+${engine.lastRunCoins}）`, '#fde047', '#ca8a04', INK, fs);
         btnY += step;
       }

@@ -142,6 +142,11 @@ export class SoundEngine {
   private readonly voices = new VoiceBudget();
   private samplesLoading = false;
   private bgmLoading = false;
+  private sampleRetryCount = 0;
+  private bgmRetryCount = 0;
+  private readonly isWebKit = typeof navigator !== 'undefined'
+    && /AppleWebKit/i.test(navigator.userAgent ?? '')
+    && !/Chrome|Chromium|Edg|OPR|CriOS|FxiOS/i.test(navigator.userAgent ?? '');
   private activeBgm: ActiveBgmTrack | null = null;
   private desiredBgm: BgmKey | null = null;
   private boostWasActive = false;
@@ -793,34 +798,67 @@ export class SoundEngine {
     if (muted) this.stopBgm(0.12);
   }
 
+  private configureAudioSession(): void {
+    try {
+      const nav = globalThis.navigator as (Navigator & { audioSession?: { type: string } }) | undefined;
+      if (nav?.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // Ignore environments without navigator.audioSession
+    }
+  }
+
   unlock(): void {
+    this.configureAudioSession();
     if (!this.audio) {
       const host = globalThis as unknown as {
         AudioContext?: typeof AudioContext;
         webkitAudioContext?: typeof AudioContext;
         wx?: { createWebAudioContext?: () => AudioContext };
       };
-      if (host.wx?.createWebAudioContext) {
+      // Prefer standard Web AudioContext in WebView / TapTap H5 (TapTap containers may also inject `window.wx`!).
+      // Only fall back to `wx.createWebAudioContext()` in pure DOM-less MiniGame runtimes.
+      const Ctor = host.AudioContext ?? host.webkitAudioContext;
+      if (Ctor) {
+        try {
+          this.audio = new Ctor();
+        } catch {
+          this.audio = null;
+        }
+      }
+      if (!this.audio && host.wx?.createWebAudioContext) {
         try {
           this.audio = host.wx.createWebAudioContext();
         } catch {
           this.audio = null;
         }
-      } else {
-        const Ctor = host.AudioContext ?? host.webkitAudioContext;
-        if (Ctor) this.audio = new Ctor();
       }
       if (this.audio) {
         this.setupBusGraph(this.audio);
+        const ctx = this.audio;
+        if (typeof ctx.addEventListener === 'function') {
+          ctx.addEventListener('statechange', () => {
+            const st = ctx.state as string;
+            const visible = typeof document === 'undefined' || !document.hidden;
+            if (visible && !this.muted && (st === 'interrupted' || st === 'suspended') && typeof ctx.resume === 'function') {
+              this.configureAudioSession();
+              void ctx.resume().catch(() => {});
+            }
+          });
+        }
       }
-    } else if (this.audio.state === 'suspended' && typeof this.audio.resume === 'function') {
-      void this.audio.resume();
+    } else {
+      const st = this.audio.state as string;
+      if ((st === 'suspended' || st === 'interrupted') && typeof this.audio.resume === 'function') {
+        void this.audio.resume().catch(() => {});
+      }
     }
-    if (this.audio && !this.samplesLoading) {
+    if (this.audio && !this.samplesLoading && this.samples.size < SFX_KEYS.length && this.sampleRetryCount < 3) {
       this.samplesLoading = true;
       void this.preloadSamples(this.audio);
     }
-    if (this.audio && !this.bgmLoading) {
+    if (this.audio && !this.bgmLoading && this.bgmBuffers.size < BGM_KEYS.length && this.bgmRetryCount < 3) {
       this.bgmLoading = true;
       void this.preloadBgm(this.audio);
     }
@@ -990,6 +1028,7 @@ export class SoundEngine {
     if (typeof audio.createWaveShaper === 'function') {
       const limiter = audio.createWaveShaper();
       limiter.curve = Float32Array.from({ length: 1025 }, (_, i) => 0.94 * Math.tanh((i - 512) / 480));
+      limiter.oversample = 'none';
       comp.connect(limiter);
       limiter.connect(master);
     } else comp.connect(master);
@@ -1063,8 +1102,47 @@ export class SoundEngine {
     }
   }
 
-  /** Cross-platform binary audio loader: supports both Web `fetch` and WeChat MiniGame `wx.getFileSystemManager().readFile`. */
+  /**
+   * Cross-platform binary audio loader:
+   * 1. In WebView / TapTap H5 (where `window.wx` may also be injected by the host!), try standard `fetch` first.
+   * 2. Fall back to `XMLHttpRequest('arraybuffer')` for custom WebView/local schemes where `fetch` blocks relative URLs.
+   * 3. Fall back to WeChat MiniGame `wx.getFileSystemManager().readFile` for pure DOM-less MiniGame runtimes.
+   */
   private async readAudioBytes(relPath: string): Promise<ArrayBuffer | null> {
+    if (typeof fetch === 'function') {
+      try {
+        const res = await fetch(relPath);
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          if (buf && buf.byteLength > 0) return buf;
+        }
+      } catch {
+        // Fall through to XHR / wx.getFileSystemManager
+      }
+    }
+
+    if (typeof XMLHttpRequest === 'function') {
+      const xhrBuf = await new Promise<ArrayBuffer | null>((resolve) => {
+        try {
+          const xhr = new XMLHttpRequest();
+          xhr.open('GET', relPath, true);
+          xhr.responseType = 'arraybuffer';
+          xhr.onload = () => {
+            if ((xhr.status === 200 || xhr.status === 0) && xhr.response instanceof ArrayBuffer && xhr.response.byteLength > 0) {
+              resolve(xhr.response);
+            } else {
+              resolve(null);
+            }
+          };
+          xhr.onerror = () => resolve(null);
+          xhr.send();
+        } catch {
+          resolve(null);
+        }
+      });
+      if (xhrBuf) return xhrBuf;
+    }
+
     const wxHost = (globalThis as unknown as {
       wx?: {
         getFileSystemManager?: () => {
@@ -1082,7 +1160,7 @@ export class SoundEngine {
         try {
           wxHost.getFileSystemManager!().readFile({
             filePath: cleanPath,
-            success: (res) => resolve(res.data instanceof ArrayBuffer ? res.data : null),
+            success: (res) => resolve(res.data instanceof ArrayBuffer && res.data.byteLength > 0 ? res.data : null),
             fail: () => resolve(null),
           });
         } catch {
@@ -1090,43 +1168,66 @@ export class SoundEngine {
         }
       });
     }
-    if (typeof fetch !== 'function') return null;
-    try {
-      const res = await fetch(relPath);
-      if (!res.ok) return null;
-      return await res.arrayBuffer();
-    } catch {
-      return null;
-    }
+    return null;
+  }
+
+  private decodeAudioBuffer(audio: AudioContext, raw: ArrayBuffer): Promise<AudioBuffer> {
+    const copy = raw.slice(0);
+    return new Promise<AudioBuffer>((resolve, reject) => {
+      try {
+        const maybePromise = audio.decodeAudioData(
+          copy,
+          (decoded) => resolve(decoded),
+          (err) => reject(err ?? new Error('decodeAudioData failed')),
+        );
+        if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+          (maybePromise as Promise<AudioBuffer>).then(resolve, reject);
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
   }
 
   private async preloadSamples(audio: AudioContext): Promise<void> {
-    await Promise.all(SFX_KEYS.map(async (key) => {
-      try {
-        const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
-        if (!arr) return;
-        const decoded = await audio.decodeAudioData(arr);
-        this.samples.set(key, decoded);
-      } catch (err) {
-        if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load SFX ${key}:`, err);
-      }
-    }));
+    try {
+      await Promise.all(SFX_KEYS.map(async (key) => {
+        if (this.samples.has(key)) return;
+        try {
+          const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
+          if (!arr) return;
+          const decoded = await this.decodeAudioBuffer(audio, arr);
+          this.samples.set(key, decoded);
+        } catch (err) {
+          if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load SFX ${key}:`, err);
+        }
+      }));
+    } finally {
+      this.samplesLoading = false;
+      if (this.samples.size < SFX_KEYS.length) this.sampleRetryCount += 1;
+    }
   }
 
   private async preloadBgm(audio: AudioContext): Promise<void> {
-    await Promise.all(BGM_KEYS.map(async (key) => {
-      try {
-        const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
-        if (!arr) return;
-        const decoded = await audio.decodeAudioData(arr);
-        this.bgmBuffers.set(key, decoded);
-        if (this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
-          this.crossfadeToBgm(key, decoded, 0.5, key !== 'bgm_boss_intro');
+    try {
+      await Promise.all(BGM_KEYS.map(async (key) => {
+        if (this.bgmBuffers.has(key)) return;
+        try {
+          const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
+          if (!arr) return;
+          const decoded = await this.decodeAudioBuffer(audio, arr);
+          this.bgmBuffers.set(key, decoded);
+          if (this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
+            this.crossfadeToBgm(key, decoded, 0.5, key !== 'bgm_boss_intro');
+          }
+        } catch (err) {
+          if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load BGM ${key}:`, err);
         }
-      } catch (err) {
-        if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load BGM ${key}:`, err);
-      }
-    }));
+      }));
+    } finally {
+      this.bgmLoading = false;
+      if (this.bgmBuffers.size < BGM_KEYS.length) this.bgmRetryCount += 1;
+    }
   }
 
   /** Instant kill-switch to revert all per-serpent head-breath DSP back to 100% raw original buffer */
@@ -1208,7 +1309,8 @@ export class SoundEngine {
   ): void {
     const audio = this.audio;
     if (this.muted || this.sfxVolumeScale <= 0.001 || !audio || audio.state !== 'running') return;
-    const start = audio.currentTime + Math.max(0, delaySec);
+    const lookahead = this.isWebKit ? 0.005 : 0;
+    const start = audio.currentTime + Math.max(lookahead, delaySec);
     const ms = start * 1000;
     if (category !== 'arc' && ms - (this.lastPlayedAt.get(key) ?? -Infinity) < (KEY_COOLDOWN_MS[key] ?? 0)) return;
     const release = this.voices.reserve(category, ms);
@@ -1221,7 +1323,7 @@ export class SoundEngine {
       ? (this.orbitalGain ?? this.sfxGain ?? this.compressor ?? audio.destination)
       : (this.sfxGain ?? this.compressor ?? audio.destination);
     gain.connect(dest);
-    const rate = baseRate * (1 + (Math.random() * 2 - 1) * pitchJitter);
+    const rate = Math.fround(baseRate * (1 + (Math.random() * 2 - 1) * pitchJitter));
     if (buffer) {
       const source = audio.createBufferSource();
       source.buffer = buffer;

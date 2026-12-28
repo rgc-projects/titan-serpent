@@ -17,6 +17,7 @@ export interface ArmoryHangarHost {
   armorySlot: number;
   armoryPreviewSkin: ThemeId | null;
   armoryDrag: ArmoryDragState | null;
+  adsAvailable: boolean;
   conflicts: number[];
   hitRects: HitRect[];
   safeArea: SafeAreaInsets;
@@ -968,7 +969,9 @@ export class ArmoryHangarRenderer {
 
     // Subtle skin preview badge floating above the snake when viewing a locked skin!
     if (!skinUnlocked) {
-      const bannerTxt = `预览皮肤 · ${SERPENTS[skin].name}（看广告解锁 ${skinAds}/3）`;
+      const bannerTxt = host.adsAvailable
+        ? `预览皮肤 · ${SERPENTS[skin].name}（看广告解锁 ${skinAds}/3）`
+        : `预览皮肤 · ${SERPENTS[skin].name}（点击右下角免费解锁）`;
       ctx.save();
       ctx.font = `800 ${Math.round(12 * s)}px system-ui, sans-serif`;
       const bw = ctx.measureText(bannerTxt).width + Math.round(24 * s);
@@ -1394,19 +1397,19 @@ export class ArmoryHangarRenderer {
       ? {
           id: `armory:ad_unlock_skin:${skin}` as UiActionId,
           title: `解锁 ${SERPENTS[skin].name}`,
-          price: `▶ 看广告 (${skinAds}/3)`,
+          price: host.adsAvailable ? `▶ 看广告 (${skinAds}/3)` : '✓ 免费解锁',
           glyph: 'skin' as const,
           accent: '#e879f9',
           priceCol: '#fde047',
         }
       : {
           id: 'armory:assist' as UiActionId,
-          title: '每日广告助力',
+          title: host.adsAvailable ? '每日广告助力' : '每日军械补给',
           price: a.adDiscountPack
             ? (portrait ? '✓ 7折生效中' : '✓ 7折券生效中')
             : fullCap
-              ? (portrait ? '▶ 领2次免费抽' : '▶ 领 2 次免费抽')
-              : (portrait ? '▶ 免费抽+7折' : '▶ 免费抽 + 7折扩编'),
+              ? (portrait ? (host.adsAvailable ? '▶ 领2次免费抽' : '领2次免费抽') : (host.adsAvailable ? '▶ 领 2 次免费抽' : '免费领 2 次抽核'))
+              : (portrait ? (host.adsAvailable ? '▶ 免费抽+7折' : '免费抽+7折') : (host.adsAvailable ? '▶ 免费抽 + 7折扩编' : '免费抽 + 7折扩编')),
           glyph: 'ad' as const,
           accent: a.adDiscountPack ? '#34d399' : '#a855f7',
           priceCol: a.adDiscountPack ? '#6ee7b7' : '#fde047',

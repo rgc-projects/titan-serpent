@@ -87,6 +87,26 @@ async function bootstrap(): Promise<void> {
   engine.events.on('core:mixed', () => checkpointPersist(false));
   engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
 
+  // Probe CSS env(safe-area-inset-*) once per resize so full-screen notched WebViews work even if host omits JS safeArea
+  const probeEnvSafe = (): { top: number; bottom: number; left: number; right: number } => {
+    try {
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
+      document.body.appendChild(el);
+      const cs = window.getComputedStyle(el);
+      const res = {
+        top: parseFloat(cs.paddingTop) || 0,
+        right: parseFloat(cs.paddingRight) || 0,
+        bottom: parseFloat(cs.paddingBottom) || 0,
+        left: parseFloat(cs.paddingLeft) || 0,
+      };
+      el.remove();
+      return res;
+    } catch {
+      return { top: 0, right: 0, bottom: 0, left: 0 };
+    }
+  };
+
   const updateViewport = (): void => {
     const cssW = Math.max(1, window.innerWidth);
     const cssH = Math.max(1, window.innerHeight);
@@ -95,13 +115,35 @@ async function bootstrap(): Promise<void> {
     engine.setViewport(width, height, cssW, cssH);
     renderer.resize(width, height, window.devicePixelRatio || 1, cssW, cssH);
     const insets = sdk.platform.getSafeInsets();
+    const envSafe = probeEnvSafe();
+    const isPortrait = cssH > cssW;
+    const isTallFullScreen = isPortrait && cssH / cssW >= 1.85;
+    const gHost = globalThis as unknown as { tap?: unknown; wx?: unknown };
+    const inMiniHost = Boolean(
+      insets.hasCapsule || gHost.tap || gHost.wx || /TapTap|MiniGame/i.test(navigator.userAgent ?? ''),
+    );
+    // Clear TapTap/WeChat top-right capsule (`... | O`) cleanly on full-screen phones!
+    const topCss = Math.max(
+      insets.top,
+      envSafe.top,
+      insets.hasCapsule ? insets.capsuleBottom : 0,
+      isPortrait && inMiniHost ? 52 : 0,
+    );
+    // Keep bottom HUD clear of full-screen corner radius & home indicator gesture bar
+    const bottomCss = Math.max(
+      insets.bottom,
+      envSafe.bottom,
+      isTallFullScreen ? 24 : isPortrait && sdk.platform.isTouchDevice() ? 14 : 0,
+    );
+    const leftCss = Math.max(insets.left, envSafe.left);
+    const rightCss = Math.max(insets.right, envSafe.right);
     const sx = width / cssW;
     const sy = height / cssH;
     ui.setSafeArea({
-      top: insets.top * sy,
-      bottom: insets.bottom * sy,
-      left: insets.left * sx,
-      right: insets.right * sx,
+      top: topCss * sy,
+      bottom: bottomCss * sy,
+      left: leftCss * sx,
+      right: rightCss * sx,
     });
   };
   updateViewport();
@@ -110,11 +152,12 @@ async function bootstrap(): Promise<void> {
   let resumeAfterModal = false;
   let toast = '';
   let toastTimer = 0;
-  let dragging = false;
-  let steering = false;
   let keyboardSteering = false;
-  let activePointerId: number | null = null;
-  let pendingWorldTap: { x: number; y: number } | null = null;
+  // Multi-touch independent pointer channels: steering (left thumb) NEVER blocks UI buttons, boost, quick-dock, or core dragging (right thumb)!
+  let armoryPointerId: number | null = null;
+  let steerPointerId: number | null = null;
+  let dragPointerId: number | null = null;
+  let pendingWorldTap: { pointerId: number; x: number; y: number } | null = null;
   let adBusy = false;
   let labSuspended = false;
   let soundMutedBeforeLab = false;
@@ -136,6 +179,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const armoryAction = createArmoryActions(engine, ui, () => save, persist, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
     else if (ev === 'hover_sell') sound.playCoreHover('sell');
@@ -340,106 +384,145 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (action.startsWith('select_theme:')) { const id = action.slice(13) as ThemeId; if (engine.setActiveTheme(id)) { persist(); showToast(`已切换战场：${getThemeProfile(id).name}`); } return; }
-    if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; if (await rewarded(`trial_${id}`) && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } return; }
+    if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; if ((!ui.adsAvailable || await rewarded(`trial_${id}`)) && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } return; }
     if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; if (await rewarded(`unlock_${id}`)) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(); } return; }
     if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const profile = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= profile.unlockCoins; engine.setActiveTheme(id); persist(); } return; }
     if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const remaining = engine.purchaseMetaUpgrade(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('核心底盘升级成功！'); } return; }
     if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const remaining = engine.purchaseTacticalTech(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('战术科技研发成功！'); } }
   };
 
+  const safeCapture = (pointerId: number): void => {
+    try { canvas.setPointerCapture(pointerId); } catch { /* ignore unsupported synthetic pointers */ }
+  };
+
   canvas.addEventListener('pointerdown', (event) => {
     sound.unlock();
     if (!bootComplete) return;
     const point = logicalPoint(event);
-    if (!event.isPrimary || activePointerId !== null || dragging || steering) return;
-    if (modal === 'armory' && ui.beginArmoryDrag(engine, point.x, point.y)) {
-      activePointerId = event.pointerId;
-      canvas.setPointerCapture(event.pointerId);
+    const pid = event.pointerId;
+    if (pid === armoryPointerId || pid === dragPointerId || pid === steerPointerId) return;
+
+    // 1. Armory modal drag (single pointer inside modal)
+    if (modal === 'armory' && armoryPointerId === null && ui.beginArmoryDrag(engine, point.x, point.y)) {
+      armoryPointerId = pid;
+      safeCapture(pid);
       return;
     }
+
+    // 2. HUD / UI buttons ALWAYS respond immediately on ANY finger (even while left thumb holds joystick!)
     const action = ui.hitTest(point.x, point.y);
-    if (action) { void handleAction(action); return; }
+    if (action) {
+      void handleAction(action);
+      return;
+    }
+
     if (engine.phase !== 'playing' || modal !== 'none') return;
 
     const world = engine.screenToWorld(point.x, point.y);
-    const drop = engine.findAirdropAt(world.x, world.y);
-    if (drop && engine.beginDragFromAirdrop(drop.id, point.x, point.y)) {
-      dragging = true;
-      activePointerId = event.pointerId;
-      engine.updateDrag(point.x, point.y);
-      canvas.setPointerCapture(event.pointerId);
-      return;
-    }
-    const steerPriority = engine.shouldPrioritizeJoystickAt(point.x, point.y);
-    if (!steerPriority) {
-      const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
-      if (segHit && engine.beginDragFromSegment(segHit.segment.id, point.x, point.y)) {
-        dragging = true;
-        activePointerId = event.pointerId;
+
+    // 3. Dragging an airdrop core (works simultaneously while another finger steers!)
+    if (dragPointerId === null) {
+      const drop = engine.findAirdropAt(world.x, world.y);
+      if (drop && engine.beginDragFromAirdrop(drop.id, point.x, point.y)) {
+        dragPointerId = pid;
         engine.updateDrag(point.x, point.y);
-        canvas.setPointerCapture(event.pointerId);
+        safeCapture(pid);
         return;
       }
-      // Tap-vs-Drag disambiguation: remember touchdown world coords and fire focus-tap on pointerup only if never dragged past deadzone!
-      pendingWorldTap = { x: world.x, y: world.y };
-    } else {
-      pendingWorldTap = null;
     }
 
-    // Floating virtual joystick: works in BOTH Manual mode and Auto-Cruise (seamless temporary manual override!)
-    steering = true;
-    activePointerId = event.pointerId;
+    // 4. Dragging a serpent segment (works simultaneously while steering, unless touch is in dodge-steer zone)
+    const steerPriority = engine.shouldPrioritizeJoystickAt(point.x, point.y);
+    if (!steerPriority && dragPointerId === null) {
+      const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
+      if (segHit && engine.beginDragFromSegment(segHit.segment.id, point.x, point.y)) {
+        dragPointerId = pid;
+        engine.updateDrag(point.x, point.y);
+        safeCapture(pid);
+        return;
+      }
+    }
+
+    // 5. If joystick is ALREADY held by another finger, a second tap on the battlefield acts as focus-target tap!
+    if (steerPointerId !== null) {
+      engine.handleWorldTap(world.x, world.y);
+      return;
+    }
+
+    // 6. Floating anchored virtual joystick (works in BOTH Manual & Auto-Cruise; tap-vs-drag disambiguated via everEngaged)
+    pendingWorldTap = steerPriority ? null : { pointerId: pid, x: world.x, y: world.y };
+    steerPointerId = pid;
     keyboardSteering = false;
     engine.beginTouchJoystick(point.x, point.y);
-    canvas.setPointerCapture(event.pointerId);
+    safeCapture(pid);
   });
 
   canvas.addEventListener('pointermove', (event) => {
     if (!bootComplete) return;
-    if (activePointerId !== null ? event.pointerId !== activePointerId : !event.isPrimary) return;
-    const point = logicalPoint(event);
-    if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(point.x, point.y); return; }
-    if (dragging) engine.updateDrag(point.x, point.y);
-    else if (steering) engine.updateTouchJoystick(point.x, point.y);
+    const pid = event.pointerId;
+    if (pid === armoryPointerId && ui.isArmoryPointerActive) {
+      const point = logicalPoint(event);
+      ui.moveArmoryDrag(point.x, point.y);
+      return;
+    }
+    if (pid === dragPointerId) {
+      const point = logicalPoint(event);
+      engine.updateDrag(point.x, point.y);
+      return;
+    }
+    if (pid === steerPointerId) {
+      const point = logicalPoint(event);
+      engine.updateTouchJoystick(point.x, point.y);
+    }
   });
 
   const release = (event?: PointerEvent): void => {
-    if (event) {
-      if (activePointerId !== null ? event.pointerId !== activePointerId : !event.isPrimary) return;
-    }
     const isUp = event?.type === 'pointerup';
-    activePointerId = null;
-    if (ui.isArmoryPointerActive) {
-      pendingWorldTap = null;
-      if (isUp && event) {
-        const p = logicalPoint(event);
-        ui.moveArmoryDrag(p.x, p.y);
-        const dropAction = ui.endArmoryDrag();
-        if (dropAction) void handleAction(dropAction);
-      } else {
-        ui.cancelArmoryDrag();
+    const pid = event?.pointerId ?? null;
+
+    // Release Armory channel
+    if (armoryPointerId !== null && (pid === null || pid === armoryPointerId)) {
+      armoryPointerId = null;
+      if (ui.isArmoryPointerActive) {
+        if (isUp && event) {
+          const p = logicalPoint(event);
+          ui.moveArmoryDrag(p.x, p.y);
+          const dropAction = ui.endArmoryDrag();
+          if (dropAction) void handleAction(dropAction);
+        } else {
+          ui.cancelArmoryDrag();
+        }
       }
-      return;
+      if (pid !== null) return;
     }
-    if (dragging) {
-      pendingWorldTap = null;
+
+    // Release Core/Segment Drag channel (leaves active joystick untouched!)
+    if (dragPointerId !== null && (pid === null || pid === dragPointerId)) {
+      dragPointerId = null;
       if (isUp && event) {
         const p = logicalPoint(event);
         engine.updateDrag(p.x, p.y);
         engine.endDrag();
-      } else engine.cancelDrag();
-      dragging = false;
+      } else {
+        engine.cancelDrag();
+      }
+      if (pid !== null) return;
     }
-    if (steering) {
-      const shouldTap = isUp && pendingWorldTap !== null && !engine.touchJoystick.everEngaged;
-      const tapWorld = pendingWorldTap;
-      steering = false;
+
+    // Release Virtual Joystick channel (leaves active drag untouched!)
+    if (steerPointerId !== null && (pid === null || pid === steerPointerId)) {
+      const tapMatch = pendingWorldTap && (pid === null || pendingWorldTap.pointerId === pid) ? pendingWorldTap : null;
+      const shouldTap = isUp && tapMatch !== null && !engine.touchJoystick.everEngaged;
+      steerPointerId = null;
       pendingWorldTap = null;
       engine.endTouchJoystick(!isUp);
-      if (shouldTap && tapWorld && engine.phase === 'playing' && modal === 'none') {
-        engine.handleWorldTap(tapWorld.x, tapWorld.y);
+      if (shouldTap && tapMatch && engine.phase === 'playing' && modal === 'none') {
+        engine.handleWorldTap(tapMatch.x, tapMatch.y);
       }
-    } else {
+      if (pid !== null) return;
+    }
+
+    if (pid === null) {
       pendingWorldTap = null;
     }
   };
@@ -564,7 +647,7 @@ async function bootstrap(): Promise<void> {
       const joy = engine.touchJoystick;
       engine.setSteeringInput({
         steerTarget: null,
-        steerDir: steering && joy.active && joy.engaged && joy.magnitude > 0
+        steerDir: steerPointerId !== null && joy.active && joy.engaged && joy.magnitude > 0
           ? { x: joy.dirX, y: joy.dirY }
           : null,
       });

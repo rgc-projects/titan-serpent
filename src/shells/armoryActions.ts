@@ -42,7 +42,7 @@ function localDay(): string {
 
 export function createArmoryActions(
   engine: GameEngine,
-  ui: Pick<CanvasUiRenderer, 'armorySlot' | 'vanguard' | 'conflicts'> & Partial<Pick<CanvasUiRenderer, 'armoryPage' | 'armoryPresetsOpen' | 'armoryPreviewSkin' | 'scrollArmoryBy' | 'triggerArmoryPulse' | 'triggerArmoryRitual'>>,
+  ui: Pick<CanvasUiRenderer, 'armorySlot' | 'vanguard' | 'conflicts'> & Partial<Pick<CanvasUiRenderer, 'armoryPage' | 'armoryPresetsOpen' | 'armoryPreviewSkin' | 'adsAvailable' | 'scrollArmoryBy' | 'triggerArmoryPulse' | 'triggerArmoryRitual'>>,
   getSave: () => GameSaveV2,
   persist: () => void,
   toast: (text: string) => void,
@@ -116,7 +116,9 @@ export function createArmoryActions(
       }
       ui.armoryPreviewSkin = target;
       const prog = engine.serpentAdProgress[target] ?? 0;
-      return toast(`正在预览 ${SERPENTS[target].name}，点击右下角看广告永久解锁（${prog}/3）`);
+      return toast(ui.adsAvailable !== false
+        ? `正在预览 ${SERPENTS[target].name}，点击右下角看广告永久解锁（${prog}/3）`
+        : `正在预览 ${SERPENTS[target].name}，点击右下角即可免费解锁体验`);
     }
 
     if (kind === 'ad_unlock_skin') {
@@ -126,6 +128,15 @@ export function createArmoryActions(
         ui.armoryPreviewSkin = null;
         persist();
         return toast(`✓ 已装备 ${SERPENTS[target].name}`);
+      }
+      if (ui.adsAvailable === false) {
+        while (!engine.isSerpentUnlocked(target)) {
+          engine.recordSerpentAd(target);
+        }
+        ui.armoryPreviewSkin = null;
+        sound?.playUpgrade();
+        persist();
+        return toast(`✓ 已免费解锁并装备 ${SERPENTS[target].name}！`);
       }
       pending = true;
       try {
@@ -328,7 +339,18 @@ export function createArmoryActions(
     if (kind === 'assist' || kind === 'vanguard') {
       const date = localDay();
       if (kind === 'assist' && date <= a.dailyAdDate) {
-        return toast('今日广告助力已领取，明天再来吧');
+        return toast(ui.adsAvailable !== false ? '今日广告助力已领取，明天再来吧' : '今日军械补给已领取，明天再来吧');
+      }
+      if (kind === 'assist' && ui.adsAvailable === false) {
+        const reward = armory.claimDailyAd(date);
+        if (reward) {
+          sound?.playUpgrade();
+          persist();
+          return toast(reward === 'pack_and_roll'
+            ? '✓ 每日补给到账！获得 1 次免费抽核 + 下次扩编 7 折券！'
+            : '✓ 每日补给到账！获得 2 次免费抽取星核！');
+        }
+        return;
       }
       pending = true;
       try {

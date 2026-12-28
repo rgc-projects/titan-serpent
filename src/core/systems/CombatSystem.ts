@@ -1904,14 +1904,17 @@ export class CombatSystem {
           seg.fireCooldown = 0.18;
           continue;
         }
-        // Lightweight local heal pulses ONLY (no cross-screen green tether spiderwebs!):
-        // emit subtle local pulse on segments that actually recovered HP, capped cleanly for 200-segment 60FPS!
+        // Crisp local heal pulses on both emitter & healed segments (zero cross-screen green spiderwebs, 60FPS-capped!)
         let activeHealVfx = 0;
         for (const f of this.vfx) if (f.kind === 'heal') activeHealVfx += 1;
-        const maxHealVfx = serpent.segments.length >= 40 ? 6 : 12;
+        const maxHealVfx = serpent.segments.length >= 40 ? 8 : 14;
+        if (activeHealVfx < maxHealVfx) {
+          this.pushVfx('heal', seg.x, seg.y, 32, '#4ade80', 0.40);
+          activeHealVfx += 1;
+        }
         for (const t of healed) {
           if (t.healedHp <= 0 || activeHealVfx >= maxHealVfx) continue;
-          this.pushVfx('heal', t.x, t.y, 26, '#35cb7e', 0.34);
+          this.pushVfx('heal', t.x, t.y, 40, '#35cb7e', 0.55);
           activeHealVfx += 1;
         }
         seg.fireCooldown = spec.cooldown;

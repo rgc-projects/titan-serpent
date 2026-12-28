@@ -524,40 +524,94 @@ export class VfxRenderer {
             ctx.fill();
           }
         } else if (fx.kind === 'heal' && skin === 'cyber') {
-          // Cyber Nano Matrix: converging geometric cyan-emerald brackets
-          const cr = fx.radius * (1.05 - p * 0.62);
-          ctx.strokeStyle = '#2dd4bf';
-          ctx.lineWidth = 2.4;
+          // Cyber Nano Matrix: bright converging emerald-cyan brackets + crisp outlined '+' emblem
+          const cr = fx.radius * (1.12 - p * 0.52);
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const hg = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, fx.radius * 0.95);
+          hg.addColorStop(0, 'rgba(45, 212, 191, 0.36)');
+          hg.addColorStop(1, 'rgba(45, 212, 191, 0)');
+          ctx.fillStyle = hg;
+          ctx.beginPath();
+          ctx.arc(fx.x, fx.y, fx.radius * 0.95, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          ctx.strokeStyle = '#5eead4';
+          ctx.lineWidth = 3.2;
           for (let k = 0; k < 4; k += 1) {
             const a = (k * Math.PI) / 2 + Math.PI / 4;
             ctx.beginPath();
-            ctx.arc(fx.x, fx.y, cr, a - 0.32, a + 0.32);
+            ctx.arc(fx.x, fx.y, cr, a - 0.38, a + 0.38);
             ctx.stroke();
           }
+          ctx.font = '900 22px system-ui';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#042f2e';
+          ctx.lineWidth = 4.2;
+          ctx.strokeText('+', fx.x, fx.y - 8 - p * 28);
+          ctx.fillStyle = '#5eead4';
+          ctx.fillText('+', fx.x, fx.y - 8 - p * 28);
         } else if (fx.kind === 'heal' && skin === 'alien') {
-          // Alien Symbiont: glowing emerald life-motes flowing inward toward segment!
+          // Alien Symbiont: luminous emerald life-aura + inward motes + crisp outlined '+'
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const ag = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, fx.radius * 0.95);
+          ag.addColorStop(0, 'rgba(74, 222, 128, 0.38)');
+          ag.addColorStop(1, 'rgba(74, 222, 128, 0)');
+          ctx.fillStyle = ag;
           ctx.beginPath();
-          ctx.arc(fx.x, fx.y, fx.radius * (0.95 - p * 0.45), 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(74, 222, 128, 0.55)';
-          ctx.lineWidth = 2;
+          ctx.arc(fx.x, fx.y, fx.radius * 0.95, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          ctx.beginPath();
+          ctx.arc(fx.x, fx.y, fx.radius * (1.02 - p * 0.42), 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(134, 239, 172, 0.82)';
+          ctx.lineWidth = 2.8;
           ctx.stroke();
-          ctx.fillStyle = '#a3e635';
+          ctx.fillStyle = '#bef264';
           for (let k = 0; k < 5 && this.particles > 0; k += 1, this.particles -= 1) {
             const a = (k / 5) * Math.PI * 2 + p * 2.4;
-            const dist = fx.radius * (1 - p * 0.78);
+            const dist = fx.radius * (1 - p * 0.72);
             ctx.beginPath();
-            ctx.arc(fx.x + Math.cos(a) * dist, fx.y + Math.sin(a) * dist, 3.2 * fade + 1.2, 0, Math.PI * 2);
+            ctx.arc(fx.x + Math.cos(a) * dist, fx.y + Math.sin(a) * dist, 3.8 * fade + 1.5, 0, Math.PI * 2);
             ctx.fill();
           }
+          ctx.font = '900 22px system-ui';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#052e16';
+          ctx.lineWidth = 4.2;
+          ctx.strokeText('+', fx.x, fx.y - 8 - p * 28);
+          ctx.fillStyle = '#86efac';
+          ctx.fillText('+', fx.x, fx.y - 8 - p * 28);
         } else {
-          ctx.beginPath();
-          ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
-          ctx.stroke();
           if (fx.kind === 'heal') {
-            ctx.fillStyle = '#35cb7e';
-            ctx.font = '900 16px system-ui';
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+            const ig = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, rad * 1.05);
+            ig.addColorStop(0, 'rgba(74, 222, 128, 0.40)');
+            ig.addColorStop(0.65, 'rgba(34, 197, 94, 0.22)');
+            ig.addColorStop(1, 'rgba(34, 197, 94, 0)');
+            ctx.fillStyle = ig;
+            ctx.beginPath();
+            ctx.arc(fx.x, fx.y, rad * 1.05, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+            ctx.beginPath();
+            ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
+            ctx.strokeStyle = '#4ade80';
+            ctx.lineWidth = 3.8 * fade + 1.4;
+            ctx.stroke();
+            ctx.font = '900 23px system-ui';
             ctx.textAlign = 'center';
-            ctx.fillText('+', fx.x, fx.y - p * 22);
+            ctx.strokeStyle = '#052e16';
+            ctx.lineWidth = 4.5;
+            ctx.strokeText('+', fx.x, fx.y - 8 - p * 30);
+            ctx.fillStyle = '#86efac';
+            ctx.fillText('+', fx.x, fx.y - 8 - p * 30);
+          } else {
+            ctx.beginPath();
+            ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
+            ctx.stroke();
           }
         }
         ctx.restore();

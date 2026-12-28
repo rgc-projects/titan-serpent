@@ -74,9 +74,11 @@ async function bootstrapMiniGame(): Promise<void> {
   } catch {
     if (sys.statusBarHeight) capsuleClearTop = Math.max(capsuleClearTop, sys.statusBarHeight + 36);
   }
+  const isTallPortrait = sys.windowHeight > sys.windowWidth && sys.windowHeight / Math.max(1, sys.windowWidth) >= 1.85;
+  const bottomSafeCss = Math.max(insets.bottom, isTallPortrait ? 24 : 0);
   ui.setSafeArea({
     top: capsuleClearTop * sy,
-    bottom: insets.bottom * sy,
+    bottom: bottomSafeCss * sy,
     left: insets.left * sx,
     right: insets.right * sx,
   });
@@ -98,14 +100,15 @@ async function bootstrapMiniGame(): Promise<void> {
 
   let modal: UiModal = 'none';
   let resumeAfterModal = false;
-  let dragging = false;
-  let steering = false;
-  let activeTouchId: number | null = null;
-  let pendingWorldTap: { x: number; y: number } | null = null;
+  let armoryTouchId: number | null = null;
+  let steerTouchId: number | null = null;
+  let dragTouchId: number | null = null;
+  let pendingWorldTap: { touchId: number; x: number; y: number } | null = null;
   let toast = '';
   let toastTimer = 0;
   let bootComplete = false;
   const bootStartMs = Date.now();
+  ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   const showToast = (text: string): void => { toast = text; toastTimer = 2.2; };
 
   const persist = (bank = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): void => {
@@ -146,8 +149,9 @@ async function bootstrapMiniGame(): Promise<void> {
     engine.cancelDrag();
     engine.endTouchJoystick(true);
     engine.setSteeringInput({ steerTarget: null, steerDir: null });
-    dragging = steering = false;
-    activeTouchId = null;
+    armoryTouchId = null;
+    steerTouchId = null;
+    dragTouchId = null;
     pendingWorldTap = null;
   };
   const handleHide = (): void => {
@@ -337,7 +341,7 @@ async function bootstrapMiniGame(): Promise<void> {
       }
     }
     else if (action.startsWith('select_theme:')) { engine.setActiveTheme(action.slice(13) as ThemeId); persist(false); }
-    else if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; const res = await sdk.ads.showRewarded(`trial_${id}`); if (res.rewarded && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } }
+    else if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; const ok = !ui.adsAvailable || (await sdk.ads.showRewarded(`trial_${id}`)).rewarded; if (ok && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } }
     else if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; const res = await sdk.ads.showRewarded(`unlock_${id}`); if (res.rewarded) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(false); } }
     else if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const p = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= p.unlockCoins; engine.setActiveTheme(id); persist(false); } }
     else if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const rem = engine.purchaseMetaUpgrade(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
@@ -347,91 +351,118 @@ async function bootstrapMiniGame(): Promise<void> {
   const touchIdOf = (t: MiniTouch): number => t.identifier ?? 0;
 
   wxApi?.onTouchStart?.((ev) => {
-    const touch = ev.changedTouches?.[0] ?? ev.touches[0];
-    if (!touch || activeTouchId !== null || dragging || steering || !bootComplete) return;
+    if (!bootComplete) return;
+    const touches = ev.changedTouches?.length ? ev.changedTouches : ev.touches;
+    if (!touches?.length) return;
     sound.unlock();
-    const p = mapTouch(touch);
-    if (modal === 'armory' && ui.beginArmoryDrag(engine, p.x, p.y)) {
-      activeTouchId = touchIdOf(touch);
-      return;
-    }
-    const action = ui.hitTest(p.x, p.y);
-    if (action) { void handleAction(action); return; }
-    if (engine.phase !== 'playing' || modal !== 'none') return;
-    const world = engine.screenToWorld(p.x, p.y);
-    const drop = engine.findAirdropAt(world.x, world.y);
-    if (drop && engine.beginDragFromAirdrop(drop.id, p.x, p.y)) {
-      dragging = true;
-      activeTouchId = touchIdOf(touch);
-      engine.updateDrag(p.x, p.y);
-      return;
-    }
-    const steerPriority = engine.shouldPrioritizeJoystickAt(p.x, p.y);
-    if (!steerPriority) {
-      const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
-      if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) {
-        dragging = true;
-        activeTouchId = touchIdOf(touch);
-        engine.updateDrag(p.x, p.y);
-        return;
+    for (const touch of touches) {
+      const tid = touchIdOf(touch);
+      if (tid === armoryTouchId || tid === dragTouchId || tid === steerTouchId) continue;
+      const p = mapTouch(touch);
+      if (modal === 'armory' && armoryTouchId === null && ui.beginArmoryDrag(engine, p.x, p.y)) {
+        armoryTouchId = tid;
+        continue;
       }
-      pendingWorldTap = { x: world.x, y: world.y };
-    } else {
-      pendingWorldTap = null;
+      const action = ui.hitTest(p.x, p.y);
+      if (action) {
+        void handleAction(action);
+        continue;
+      }
+      if (engine.phase !== 'playing' || modal !== 'none') continue;
+      const world = engine.screenToWorld(p.x, p.y);
+      if (dragTouchId === null) {
+        const drop = engine.findAirdropAt(world.x, world.y);
+        if (drop && engine.beginDragFromAirdrop(drop.id, p.x, p.y)) {
+          dragTouchId = tid;
+          engine.updateDrag(p.x, p.y);
+          continue;
+        }
+      }
+      const steerPriority = engine.shouldPrioritizeJoystickAt(p.x, p.y);
+      if (!steerPriority && dragTouchId === null) {
+        const segHit = engine.serpent.findSegmentAt(world.x, world.y, 34 / engine.cameraZoom);
+        if (segHit && engine.beginDragFromSegment(segHit.segment.id, p.x, p.y)) {
+          dragTouchId = tid;
+          engine.updateDrag(p.x, p.y);
+          continue;
+        }
+      }
+      if (steerTouchId !== null) {
+        engine.handleWorldTap(world.x, world.y);
+        continue;
+      }
+      pendingWorldTap = steerPriority ? null : { touchId: tid, x: world.x, y: world.y };
+      steerTouchId = tid;
+      engine.beginTouchJoystick(p.x, p.y);
     }
-    steering = true;
-    activeTouchId = touchIdOf(touch);
-    engine.beginTouchJoystick(p.x, p.y);
   });
 
   wxApi?.onTouchMove?.((ev) => {
-    if (!bootComplete || activeTouchId === null) return;
-    const match = ev.touches.find((t) => touchIdOf(t) === activeTouchId);
-    if (!match) return;
-    const p = mapTouch(match);
-    if (ui.isArmoryPointerActive) { ui.moveArmoryDrag(p.x, p.y); return; }
-    if (dragging) engine.updateDrag(p.x, p.y);
-    else if (steering) engine.updateTouchJoystick(p.x, p.y);
+    if (!bootComplete || !ev.touches?.length) return;
+    for (const touch of ev.touches) {
+      const tid = touchIdOf(touch);
+      if (tid === armoryTouchId && ui.isArmoryPointerActive) {
+        const p = mapTouch(touch);
+        ui.moveArmoryDrag(p.x, p.y);
+      } else if (tid === dragTouchId) {
+        const p = mapTouch(touch);
+        engine.updateDrag(p.x, p.y);
+      } else if (tid === steerTouchId) {
+        const p = mapTouch(touch);
+        engine.updateTouchJoystick(p.x, p.y);
+      }
+    }
   });
 
   wxApi?.onTouchCancel?.((ev) => {
-    if (activeTouchId === null) return;
-    if (ev?.changedTouches?.length && !ev.changedTouches.some((t) => touchIdOf(t) === activeTouchId)) {
+    const canceled = ev?.changedTouches;
+    if (!canceled?.length) {
+      resetTouchInput();
       return;
     }
-    resetTouchInput();
+    for (const touch of canceled) {
+      const tid = touchIdOf(touch);
+      if (tid === armoryTouchId) {
+        armoryTouchId = null;
+        ui.cancelArmoryDrag();
+      } else if (tid === dragTouchId) {
+        dragTouchId = null;
+        engine.cancelDrag();
+      } else if (tid === steerTouchId) {
+        steerTouchId = null;
+        pendingWorldTap = null;
+        engine.endTouchJoystick(true);
+      }
+    }
   });
   wxApi?.onTouchEnd?.((ev) => {
-    if (activeTouchId === null) return;
-    const ended = ev.changedTouches?.find((t) => touchIdOf(t) === activeTouchId);
-    if (!ended) return;
-    activeTouchId = null;
-    if (ui.isArmoryPointerActive) {
-      pendingWorldTap = null;
-      const p = mapTouch(ended);
-      ui.moveArmoryDrag(p.x, p.y);
-      const dropAction = ui.endArmoryDrag();
-      if (dropAction) void handleAction(dropAction);
-      return;
-    }
-    if (dragging) {
-      pendingWorldTap = null;
-      const p = mapTouch(ended);
-      engine.updateDrag(p.x, p.y);
-      engine.endDrag();
-      dragging = false;
-    }
-    if (steering) {
-      const shouldTap = pendingWorldTap !== null && !engine.touchJoystick.everEngaged;
-      const tapWorld = pendingWorldTap;
-      steering = false;
-      pendingWorldTap = null;
-      engine.endTouchJoystick(false);
-      if (shouldTap && tapWorld && engine.phase === 'playing' && modal === 'none') {
-        engine.handleWorldTap(tapWorld.x, tapWorld.y);
+    const endedList = ev?.changedTouches;
+    if (!endedList?.length) return;
+    for (const ended of endedList) {
+      const tid = touchIdOf(ended);
+      if (tid === armoryTouchId) {
+        armoryTouchId = null;
+        if (ui.isArmoryPointerActive) {
+          const p = mapTouch(ended);
+          ui.moveArmoryDrag(p.x, p.y);
+          const dropAction = ui.endArmoryDrag();
+          if (dropAction) void handleAction(dropAction);
+        }
+      } else if (tid === dragTouchId) {
+        dragTouchId = null;
+        const p = mapTouch(ended);
+        engine.updateDrag(p.x, p.y);
+        engine.endDrag();
+      } else if (tid === steerTouchId) {
+        const tapMatch = pendingWorldTap && pendingWorldTap.touchId === tid ? pendingWorldTap : null;
+        const shouldTap = tapMatch !== null && !engine.touchJoystick.everEngaged;
+        steerTouchId = null;
+        pendingWorldTap = null;
+        engine.endTouchJoystick(false);
+        if (shouldTap && tapMatch && engine.phase === 'playing' && modal === 'none') {
+          engine.handleWorldTap(tapMatch.x, tapMatch.y);
+        }
       }
-    } else {
-      pendingWorldTap = null;
     }
   });
 

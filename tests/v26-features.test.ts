@@ -18,6 +18,7 @@ import {
 import { SerpentSystem } from '../src/core/systems/SerpentSystem';
 import { activateDome } from '../src/core/systems/ShieldDomes';
 import { CanvasUiRenderer } from '../src/render/CanvasUiRenderer';
+import { SoundEngine } from '../src/render/SoundEngine';
 import type { CoreTier, ThemeId } from '../src/core/types';
 
 function makeSegments(count: number, tier: CoreTier) {
@@ -630,5 +631,147 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     const leftMapBtn = ui.hitRects.find((r) => r.id === 'theme_step:-1');
     expect(leftMapBtn?.w).toBeGreaterThanOrEqual(46);
     expect(leftMapBtn?.h).toBeGreaterThanOrEqual(44);
+  });
+
+  it('prefers standard Web AudioContext and fetch over host-injected wx shims in TapTap H5 WebViews, falling back to wx FS only when fetch fails', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevAudioCtx = g.AudioContext;
+    const prevFetch = g.fetch;
+    const prevWx = g.wx;
+
+    let stdAudioUsed = 0;
+    let wxAudioUsed = 0;
+    let fetchCalls = 0;
+    let wxReadCalls = 0;
+
+    class FakeAudioContext {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      constructor() { stdAudioUsed += 1; }
+      createDynamicsCompressor() {
+        return {
+          threshold: { setValueAtTime() {} },
+          knee: { setValueAtTime() {} },
+          ratio: { setValueAtTime() {} },
+          attack: { setValueAtTime() {} },
+          release: { setValueAtTime() {} },
+          connect() {},
+        };
+      }
+      createGain() { return { gain: { setValueAtTime() {}, setTargetAtTime() {}, cancelScheduledValues() {}, linearRampToValueAtTime() {} }, connect() {} }; }
+      createWaveShaper() { return { curve: null, oversample: 'none', connect() {} }; }
+      decodeAudioData(_arr: ArrayBuffer, ok?: (buf: unknown) => void) {
+        const fakeBuf = { duration: 1.0 };
+        if (ok) { ok(fakeBuf); return undefined; }
+        return Promise.resolve(fakeBuf);
+      }
+      close() { return Promise.resolve(); }
+    }
+
+    try {
+      g.AudioContext = FakeAudioContext;
+      g.fetch = async () => {
+        fetchCalls += 1;
+        return { ok: true, arrayBuffer: async () => new ArrayBuffer(16) };
+      };
+      // Simulate TapTap H5 WebView host injecting window.wx whose readFile fails on H5 paths
+      g.wx = {
+        createWebAudioContext: () => { wxAudioUsed += 1; return new FakeAudioContext(); },
+        getFileSystemManager: () => ({
+          readFile: (opts: { fail: () => void }) => { wxReadCalls += 1; opts.fail(); },
+        }),
+      };
+
+      const engine = new GameEngine();
+      const sound = new SoundEngine(engine);
+      sound.unlock();
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(stdAudioUsed).toBe(1);
+      expect(wxAudioUsed).toBe(0);
+      expect(fetchCalls).toBeGreaterThanOrEqual(24);
+      expect(wxReadCalls).toBe(0);
+      sound.dispose();
+
+      // Now verify pure MiniGame fallback when fetch is unavailable
+      g.fetch = undefined;
+      g.wx = {
+        createWebAudioContext: () => { wxAudioUsed += 1; return new FakeAudioContext(); },
+        getFileSystemManager: () => ({
+          readFile: (opts: { success: (res: { data: ArrayBuffer }) => void }) => {
+            wxReadCalls += 1;
+            opts.success({ data: new ArrayBuffer(16) });
+          },
+        }),
+      };
+      const sound2 = new SoundEngine(engine);
+      sound2.unlock();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(wxReadCalls).toBeGreaterThanOrEqual(24);
+      sound2.dispose();
+    } finally {
+      g.AudioContext = prevAudioCtx;
+      g.fetch = prevFetch;
+      g.wx = prevWx;
+    }
+  });
+
+  it('always displays segment count badge from 5 segments upward, lifts portrait Boost/Quick-Dock into right thumb comfort arc, and emits clear heal pulses', () => {
+    const engine = new GameEngine();
+    engine.devRules = { autoSpawn: false, autoSupply: false, autoBoss: false, enemyWeapons: false, playerWeapons: true };
+    engine.startRun(2031);
+    engine.setViewport(748, 1625, 390, 844);
+    // Ensure a damaged segment + a green repair pod triggers both emitter & target heal VFX
+    engine.serpent.reset([
+      { color: 'red', tier: 1 },
+      { color: 'green', tier: 1 },
+      { color: 'yellow', tier: 1 },
+      { color: 'blue', tier: 1 },
+      { color: 'red', tier: 1 },
+    ]);
+    engine.serpent.segments[0].hp = Math.floor(engine.serpent.segments[0].maxHp * 0.45);
+    engine.serpent.segments[1].fireCooldown = 0;
+    engine.update(1 / 60);
+    const healFx = engine.combat.vfx.filter((v) => v.kind === 'heal');
+    expect(healFx.length).toBeGreaterThanOrEqual(2);
+    expect(healFx.some((v) => v.radius >= 38 && v.maxTtl >= 0.5)).toBe(true);
+
+    // Render portrait HUD with simulated TapTap capsule top safeArea and full-screen bottom safeArea
+    const drawnTexts: string[] = [];
+    const noop = () => {};
+    const fakeGrad = { addColorStop: noop };
+    const fakeCtx = new Proxy(
+      {
+        canvas: { width: 748, height: 1625 },
+        measureText: (t: string) => ({ width: t.length * 14 }),
+        createLinearGradient: () => fakeGrad,
+        createRadialGradient: () => fakeGrad,
+        fillText: (t: string) => { drawnTexts.push(String(t)); },
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return (target as Record<PropertyKey, unknown>)[prop];
+          return noop;
+        },
+        set() { return true; },
+      },
+    ) as unknown as CanvasRenderingContext2D;
+
+    const ui = new CanvasUiRenderer(fakeCtx);
+    ui.setSafeArea({ top: 100, bottom: 46, left: 0, right: 0 });
+    const save = createDefaultSave();
+    ui.render(engine, save, 'none');
+
+    // 1. Segment badge MUST appear even when serpent has only 5 segments (< 10)!
+    expect(drawnTexts.some((t) => t.includes('节段 5'))).toBe(true);
+    // 2. Portrait Boost button is lifted into right-thumb arc with generous >= 100x100 hit box
+    const boostHit = ui.hitRects.find((r) => r.id === 'boost');
+    expect(boostHit).toBeDefined();
+    expect(boostHit!.w).toBeGreaterThanOrEqual(100);
+    expect(boostHit!.h).toBeGreaterThanOrEqual(100);
+    // Boost center should be at least 160 logical px above bottom edge (well clear of gesture bar & corner!)
+    const boostCenterY = boostHit!.y + boostHit!.h / 2;
+    expect(1625 - boostCenterY).toBeGreaterThanOrEqual(160);
   });
 });
