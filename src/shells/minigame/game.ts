@@ -6,7 +6,7 @@ import { GameEngine } from '../../core/GameEngine';
 import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createBattleActions } from '../battleActions';
 import { createArmoryActions } from '../armoryActions';
-import { createPlatformServices } from '../platformServices';
+import { bindCombatProgress, createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -94,7 +94,7 @@ async function bootstrapMiniGame(): Promise<void> {
     merge: mergeGameSaves,
     writeLocal: (next) => {
       if (engine.phase === 'title' || engine.phase === 'gameover') {
-        save = next;
+        save = migrateGameSave(next); // Fresh installs can receive a pre-bounties cloud save directly.
         localStore.save(save);
         engine.hydrateFromSave(save);
         applyAudioSettings();
@@ -107,7 +107,7 @@ async function bootstrapMiniGame(): Promise<void> {
       }
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
-      && value.activeRun == null
+      && value.activeRun == null && !value.bounties.progress.some(Boolean) && !value.bounties.claimed.some(Boolean)
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
       && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
     scoreProgress: (value) => value.bestScore + value.bestDistrict * 1000 + value.coins
@@ -201,27 +201,11 @@ async function bootstrapMiniGame(): Promise<void> {
     services?.track('district_clear', { district, score: engine.score });
     setTimeout(() => checkpointPersist(true), 150);
   });
-  engine.events.on('core:merged', () => {
-    triggerVibrate('medium');
-    checkpointPersist(false);
-    services?.recordLocal(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
-  });
-  engine.events.on('core:mixed', () => {
-    checkpointPersist(false);
-    services?.recordLocal(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
-  });
-  engine.events.on('boss:dying', () => {
-    services?.recordLocal(save, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
-    services?.track('boss_defeat', { district: engine.district });
-  });
+  const flushCombat = bindCombatProgress(engine, () => save, services, triggerVibrate, checkpointPersist);
   engine.events.on('orbital:impact', () => {
     if (engine.phase === 'playing' && engine.serpent.headCoreHp > 0) {
       services?.recordLocal(save, { orbitalSurvivedDelta: 1 });
     }
-  });
-  engine.events.on('building:destroyed', () => {
-    triggerVibrate('heavy');
-    services?.recordLocal(save, { buildingsDelta: 1 });
   });
 
   const resetTouchInput = (): void => {
@@ -257,7 +241,7 @@ async function bootstrapMiniGame(): Promise<void> {
   });
 
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
-    next => { modal = next; }, showToast, () => sound.playUpgrade());
+    next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
   const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
@@ -360,7 +344,6 @@ async function bootstrapMiniGame(): Promise<void> {
     if (action === 'confirm_restart_now') { persist(true, 'exit'); modal = 'none'; engine.startRun(); return; }
     if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); }
     else if (action === 'open_themes') modal = 'themes';
-    else if (action === 'open_upgrades') modal = 'upgrades';
     else if (action === 'open_settings') modal = 'settings';
     else if (action === 'open_privacy') modal = 'privacy';
     else if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); void services.refreshLeaderboard(); }
@@ -582,6 +565,7 @@ async function bootstrapMiniGame(): Promise<void> {
     } else {
       engine.update(dt);
     }
+    flushCombat();
     sound.updateBgm(engine);
     renderer.render(engine, now / 1000);
     ui.render(engine, save, modal, toast, sound.isMuted);

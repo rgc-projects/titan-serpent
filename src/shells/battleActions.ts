@@ -1,4 +1,6 @@
 import { sdk } from 'virtual:rgc-sdk';
+import { canClaim, claimBounty, dailyBounties } from '../core/data/bounties';
+import { showUpgradeHint } from '../core/data/metaTech';
 import type { GameEngine } from '../core/GameEngine';
 import type { GameSaveV2 } from '../core/save';
 import type { CanvasUiRenderer, UiActionId, UiModal } from '../render/CanvasUiRenderer';
@@ -6,9 +8,31 @@ import type { CanvasUiRenderer, UiActionId, UiModal } from '../render/CanvasUiRe
 export function createBattleActions(
   engine: GameEngine, ui: Pick<CanvasUiRenderer, 'adsAvailable'>, getSave: () => GameSaveV2,
   persist: () => void, checkpoint: (force: boolean) => void, setModal: (modal: UiModal) => void,
-  toast: (text: string) => void, upgradeSound: () => void,
+  toast: (text: string) => void, upgradeSound: () => void, pullCloud?: () => Promise<boolean>,
 ) {
   let pending = false;
+  async function collect(i: number, double: boolean) {
+    const b = dailyBounties(getSave());
+    if (!canClaim(b, i) || (double && !ui.adsAvailable)) return;
+    pending = true;
+    try {
+      // The cloud pull and the ad can both replace the active save.
+      await pullCloud?.();
+      const current = dailyBounties(getSave());
+      if (current.date !== b.date || !canClaim(current, i)) return toast('悬赏状态已更新');
+      if (double && (await sdk.ads.showRewarded('daily_bounty')).rewarded !== true) return toast('完整观看广告后可领取双倍赏金');
+      const amount = claimBounty(getSave(), i, b.date, double);
+      if (!amount) return toast('悬赏状态已更新');
+      persist();
+      upgradeSound();
+      toast(`悬赏已到账 +${amount} 金币`);
+    } catch {
+      toast('领取失败，请稍后重试');
+    } finally {
+      pending = false;
+    }
+  }
+
   async function reward(placement: 'tactical_airdrop' | 'revive' | 'double_coins') {
     if (!ui.adsAvailable) return;
     const seed = engine.runSeed;
@@ -42,7 +66,24 @@ export function createBattleActions(
   // Only unhandled actions fall through to the platform shell.
   return (action: UiActionId, modal: UiModal): false | void | Promise<void> => {
     if (pending) return;
+    if (action.startsWith('bounty:')) {
+      if (modal === 'bounties' && engine.phase === 'title') {
+        const [, kind, index] = action.split(':');
+        return collect(Number(index), kind === 'double');
+      }
+      return;
+    }
     switch (action) {
+      case 'open_bounties':
+        if (engine.phase === 'title' && modal === 'none') setModal('bounties');
+        return;
+      case 'open_upgrades':
+        if (engine.phase === 'title' && showUpgradeHint(getSave())) {
+          getSave().upgradeHintSeen = true;
+          persist();
+        }
+        setModal('upgrades');
+        return;
       case 'cycle_zoom':
       case 'toggle_auto_zoom':
         if (action === 'cycle_zoom') engine.cycleCameraZoom();

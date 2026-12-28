@@ -1,7 +1,13 @@
 import { getTotalInvestedArmoryValue, type ArmorySave } from './armory';
+import type { GameSaveV2 } from '../save';
 import type { MetaLevels, TacticalTech, TechKey, UpgradeKey } from '../types';
 
 export { getTotalInvestedArmoryValue };
+
+export function showUpgradeHint(save: GameSaveV2): boolean {
+  const { armor, overclock, supply, bounty } = save.upgrades;
+  return !save.upgradeHintSeen && save.totalRuns >= 1 && save.coins >= 140 && armor + overclock + supply + bounty === 0;
+}
 
 export const META_MAX_LEVEL = 8;
 

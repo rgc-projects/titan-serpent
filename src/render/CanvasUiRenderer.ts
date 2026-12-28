@@ -1,4 +1,5 @@
 import { domeStats } from '../core/systems/ShieldDomes';
+import { BOUNTIES, canClaim, dailyBounties } from '../core/data/bounties';
 import { ACHIEVEMENTS } from '../core/data/achievements';
 import type { HonorsViewState } from '../shells/platformServices';
 import { getSerpentShortLabel, getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -6,7 +7,7 @@ import { computeHeadBaseHp } from '../core/data/survival';
 import { getBossTierSpec } from '../core/data/bossTiers';
 import { DIFFICULTY_TIERS, getDifficultyConfig } from '../core/data/difficulty';
 import { bossRig, getBiomeDistrictName } from '../core/data/factions';
-import { getCheapestAvailableCoreUpgrade, getMetaStats, CORE_UPGRADE_LIST, TACTICAL_TECH_LIST } from '../core/data/metaTech';
+import { showUpgradeHint, getCheapestAvailableCoreUpgrade, getMetaStats, CORE_UPGRADE_LIST, TACTICAL_TECH_LIST } from '../core/data/metaTech';
 import { THEME_PROFILES } from '../core/data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from '../core/data/waves';
 import { getColorRecipeHint, getWeaponSpec, MIX_RECIPES } from '../core/data/weapons';
@@ -24,7 +25,7 @@ function zoomLabel(preset: CameraZoomPreset): string {
   return (preset === 'standard' ? '1.0' : CAMERA_ZOOMS[preset]) + '×';
 }
 
-export type UiModal = 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
+export type UiModal = 'bounties' | 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -59,6 +60,8 @@ export type UiActionId =
   | 'open_recipes'
   | 'open_settings'
   | 'open_privacy'
+  | 'open_bounties'
+  | `bounty:${'base' | 'double'}:${number}`
   | 'open_honors'
   | 'honors_tab_board'
   | 'honors_tab_ach'
@@ -279,6 +282,7 @@ export class CanvasUiRenderer {
     if (modal === 'recipes') this.drawRecipeModal(w, h, engine.activeSerpent);
     if (modal === 'settings') this.drawSettingsModal(save, w, h);
     if (modal === 'privacy') this.drawPrivacyModal(w, h);
+    if (modal === 'bounties') this.drawBounties(save, w, h);
     if (modal === 'honors') this.drawHonorsModal(save, w, h);
     if (toastText) {
       const hasStrategicBanner = Boolean(engine.bossEntrance) || engine.combat.orbitalStrikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0);
@@ -752,11 +756,22 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'center';
     ctx.fillText('8+', ageX + ageW / 2, barY + pillH * 0.65);
 
-    // Clean Record capsule (clickable -> opens cross-platform Honors / Leaderboard & Achievements!)
+    const setSize = pillH;
+    const setX = w - setSize - Math.max(Math.round(12 * s), rightSafe);
+    const coinText = this.formatCompactNum(save.coins);
+    ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
+    const coinW = Math.min(100 * s, Math.max(74 * s, ctx.measureText(coinText).width + 34 * s));
+    const coinX = setX - coinW - 7 * s;
+    const honX = coinX - setSize - 8 * s;
     const recX = ageX + ageW + Math.round(8 * s);
+    const showTrophy = honX - recX >= 199 * s;
+    const bountyW = 76 * s;
+    const bountyX = (showTrophy ? honX : coinX) - bountyW - 9 * s;
+
+    // Clean Record capsule (clickable -> opens cross-platform Honors / Leaderboard & Achievements!)
     const recText = `第${save.bestDistrict}区 · ${this.formatCompactNum(save.bestScore)}`;
     ctx.font = `800 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
-    const recW = Math.min(portrait ? w * 0.37 : 210, ctx.measureText(recText).width + Math.round(30 * s));
+    const recW = Math.min(bountyX - recX - 8 * s, portrait ? w * 0.37 : 210, ctx.measureText(recText).width + Math.round(30 * s));
     this.drawMattePill(recX, barY, recW, pillH, pillH / 2, 'rgba(13, 22, 38, 0.88)', 'rgba(148, 163, 184, 0.28)');
     this.hitRects.push({ id: 'open_honors', x: recX - 2 * s, y: barY - 4 * s, w: recW + 4 * s, h: pillH + 8 * s });
     const dSz = 4.2 * s;
@@ -774,17 +789,12 @@ export class CanvasUiRenderer {
     ctx.restore();
 
     // Top-right: Clean circular Settings Gear button + Gold Coin capsule + Honors Trophy button
-    const setSize = pillH;
-    const setX = w - setSize - Math.max(Math.round(12 * s), rightSafe);
     this.drawMattePill(setX, barY, setSize, pillH, Math.round(10 * s), 'rgba(15, 25, 45, 0.90)', 'rgba(148, 163, 184, 0.30)');
     this.drawGearIcon(setX + setSize / 2, barY + pillH / 2, 9.2 * s, '#cbd5e1');
     this.hitRects.push({ id: 'open_settings', x: setX - 4 * s, y: barY - 6 * s, w: setSize + 10 * s, h: pillH + 12 * s });
 
     ctx.save();
-    const coinText = this.formatCompactNum(save.coins);
     ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
-    const coinW = Math.max(Math.round(74 * s), ctx.measureText(coinText).width + Math.round(34 * s));
-    const coinX = setX - coinW - Math.round(7 * s);
     this.drawMattePill(coinX, barY, coinW, pillH, pillH / 2, 'rgba(30, 23, 10, 0.90)', 'rgba(250, 204, 21, 0.45)');
     const ccx = coinX + 15 * s;
     const ccy = barY + pillH / 2;
@@ -799,9 +809,19 @@ export class CanvasUiRenderer {
     ctx.fillText(coinText, coinX + 26 * s, barY + pillH * 0.66, coinW - 32 * s);
     this.hitRects.push({ id: 'open_upgrades', x: coinX, y: barY - 4 * s, w: coinW, h: pillH + 8 * s });
 
-    // Gold Trophy Honors Button (Leaderboard + 10 Achievements) right beside Coins
-    const honX = coinX - setSize - Math.round(7 * s);
-    if (honX > recX + recW + 6 * s) {
+    const bounties = dailyBounties(save);
+    this.drawMattePill(bountyX, barY, bountyW, pillH, 10 * s, '#103741', '#45d4cb');
+    ctx.fillStyle = '#abfff4';
+    ctx.textAlign = 'center';
+    ctx.fillText('每日悬赏', bountyX + bountyW / 2, barY + pillH * 0.65);
+    this.hitRects.push({ id: 'open_bounties', x: bountyX, y: barY - 4 * s, w: bountyW, h: pillH + 8 * s });
+    if (BOUNTIES.some((_, i) => canClaim(bounties, i))) {
+      ctx.fillStyle = '#ff424e';
+      ctx.strokeStyle = '#ffe17d';
+      ctx.lineWidth = 1.6 * s;
+      ctx.beginPath(); ctx.arc(bountyX + bountyW - 3 * s, barY + 3 * s, 5 * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (showTrophy) {
       this.drawMattePill(honX, barY, setSize, pillH, Math.round(10 * s), 'rgba(36, 26, 8, 0.92)', 'rgba(250, 204, 21, 0.58)');
       this.drawTrophyIcon(honX + setSize / 2, barY + pillH / 2, 9.5 * s, '#facc15');
       this.hitRects.push({ id: 'open_honors', x: honX - 4 * s, y: barY - 6 * s, w: setSize + 8 * s, h: pillH + 12 * s });
@@ -1425,7 +1445,19 @@ export class CanvasUiRenderer {
         ctx.fillRect(tx, dockY + 14 * s, Math.max(1, s * 0.8), dockH - 24 * s);
       }
 
-      const box = Math.round(32 * s);
+      const highlight = tab.id === 'open_upgrades' && showUpgradeHint(save);
+      if (highlight) {
+        ctx.save();
+        const rim = ctx.createLinearGradient(tx, dockY, tx + tabW, dockY + dockH);
+        rim.addColorStop(0, '#64fff4');
+        rim.addColorStop(1, '#ffd458');
+        ctx.strokeStyle = rim;
+        ctx.globalAlpha = 0.68 + 0.28 * Math.sin(nowSec * 3);
+        ctx.lineWidth = 2 * s;
+        this.strokeRounded(tx + 4 * s, dockY + 2 * s, tabW - 8 * s, dockH - 4 * s, 12 * s);
+        ctx.restore();
+      }
+      const box = Math.round((highlight ? 26 : 32) * s);
       const boxY = dockY + Math.round(7 * s);
       ctx.fillStyle = tab.tint;
       this.fillRounded(tcx - box / 2, boxY, box, box, Math.round(10 * s));
@@ -1441,9 +1473,14 @@ export class CanvasUiRenderer {
 
       ctx.fillStyle = tab.pip ? '#fde047' : 'rgba(148, 163, 184, 0.78)';
       ctx.font = `700 ${Math.round(10.2 * s)}px system-ui, sans-serif`;
-      ctx.fillText(tab.sub, tcx, boxY + box + Math.round(28 * s), tabW - 8 * s);
+      if (highlight) {
+        ctx.fillStyle = '#ffe07b';
+        this.fillRounded(tcx - 29 * s, dockY + 54 * s, 58 * s, 14 * s, 7 * s);
+        ctx.fillStyle = INK;
+        ctx.fillText('升级变强', tcx, dockY + 65 * s);
+      } else ctx.fillText(tab.sub, tcx, boxY + box + Math.round(28 * s), tabW - 8 * s);
 
-      if (tab.pip) {
+      if (tab.pip && !highlight) {
         const pulse = 1 + 0.14 * Math.sin(nowSec * 6);
         const px = tcx + box * 0.44;
         const py = boxY + 2 * s;
@@ -2372,64 +2409,16 @@ export class CanvasUiRenderer {
     const step = engine.tutorialStep;
     if (step >= 3) return;
     const ctx = this.ctx;
-    const portrait = h > w;
-    const t = engine.elapsedSec;
-
-    // Step 0 live spatial cue: animated pulsing trajectory line from first airdrop directly to serpent!
-    if (step === 0 && engine.airdrops.length > 0) {
-      const drop = engine.airdrops[0];
-      const from = engine.worldToScreen(drop.x, drop.y);
-      const tail = engine.serpent.segments[engine.serpent.segments.length - 1];
-      const to = engine.worldToScreen(tail ? tail.x : engine.serpent.headX, tail ? tail.y : engine.serpent.headY);
-      const dx = to.x - from.x;
-      const dy = to.y - from.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 36 && from.x > 20 && from.x < w - 20 && from.y > 70 && from.y < h - 70) {
-        ctx.save();
-        // Pulsing beacon ring around the target airdrop
-        const pulse = 0.5 + 0.5 * Math.sin(t * 7);
-        ctx.strokeStyle = `rgba(253, 224, 71, ${(0.55 + pulse * 0.45).toFixed(3)})`;
-        ctx.lineWidth = 3.2;
-        ctx.beginPath();
-        ctx.arc(from.x, from.y, 32 + pulse * 10, 0, Math.PI * 2);
-        ctx.stroke();
-
-        // Marching dashed drag trajectory from drop -> serpent
-        ctx.strokeStyle = 'rgba(253, 224, 71, 0.86)';
-        ctx.lineWidth = 3;
-        ctx.setLineDash([10, 8]);
-        ctx.lineDashOffset = -(t * 60);
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y);
-        ctx.lineTo(to.x, to.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Animated gliding touch-dot traveling along the drag path
-        const prog = (t * 0.85) % 1;
-        const gx = from.x + dx * prog;
-        const gy = from.y + dy * prog;
-        ctx.fillStyle = '#fde047';
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.arc(gx, gy, 9, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
     const msg = step === 0
-      ? '引导 1/3：拖起发光空投核插入蛇身（或轻点智能装配）'
+      ? '1/3  拖动发光核心，插入蛇身缝隙'
       : step === 1
-        ? '引导 2/3：同色 ×3 自动升星 · 异色相邻自动融合进阶武器'
-        : '引导 3/3：点击敌军/Boss 部件可集火 · 右下角开启氮气加速';
+        ? '2/3  同色 3 连升 ★2 · 同星异色相邻混色炼金'
+        : '3/3  划屏控摇杆躲天基炮 · 点目标集火或冲刺加速';
     const skipLabel = step === 2 ? '完成' : '跳过';
     const layout = this.getCombatHudLayout(w, h);
     const y = layout.firstPillY;
-    const barW = Math.min(w - 28, portrait ? 540 : 620);
-    const barH = 42;
+    const barW = Math.min(w - 40, step === 0 ? 516 : 680);
+    const barH = 56;
     const x = (w - barW) / 2;
 
     ctx.save();
@@ -2441,11 +2430,11 @@ export class CanvasUiRenderer {
 
     ctx.textAlign = 'left';
     ctx.fillStyle = '#fef08a';
-    ctx.font = `900 ${portrait ? 15 : 14.5}px system-ui, sans-serif`;
-    ctx.fillText(msg, x + 16, y + 26, barW - 92);
+    ctx.font = '900 22px system-ui, sans-serif';
+    ctx.fillText(msg, x + 16, y + 36, barW - 114);
 
-    const btnW = 62;
-    const btnH = 28;
+    const btnW = 80;
+    const btnH = 40;
     const bx = x + barW - btnW - 8;
     const by = y + (barH - btnH) / 2;
     ctx.fillStyle = '#334155';
@@ -2455,8 +2444,8 @@ export class CanvasUiRenderer {
     this.strokeRounded(bx, by, btnW, btnH, 7);
     ctx.textAlign = 'center';
     ctx.fillStyle = '#f8fafc';
-    ctx.font = '800 12.5px system-ui, sans-serif';
-    ctx.fillText(skipLabel, bx + btnW / 2, by + 19);
+    ctx.font = '800 19px system-ui, sans-serif';
+    ctx.fillText(skipLabel, bx + btnW / 2, by + 27);
     this.hitRects.push({ id: 'skip_tutorial', x: bx - 4, y: by - 4, w: btnW + 8, h: btnH + 8 });
     ctx.restore();
   }
@@ -4105,6 +4094,70 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
+  private drawBounties(save: GameSaveV2, w: number, h: number): void {
+    this.drawBackdrop(w, h);
+    const ctx = this.ctx;
+    const b = save.bounties;
+    const mw = Math.min(w - 40, 660);
+    const mh = Math.min(h - 48, 666);
+    const x = (w - mw) / 2, y = (h - mh) / 2;
+    const left = x + 38, right = x + mw - 38;
+    const row = (mh - 108) / 3;
+    this.drawMattePill(x, y, mw, mh, 24, '#0a1526', '#46d6cf');
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#affff4';
+    ctx.font = '900 32px system-ui';
+    ctx.fillText('每日悬赏', x + 26, y + 46);
+    ctx.font = '700 19px system-ui';
+    ctx.fillStyle = '#9fb5ce';
+    ctx.fillText(this.adsAvailable ? '每日零点刷新 · 每项限领一次 · 看广告领双倍' : '每日零点刷新 · 每项限领一次', x + 26, y + 77, mw - 155);
+    this.addButton('close_modal', x + mw - 120, y + 22, 96, 54, '关闭', '#475569', '#26344a', '#fff', 21);
+    BOUNTIES.forEach(({ name, coins, target }, i) => {
+      const top = y + 98 + i * row;
+      const ratio = b.progress[i] / target;
+      const claimed = b.claimed[i];
+      const ready = canClaim(b, i);
+      const tint = ready ? '#ffda68' : '#55eada';
+      this.drawMattePill(x + 18, top, mw - 36, row - 14, 16, ready ? '#292a28' : '#13253b', ready ? tint : '#29435d');
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#f1f6ff';
+      ctx.font = '900 25px system-ui';
+      ctx.fillText(name, left, top + 39, right - left - 144);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#ffdc71';
+      ctx.font = '800 21px system-ui';
+      ctx.fillText(`+${coins} 金币`, right, top + 39);
+      const track = right - left - 106;
+      ctx.fillStyle = '#081221';
+      this.fillRounded(left, top + 64, track, 12, 6);
+      ctx.fillStyle = tint;
+      if (ratio) this.fillRounded(left, top + 64, track * ratio, 12, 6);
+      ctx.fillText(`${b.progress[i]} / ${target}`, right, top + 77, 96);
+      const by = top + row - 87;
+      if (ready) {
+        const bw = this.adsAvailable ? (right - left - 16) / 2 : right - left;
+        this.addButton(`bounty:base:${i}`, left, by, bw, 56, `领取 +${coins}`, '#60eddd', '#29b5b2', INK, 22);
+        if (this.adsAvailable) {
+          this.addButton(`bounty:double:${i}`, right - bw, by, bw, 56,
+            `双倍 +${coins * 2}`, '#ffe794', '#f4af35', INK, 22);
+          const px = right - bw / 2 - 85;
+          ctx.fillStyle = INK;
+          ctx.beginPath(); ctx.moveTo(px, by + 18); ctx.lineTo(px + 16, by + 28); ctx.lineTo(px, by + 38); ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = claimed ? tint : '#a6bad3';
+        ctx.textAlign = 'center';
+        ctx.fillText(claimed ? `已领取 +${claimed * coins}` : `进行中  ${Math.floor(ratio * 100)}%`, w / 2, by + 36);
+        if (claimed) {
+          ctx.strokeStyle = tint;
+          ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.moveTo(w / 2 - 90, by + 28); ctx.lineTo(w / 2 - 83, by + 35);
+          ctx.lineTo(w / 2 - 70, by + 21); ctx.stroke();
+        }
+      }
+    });
+  }
+
   /** Cross-platform Honors Hall Modal: Leaderboards + 10 Achievements (Native TapTap hooks + built-in fallback) */
   private drawHonorsModal(save: GameSaveV2, w: number, h: number): void {
     this.drawBackdrop(w, h);
@@ -4703,7 +4756,7 @@ export class CanvasUiRenderer {
     const lineH = Math.round(fontPx * 1.38);
     const cardH = Math.max(Math.round(54 * s), lines.length * lineH + Math.round(24 * s));
     const cx = (w - cardW) / 2;
-    const cy = modal === 'armory'
+    const cy = modal === 'bounties' ? (h + 666) / 2 + 12 : modal === 'armory'
       ? Math.round(h * (portrait ? 0.21 : 0.21) - cardH / 2)
       : modal !== 'none'
         ? Math.round(h * 0.34 - cardH / 2)

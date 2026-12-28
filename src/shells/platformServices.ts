@@ -7,6 +7,8 @@ import {
   type AchievementEvalContext,
   type LeaderboardKey,
 } from '../core/data/achievements';
+import { advanceBounty } from '../core/data/bounties';
+import type { GameEngine } from '../core/GameEngine';
 import type { GameSaveV2 } from '../core/save';
 
 export interface HonorsViewState {
@@ -36,6 +38,39 @@ export interface PlatformServices {
   syncCloudNow(pullAndPush: () => Promise<boolean>): Promise<void>;
   updateCloudSnapshot(snap: CloudSyncSnapshot): void;
   track(eventName: string, data?: Record<string, unknown>): void;
+}
+
+/** Hot handlers only mutate memory. Flush existing feedback and throttled saves after simulation. */
+export function bindCombatProgress(
+  engine: GameEngine, getSave: () => GameSaveV2, services: Pick<PlatformServices, 'recordLocal' | 'track'>,
+  vibrate: (level: 'medium' | 'heavy') => void, checkpoint: (force: boolean) => void,
+) {
+  let heavy = false, merged = false, upgraded = false;
+  const bosses: number[] = [];
+  const record = (i: 0 | 1 | 2, ctx: Partial<AchievementEvalContext>) => {
+    const save = getSave();
+    advanceBounty(save, i);
+    services.recordLocal(save, ctx);
+  };
+  const merge = () => {
+    merged = true;
+    const segments = engine.serpent.segments;
+    record(1, { merged: true, maxTier: segments.reduce((n, s) => Math.max(n, s.tier), 1), segmentCount: segments.length });
+  };
+  engine.events.on('core:merged', () => { upgraded = true; merge(); });
+  engine.events.on('core:mixed', merge);
+  engine.events.on('building:destroyed', () => { heavy = true; record(0, { buildingsDelta: 1 }); });
+  engine.events.on('boss:dying', () => {
+    bosses.push(engine.district);
+    record(2, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
+  });
+  return () => {
+    if (upgraded || heavy) vibrate(upgraded ? 'medium' : 'heavy');
+    if (merged) checkpoint(false);
+    for (const district of bosses) services.track('boss_defeat', { district });
+    bosses.length = 0;
+    heavy = merged = upgraded = false;
+  };
 }
 
 const NATIVE_RETRY_COOLDOWN_MS = 60_000;

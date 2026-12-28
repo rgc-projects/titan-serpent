@@ -128,6 +128,7 @@ export class GameEngine {
   /** Interactive first-run tutorial stage: 0=drag airdrop, 1=merge/mix, 2=focus/boost, 3=done */
   tutorialStep: 0 | 1 | 2 | 3 = 3;
   tutorialStepTimer = 0;
+  private tutorialMixDrop?: AirdropCore;
   bannerText = '';
   bannerTimer = 0;
   crisisBanner: { text: string; tone: 'critical' | 'warning' | 'block'; timer: number; maxTimer: number; age: number } | null = null;
@@ -251,7 +252,15 @@ export class GameEngine {
       this.runMerges += 1;
       this.runMaxChain = Math.max(this.runMaxChain, p.chainDepth ?? 1);
       if (this.tutorialStep <= 1) {
-        this.tutorialStep = 2;
+        // Mixing requires equal stars. Follow the first upgrade without changing the global recipe.
+        const next = this.tutorialMixDrop;
+        if (!this.tutorialCompleted && next && this.airdrops.includes(next) && p.tier === 2
+          && (p.color === 'red' || p.color === 'blue' || p.color === 'yellow') && p.color !== next.color) {
+          next.tier = 2;
+          next.golden = true;
+          this.tutorialStep = 1;
+        } else this.tutorialStep = 2;
+        this.tutorialMixDrop = undefined;
         this.tutorialStepTimer = 0;
       }
       this.comboCount += 1;
@@ -600,8 +609,21 @@ export class GameEngine {
     this.rewardDrops.reset();
     this.drag = null;
 
-    this.spawnBattlefieldAirdrop(this.serpent.headX + 168, this.serpent.headY - 120, 'red');
-    this.spawnBattlefieldAirdrop(this.serpent.headX - 160, this.serpent.headY - 135, 'yellow');
+    const { headX, headY } = this.serpent;
+    this.tutorialMixDrop = undefined;
+    if (this.tutorialStep === 0) {
+      const { triples, mixes } = this.serpent.findLegalTripleColors(1);
+      const first = triples[0] ?? 'red';
+      const second = first === 'blue' ? 'yellow' : mixes.includes('blue') ? 'blue' : mixes[0] ?? 'blue';
+      const drop = this.spawnBattlefieldAirdrop(headX + 138, headY + 48, first);
+      drop.escortRadius = 155;
+      drop.escortAngle = Math.PI / 2;
+      this.tutorialMixDrop = this.spawnBattlefieldAirdrop(headX - 160, headY - 135, second);
+      this.tutorialMixDrop.escortRadius = 225;
+    } else {
+      this.spawnBattlefieldAirdrop(headX + 168, headY - 120, 'red');
+      this.spawnBattlefieldAirdrop(headX - 160, headY - 135, 'yellow');
+    }
     if (this.tech.starter) {
       this.rewardDrops.commit({ id: 'starter', source: 'starter', cores: [{ color: 'blue', tier: 1 }], committed: false });
     }
@@ -1804,6 +1826,24 @@ export class GameEngine {
         }
       }
     });
+  }
+
+  getTutorialDragGuide() {
+    if (this.phase !== 'playing' || this.tutorialStep !== 0 || this.tutorialCompleted || this.drag || this.serpentCollapseTimer > 0) return null;
+    const { headX, headY } = this.serpent;
+    let drop: AirdropCore | undefined;
+    let nearest = Infinity;
+    for (const d of this.airdrops) {
+      const dist = (d.x - headX) ** 2 + (d.y - headY) ** 2;
+      if (dist >= nearest || d.ttl <= 0) continue;
+      const p = this.worldToScreen(d.x, d.y);
+      if (p.x < 20 || p.x > this.viewWidth - 20 || p.y < 70 || p.y > this.viewHeight - 70) continue;
+      drop = d;
+      nearest = dist;
+    }
+    if (!drop) return null;
+    const gap = this.serpent.findRecommendedGuide(drop.x, drop.y, drop.color, drop.tier, Infinity);
+    return gap && { drop, gap };
   }
 
   findAirdropAt(x: number, y: number): AirdropCore | undefined {

@@ -192,6 +192,11 @@ export class CanvasRenderer {
     this.vfxRenderer.renderLabels(engine);
     this.drawAirdrops(engine.airdrops, engine, nowSec);
     this.drawTarget(engine, nowSec);
+    const guide = engine.getTutorialDragGuide();
+    if (guide) {
+      const { drop, gap } = guide;
+      this.drawTacticalTether(drop.x, drop.y, gap.worldX, gap.worldY, '#22eaff', '#ffe16b', engine.tutorialStepTimer, true, true);
+    }
     this.drawDragPreview(engine, nowSec);
 
     ctx.restore();
@@ -1536,7 +1541,7 @@ export class CanvasRenderer {
   /** Renders a sleek, glowing curved flowing dashed tether between the dragged core and target socket. */
   private drawTacticalTether(
     x1: number, y1: number, x2: number, y2: number,
-    baseColor: string, accent: string, nowSec: number, locked: boolean,
+    baseColor: string, accent: string, nowSec: number, locked: boolean, ghost = false,
   ): void {
     const ctx = this.ctx;
     const dx = x2 - x1;
@@ -1547,10 +1552,10 @@ export class CanvasRenderer {
     // Trim endpoints cleanly to the outer edges of the dragged core and target socket
     const ux = dx / dist;
     const uy = dy / dist;
-    const sx = x1 + ux * 26;
-    const sy = y1 + uy * 26;
-    const ex = x2 - ux * 22;
-    const ey = y2 - uy * 22;
+    const sx = x1 + ux * (ghost ? 0 : 26);
+    const sy = y1 + uy * (ghost ? 0 : 26);
+    const ex = x2 - ux * (ghost ? 0 : 22);
+    const ey = y2 - uy * (ghost ? 0 : 22);
     const span = Math.hypot(ex - sx, ey - sy);
     if (span < 12) return;
 
@@ -1608,6 +1613,39 @@ export class CanvasRenderer {
     }
 
     ctx.setLineDash([]);
+    if (ghost) {
+      // The fingertip follows the same quadratic as the dashes, pausing at each end.
+      const phase = (nowSec % 1.9) / 1.9;
+      const t = 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, Math.max(0, (phase - 0.14) / 0.68)));
+      const u = 1 - t;
+      const x = u*u*sx + 2*u*t*cx + t*t*ex;
+      const y = u*u*sy + 2*u*t*cy + t*t*ey;
+      const ring = (px: number, py: number, radius: number, color: string) => {
+        ctx.beginPath();
+        ctx.arc(px, py, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = INK;
+        ctx.lineWidth = 6;
+        ctx.stroke();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      };
+      ctx.globalAlpha = 0.9;
+      ring(sx, sy, 35 + 4 * Math.sin(nowSec * 6), baseColor);
+      ring(ex, ey, 16, accent);
+      ctx.globalAlpha = Math.min(1, phase * 12, (1 - phase) * 12);
+      const glow = ctx.createRadialGradient(x, y, 3, x, y, 32);
+      glow.addColorStop(0, '#fff');
+      glow.addColorStop(0.4, '#5eeeffcc');
+      glow.addColorStop(1, '#22eaff00');
+      ctx.fillStyle = glow;
+      ctx.fillRect(x - 32, y - 32, 64, 64);
+      ring(x, y, 13, '#edffff');
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(x, y, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
   }
 

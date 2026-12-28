@@ -1,3 +1,4 @@
+import { mergeBounties, normalizeBounties, type Bounties } from './data/bounties';
 import { createMigrationPipeline, type VersionedSave } from '@rgc/game-kit/core';
 import {
   createDefaultAchievementState,
@@ -100,6 +101,8 @@ export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades
   tech: TacticalTech;
   settings: UserSettings;
   tutorialCompleted: boolean;
+  upgradeHintSeen?: boolean;
+  bounties: Bounties;
   activeRun?: ActiveRunSnapshot | null;
   achievements?: AchievementSaveState;
   revision: number;
@@ -142,6 +145,7 @@ export function createDefaultSave(): GameSaveV2 {
     controlMode: 'auto_cruise',
     settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
     tutorialCompleted: false,
+    bounties: normalizeBounties(),
     achievements: createDefaultAchievementState(),
     revision: 0,
   };
@@ -418,6 +422,8 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
         // Legacy V2 settings keep their original shape until the next engine save.
         ...(policy === undefined ? {} : { quickDockPolicy: policy === 'merge' || policy === 'free_mix' ? policy : 'expand' }),
       },
+      ...(raw.upgradeHintSeen === true ? { upgradeHintSeen: true } : {}),
+      bounties: normalizeBounties(raw.bounties),
       tutorialCompleted: typeof raw.tutorialCompleted === 'boolean' ? raw.tutorialCompleted : totalRuns > 0,
       ...(raw.activeRun === undefined ? {} : { activeRun: sanitizeActiveRun(raw.activeRun, legacy) }),
       ...(raw.achievements === undefined ? {} : { achievements: sanitizeAchievementState(raw.achievements) }),
@@ -556,6 +562,8 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
       ...a.settings,
     },
     controlMode: a.controlMode,
+    upgradeHintSeen: a.upgradeHintSeen || b.upgradeHintSeen,
+    bounties: mergeBounties(a.bounties, b.bounties),
     tutorialCompleted: a.tutorialCompleted || b.tutorialCompleted,
     revision: baseRevision,
   });
