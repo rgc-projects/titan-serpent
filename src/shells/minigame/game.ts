@@ -1,11 +1,12 @@
 import '../../polyfills';
 import { sdk } from 'virtual:rgc-sdk';
+import { miniGameStorage, type MiniGameStorageApi } from './storage';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
-import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createDefaultSave, hasAdProgress, hasVanguardReady, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createBattleActions } from '../battleActions';
-import { createArmoryActions } from '../armoryActions';
+import { createArmoryActions, createRunLauncher, startNewRun } from '../armoryActions';
 import { bindCombatProgress, createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
@@ -17,7 +18,7 @@ import { spriteRegistry } from '../../render/SpriteRegistry';
 interface MiniTouch { identifier?: number; clientX: number; clientY: number; }
 interface MiniTouchEvent { touches: MiniTouch[]; changedTouches: MiniTouch[]; }
 interface MiniGameGlobal {
-  wx?: {
+  wx?: MiniGameStorageApi & {
     createCanvas: () => HTMLCanvasElement;
     getSystemInfoSync?: () => { windowWidth: number; windowHeight: number; pixelRatio: number; statusBarHeight?: number };
     getMenuButtonBoundingClientRect?: () => { top: number; bottom: number; left: number; right: number; width: number; height: number };
@@ -35,12 +36,16 @@ async function bootstrapMiniGame(): Promise<void> {
   await sdk.init({ autoLogin: true });
   spriteRegistry.preloadAll();
 
-  const localStore = sdk.storage.createLocalStore({ saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave });
+  const wxApi = (globalThis as unknown as MiniGameGlobal).wx;
+  // Keep SDK dual-slot rotation/checksums when the host has no localStorage.
+  const localStore = sdk.storage.createLocalStore({
+    saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave,
+    backend: miniGameStorage(wxApi),
+  });
   let save: GameSaveV2 = localStore.load();
   const engine = new GameEngine();
   engine.hydrateFromSave(save);
 
-  const wxApi = (globalThis as unknown as MiniGameGlobal).wx;
   const canvas = wxApi?.createCanvas?.();
   if (!canvas) { sdk.platform.signalGameReady(); return; }
   const ctx = canvas.getContext('2d');
@@ -107,6 +112,7 @@ async function bootstrapMiniGame(): Promise<void> {
       }
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
+      && !hasVanguardReady(value) && !hasAdProgress(value)
       && value.activeRun == null && !value.bounties.progress.some(Boolean) && !value.bounties.claimed.some(Boolean)
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
       && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
@@ -187,6 +193,7 @@ async function bootstrapMiniGame(): Promise<void> {
   const maxSegTier = (): number => engine.serpent.segments.reduce((m, seg) => Math.max(m, seg.tier), 1);
   engine.events.on('run:started', () => {
     checkpointPersist(true);
+    if (engine.vanguardActive) void cloudSync.push();
     services?.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
   });
   engine.events.on('run:gameover', () => {
@@ -242,7 +249,7 @@ async function bootstrapMiniGame(): Promise<void> {
 
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
     else if (ev === 'hover_sell') sound.playCoreHover('sell');
@@ -251,7 +258,9 @@ async function bootstrapMiniGame(): Promise<void> {
     else if (ev === 'hover_mix') sound.playCoreHover('mix');
     else sound.playCoreHover('insert');
   };
+  const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
+    if (armoryAction.isPending()) return;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
@@ -321,28 +330,13 @@ async function bootstrapMiniGame(): Promise<void> {
       else showToast('✓ 已切换：简单难度');
       return;
     }
-    if (action === 'start' && engine.phase === 'title' && save.activeRun) {
-      modal = 'confirm_overwrite_run';
-      return;
-    }
-    if (action === 'confirm_new_run_overwrite' && engine.phase === 'title') {
-      // Do NOT clear save.activeRun yet: preserve old checkpoint if high-diff confirm or vanguard ad is canceled!
-      if (engine.armory.selectedStartDistrict >= 7) {
-        modal = 'confirm_high_diff';
-        return;
-      }
-      modal = 'none';
-      ui.titlePrepMode = false;
-      return armoryAction('start');
-    }
-    if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
-      modal = 'confirm_high_diff';
-      return;
-    }
-    if (((action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') && engine.phase === 'title') || action.startsWith('armory:') || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
+    const launched = launch(action, modal);
+    if (launched !== false) return launched;
+    if (action.startsWith('armory:') || action.startsWith('ad_unlock_theme:') || action.startsWith('coin_unlock_theme:')
+      || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
     if (action === 'request_restart') { modal = 'confirm_restart'; return; }
-    if (action === 'confirm_restart_now') { persist(true, 'exit'); modal = 'none'; engine.startRun(); return; }
-    if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); }
+    if (action === 'confirm_restart_now' && modal === 'confirm_restart' && engine.phase === 'paused') { persist(true, 'exit'); modal = 'none'; startNewRun(engine, save); return; }
+    if (action === 'restart' && engine.phase === 'gameover') { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); }
     else if (action === 'open_themes') modal = 'themes';
     else if (action === 'open_settings') modal = 'settings';
     else if (action === 'open_privacy') modal = 'privacy';
@@ -414,9 +408,6 @@ async function bootstrapMiniGame(): Promise<void> {
       services?.submitScores(save);
     }
     else if (action.startsWith('select_theme:')) { engine.setActiveTheme(action.slice(13) as ThemeId); persist(false); }
-    else if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; const ok = !ui.adsAvailable || (await sdk.ads.showRewarded(`trial_${id}`)).rewarded; if (ok && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } }
-    else if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; const res = await sdk.ads.showRewarded(`unlock_${id}`); if (res.rewarded) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(false); services.syncAll(save); } }
-    else if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const p = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= p.unlockCoins; engine.setActiveTheme(id); persist(false); services.syncAll(save); } }
     else if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const rem = engine.purchaseMetaUpgrade(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
     else if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const rem = engine.purchaseTacticalTech(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
   };

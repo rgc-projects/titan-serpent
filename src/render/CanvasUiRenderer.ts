@@ -12,11 +12,11 @@ import { THEME_PROFILES } from '../core/data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from '../core/data/waves';
 import { getColorRecipeHint, getWeaponSpec, MIX_RECIPES } from '../core/data/weapons';
 import type { GameEngine } from '../core/GameEngine';
-import { CAMERA_ZOOMS, type GameSaveV2, type CameraZoomPreset } from '../core/save';
+import { CAMERA_ZOOMS, hasVanguardReady, type GameSaveV2, type CameraZoomPreset } from '../core/save';
 import { findNextMerge } from '../core/systems/MergeResolver';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
 import type { BossEntranceState, CoreColor, CoreTier, PrimaryColor, TechKey, ThemeId, UpgradeKey } from '../core/types';
-import { ARMORY_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
+import { ARMORY_NEW_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
 import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
@@ -49,11 +49,11 @@ export type UiActionId =
   | `select_sector:${StartSector}`
   | 'armory:reset' | 'armory:toggle_presets' | `armory:scroll:${number}` | `armory:page:${number}`
   | `armory:serpent:${ThemeId}` | `armory:serpent_step:${number}` | `armory:sector_step:${number}`
-  | `armory:skin:${ThemeId}` | `armory:ad_unlock_skin:${ThemeId}`
+  | `armory:skin:${ThemeId}` | `armory:ad_unlock_skin:${ThemeId}` | `armory:coin_unlock_skin:${ThemeId}`
   | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
   | `armory:save:${number}` | `armory:load:${number}`
   | 'open_armory' | 'quick_dock' | 'cycle_dock'
-  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:assist' | 'armory:toggle_vanguard' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
+  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:assist' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
   | `armory:template:${ArmoryTemplate}` | `armory:slot:${number}` | `armory:swap:${number}:${number}` | `armory:assign:${number}:${CoreColor}` | `armory:sector:${StartSector}` | `armory:color:${CoreColor}`
   | 'open_themes'
   | 'open_upgrades'
@@ -139,7 +139,6 @@ export class CanvasUiRenderer {
   private armoryEngineRef: GameEngine | null = null;
   private readonly armoryHangar = new ArmoryHangarRenderer();
   conflicts: number[] = [];
-  vanguard = false;
   titlePrepMode = false;
   private upgradeTab: UpgradeTab = 'core';
   safeArea: SafeAreaInsets = { top: 0, bottom: 0, left: 0, right: 0 };
@@ -946,7 +945,7 @@ export class CanvasUiRenderer {
         hell: { label: '地狱难度', color: '#fb7185', bg: 'rgba(244, 63, 94, 0.24)' },
       };
       const tm = tierMeta[activeRun.difficultyTier] ?? tierMeta.easy;
-      const runSerpId: ThemeId = activeRun.activeSerpent ?? activeRun.themeId;
+      const runSerpId: ThemeId = activeRun.activeSerpent ?? 'industrial';
       const runTheme = THEME_PROFILES[activeRun.themeId] ?? themeProfile;
       const cardH = Math.round((portrait ? 74 : 74) * s);
       const cardY = ctaY - Math.round(12 * s) - cardH;
@@ -1067,7 +1066,7 @@ export class CanvasUiRenderer {
       ctx.fillText('新开一局', newX + newW / 2, ctaY + ctaH * 0.44, newW - 10 * s);
       ctx.font = `700 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
       ctx.fillStyle = '#c4b5fd';
-      ctx.fillText(this.adsAvailable ? '可选先锋增援' : '切换星域 / 巨蟒', newX + newW / 2, ctaY + ctaH * 0.76, newW - 10 * s);
+      ctx.fillText(hasVanguardReady(save) ? '先锋增援已就绪' : this.adsAvailable ? '可选先锋增援' : '切换星域 / 巨蟒', newX + newW / 2, ctaY + ctaH * 0.76, newW - 10 * s);
       ctx.restore();
       this.hitRects.push({ id: 'enter_new_run_prep', x: newX, y: ctaY, w: newW, h: ctaH + ctaDepth });
     } else {
@@ -1351,8 +1350,9 @@ export class CanvasUiRenderer {
       this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
 
       // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + OPTIONAL VANGUARD) ====================
-      const showVanguard = this.adsAvailable;
-      const boostW = showVanguard ? (portrait ? Math.round(rowW * 0.30) : 132) : 0;
+      const ready = hasVanguardReady(save);
+      const showVanguard = this.adsAvailable || ready;
+      const boostW = showVanguard ? (portrait ? Math.round(rowW * 0.38) : 158) : 0;
       const rowGap = showVanguard ? Math.round(10 * s) : 0;
       const playW = rowW - boostW - rowGap;
 
@@ -1388,28 +1388,29 @@ export class CanvasUiRenderer {
         const boostX = rowX + playW + rowGap;
         this.drawModernButton(
           boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
-          this.vanguard ? '#10b981' : '#7c3aed',
-          this.vanguard ? '#047857' : '#5b21b6',
-          this.vanguard ? '#064e3b' : '#3b0764',
-          this.vanguard ? 'rgba(167, 243, 208, 0.72)' : 'rgba(221, 214, 254, 0.62)',
+          ready ? '#10b981' : '#7c3aed',
+          ready ? '#047857' : '#5b21b6',
+          ready ? '#064e3b' : '#3b0764',
+          ready ? '#fde68a' : 'rgba(221, 214, 254, 0.62)',
+          ready ? sheenPhase : -1,
         );
         ctx.save();
         ctx.textAlign = 'center';
         ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(this.vanguard ? '✓ 已启用' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
+        ctx.fillText(ready ? '✓ 先锋增援已就绪' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
         ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
-        ctx.fillStyle = this.vanguard ? '#d1fae5' : '#fde047';
-        ctx.fillText(this.vanguard ? '开局+5核含★2' : '看视频+5核★2', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
+        ctx.fillStyle = ready ? '#fef08a' : '#fde047';
+        ctx.fillText(ready ? '下局生效 · 2★2+过载+20%金' : '看广告 · 2★2+过载+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
         ctx.restore();
-        this.hitRects.push({ id: 'armory:toggle_vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
+        this.hitRects.push({ id: 'armory:vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
       }
     }
 
     // ==================== 7. SLEEK MODERN FLAT-VECTOR BOTTOM NAVIGATION BAR ====================
     const cheapestUpgrade = getCheapestAvailableCoreUpgrade(save.upgrades);
     const canAffordUpgrade = cheapestUpgrade !== null && save.coins >= cheapestUpgrade;
-    const armoryFull = engine.armory.state.unlockedSlots >= ARMORY_MAX_SLOTS;
+    const armoryFull = engine.armory.state.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
     const canAffordArmory = !armoryFull && save.coins >= engine.armory.nextSlotCost;
 
     ctx.save();
@@ -3209,7 +3210,7 @@ export class CanvasUiRenderer {
         const btns: Array<{ id: UiActionId; lbl: string; t: string; b: string; l: string; r: string; tc: string }> = this.adsAvailable
           ? [
               { id: `trial_theme:${id}`, lbl: '试玩', t: '#38bdf8', b: '#1d4ed8', l: '#1e3a8a', r: 'rgba(186,230,253,0.7)', tc: '#ffffff' },
-              { id: `ad_unlock_theme:${id}`, lbl: `广告${engine.themeAdProgress[id]}/3`, t: '#a855f7', b: '#6d28d9', l: '#3b0764', r: 'rgba(233,213,255,0.65)', tc: '#ffffff' },
+              { id: `ad_unlock_theme:${id}`, lbl: `广告${engine.themeAdProgress[id]}/${p.unlockAdsRequired}`, t: '#a855f7', b: '#6d28d9', l: '#3b0764', r: 'rgba(233,213,255,0.65)', tc: '#ffffff' },
               { id: `coin_unlock_theme:${id}`, lbl: `${p.unlockCoins}币`, t: '#facc15', b: '#ca8a04', l: '#713f12', r: 'rgba(254,249,195,0.75)', tc: '#0f172a' },
             ]
           : [
@@ -3527,7 +3528,7 @@ export class CanvasUiRenderer {
     );
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('新开后将替换该断点，已赚金币与最高战区全部保留', x + mw / 2, y + Math.round(104 * s), mw - pad * 2);
+    ctx.fillText(hasVanguardReady(save) ? '已赚金币与最高战区保留，先锋增援将在新战局生效' : '新开后将替换该断点，已赚金币与最高战区全部保留', x + mw / 2, y + Math.round(104 * s), mw - pad * 2);
 
     // Clean 2-button row: Left muted destructive confirm | Right safe neutral cancel
     const fullW = mw - pad * 2;
@@ -3766,7 +3767,8 @@ export class CanvasUiRenderer {
     const isPaused = engine.phase === 'paused';
     const extracted = !isPaused && engine.runEndReason === 'extracted';
     const canDouble = this.adsAvailable && !isPaused && !engine.doubleCoinsClaimed && engine.lastRunBattleCoins > 0;
-    const canRevive = this.adsAvailable && !extracted && !engine.reviveUsed;
+    const reviveRow = this.adsAvailable && !isPaused && engine.runEndReason === 'defeat';
+    const canRevive = reviveRow && !engine.reviveUsed;
     const offerExtract = isPaused && engine.canExtract;
     const offerDrop = this.adsAvailable && engine.canTacticalAirdrop;
     const extraRow = compact ? 72 : 52;
@@ -3775,7 +3777,7 @@ export class CanvasUiRenderer {
       : (compact ? w - 34 : Math.min(480, w - 30));
     const mh = isPaused
       ? (compact ? 514 : 386) + (Number(offerDrop) + Number(offerExtract)) * extraRow
-      : (compact ? 438 : 348) + (Number(canDouble) + Number(canRevive)) * (compact ? 72 : 50);
+      : (compact ? 438 : 348) + (Number(canDouble) + Number(reviveRow)) * (compact ? 72 : 50);
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
@@ -3938,9 +3940,25 @@ export class CanvasUiRenderer {
           : '▶ 看广告满血满盾复活（EMP清场 + 3s无敌）';
         this.addButton('revive_ad', x + 32, btnY, mw - 64, bh, reviveLabel, '#fb923c', '#ea580c', '#ffffff', fs);
         btnY += step;
+      } else if (reviveRow) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'center';
+        ctx.font = `700 ${fs}px system-ui`;
+        ctx.fillText('本局复活已用尽 (1/1)', w / 2, btnY + bh / 2 + fs * 0.36);
+        btnY += step;
       }
       if (canDouble) {
-        this.addButton('double_coins_ad', x + 32, btnY, mw - 64, bh, `▶ 看广告领双倍赏金（+${engine.lastRunBattleCoins} 金币）`, '#fde047', '#ca8a04', INK, fs);
+        this.addButton('double_coins_ad', x + 32, btnY, mw - 64, bh, `看广告再领 +${engine.lastRunBattleCoins} 金币`, '#fde047', '#ca8a04', INK, fs);
+        // Draw the coin directly to keep the icon legible on hosts without emoji fonts.
+        const coinX = x + 32 + bh * 0.62, coinY = btnY + bh / 2;
+        ctx.fillStyle = '#92400e';
+        ctx.beginPath(); ctx.arc(coinX, coinY, fs * 0.68, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath(); ctx.arc(coinX, coinY, fs * 0.55, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#b45309';
+        ctx.font = `900 ${fs * 0.85}px system-ui`;
+        ctx.textAlign = 'center';
+        ctx.fillText('¥', coinX, coinY + fs * 0.3);
         btnY += step;
       }
       const halfW = (mw - 74) / 2;

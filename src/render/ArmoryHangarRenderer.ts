@@ -1,6 +1,6 @@
 import { formationPower } from '../core/systems/ShieldFormation';
 import {
-  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue,
+  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, DAILY_AD_ROLL_LIMIT, getCoreSellValue,
 } from '../core/data/armory';
 import { getMetaStats } from '../core/data/metaTech';
 import { getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -861,7 +861,7 @@ export class ArmoryHangarRenderer {
       const labelMaxW = skinBtnW - Math.round(36 * s);
       ctx.fillStyle = isSelected ? '#ffffff' : unlocked ? '#cbd5e1' : '#94a3b8';
       ctx.font = `900 ${Math.round(11.2 * s)}px system-ui, sans-serif`;
-      const txt = unlocked ? sk.name : `${sk.name} 🔒${ads}/3`;
+      const txt = unlocked ? sk.name : host.adsAvailable ? `${sk.name} 🔒${ads}/${SERPENTS[sk.id].unlockAdsRequired}` : `${sk.name} 🔒`;
       ctx.fillText(txt, labelX, skinBarY + skinBarH * 0.64, labelMaxW);
 
       host.hitRects.push({ id: `armory:skin:${sk.id}`, x: sx, y: skinBarY, w: skinBtnW, h: skinBarH });
@@ -971,8 +971,8 @@ export class ArmoryHangarRenderer {
     // Subtle skin preview badge floating above the snake when viewing a locked skin!
     if (!skinUnlocked) {
       const bannerTxt = host.adsAvailable
-        ? `预览皮肤 · ${SERPENTS[skin].name}（看广告解锁 ${skinAds}/3）`
-        : `预览皮肤 · ${SERPENTS[skin].name}（点击右下角免费解锁）`;
+        ? `预览皮肤 · ${SERPENTS[skin].name}（金币或广告 ${skinAds}/${SERPENTS[skin].unlockAdsRequired}）`
+        : `预览皮肤 · ${SERPENTS[skin].name}（${SERPENTS[skin].unlockCoins} 金币解锁）`;
       ctx.save();
       ctx.font = `800 ${Math.round(12 * s)}px system-ui, sans-serif`;
       const bw = ctx.measureText(bannerTxt).width + Math.round(24 * s);
@@ -1388,7 +1388,7 @@ export class ArmoryHangarRenderer {
     }
 
     // ==================== 7. CHAMFERED HOLO-CARDS ====================
-    const fullCap = a.unlockedSlots >= ARMORY_MAX_SLOTS;
+    const fullCap = a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
     const expandCost = armory.nextExpandPackCost;
     const sellRefund = selected ? getCoreSellValue(selected.color, selected.tier) : 0;
     const canSellSelected = a.slots.length > ARMORY_MIN_SLOTS;
@@ -1396,9 +1396,9 @@ export class ArmoryHangarRenderer {
 
     const card4 = !skinUnlocked
       ? {
-          id: `armory:ad_unlock_skin:${skin}` as UiActionId,
+          id: `armory:coin_unlock_skin:${skin}` as UiActionId,
           title: `解锁 ${SERPENTS[skin].name}`,
-          price: host.adsAvailable ? `▶ 看广告 (${skinAds}/3)` : '✓ 免费解锁',
+          price: `${SERPENTS[skin].unlockCoins} 金币`,
           glyph: 'skin' as const,
           accent: '#e879f9',
           priceCol: '#fde047',
@@ -1427,9 +1427,9 @@ export class ArmoryHangarRenderer {
       },
       {
         id: 'armory:expand' as UiActionId,
-        title: fullCap ? '已达最大上限' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
-        price: fullCap ? `${ARMORY_MAX_SLOTS}/${ARMORY_MAX_SLOTS} 节` : a.adDiscountPack ? `🪙 ${host.formatCompactNum(expandCost)} (7折)` : `🪙 ${host.formatCompactNum(expandCost)}`,
-        glyph: 'expand' as const,
+        title: fullCap ? '扩编已满' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
+        price: fullCap ? `上限 ${a.unlockedSlots} 节` : a.adDiscountPack ? `🪙 ${host.formatCompactNum(expandCost)} (7折)` : `🪙 ${host.formatCompactNum(expandCost)}`,
+        glyph: fullCap ? 'skin' as const : 'expand' as const,
         accent: fullCap ? '#34d399' : '#fb923c',
         priceCol: fullCap ? '#6ee7b7' : '#fde047',
       },
@@ -1444,12 +1444,17 @@ export class ArmoryHangarRenderer {
       card4,
     ];
 
-    if (host.adsAvailable) {
+    if (host.adsAvailable && !skinUnlocked) {
+      holoCards.splice(1, 0, {
+        id: `armory:ad_unlock_skin:${skin}`, title: '广告解锁', glyph: 'ad',
+        price: `▶ ${skinAds}/${SERPENTS[skin].unlockAdsRequired}`, accent: '#c084fc', priceCol: '#fde047',
+      });
+    } else if (host.adsAvailable) {
       const { remaining, cooldown } = armory.adRollStatus();
       const ready = remaining && !cooldown;
       holoCards.splice(1, 0, {
         id: 'armory:ad_roll', title: '免费广告抽核', glyph: 'ad',
-        price: !remaining ? '今日 0/3' : (cooldown ? cooldown + 's · ' : '▶ 剩余 ') + remaining + '/3',
+        price: (!remaining ? '今日 ' : cooldown ? cooldown + 's · ' : '▶ 剩余 ') + remaining + '/' + DAILY_AD_ROLL_LIMIT,
         accent: ready ? '#2dd4bf' : '#64748b', priceCol: ready ? '#fde047' : '#cbd5e1',
       });
     }
@@ -1483,7 +1488,7 @@ export class ArmoryHangarRenderer {
       ctx.fillText(card.price, x + hcW / 2, y + holoCardH - Math.round(9 * s), hcW - Math.round(12 * s));
       ctx.restore();
 
-      host.hitRects.push({ id: card.id, x, y, w: hcW, h: holoCardH });
+      if (card.id !== 'armory:expand' || !fullCap) host.hitRects.push({ id: card.id, x, y, w: hcW, h: holoCardH });
     });
 
     // ==================== 8. FORGE RITUAL VFX (BLADE / SPARKS / POPPING ★ CREST / COINS) ====================
@@ -1516,7 +1521,7 @@ export class ArmoryHangarRenderer {
           accent = '#fb7185';
           baseCol = '#ef4444';
           headline = `已达 ${a.unlockedSlots}/${a.unlockedSlots} 节上限！`;
-          subline = '可拖至合成位、扩编 +5 节或卖出旧节';
+          subline = fullCap ? '可拖至合成位或卖出旧节' : '可拖至合成位、扩编 +5 节或卖出旧节';
         } else if (preview.noOffense) {
           accent = '#fb7185';
           baseCol = '#ef4444';

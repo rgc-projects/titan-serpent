@@ -626,7 +626,7 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     const prepIds = new Set(ui.hitRects.map((r) => r.id));
     expect(prepIds.has('exit_new_run_prep')).toBe(true);
     expect(prepIds.has('start')).toBe(true);
-    expect(prepIds.has('armory:toggle_vanguard')).toBe(true);
+    expect(prepIds.has('armory:vanguard')).toBe(true);
     expect(prepIds.has('discard_saved_run')).toBe(false);
     const leftMapBtn = ui.hitRects.find((r) => r.id === 'theme_step:-1');
     expect(leftMapBtn?.w).toBeGreaterThanOrEqual(46);

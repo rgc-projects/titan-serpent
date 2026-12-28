@@ -149,7 +149,7 @@ describe('V3.0 save migration', () => {
         'alien',
       ]);
 
-      expect(save.themeAdProgress.alien).toBe(2);
+      expect(save.themeAdProgress.alien).toBe(4);
       expect(save.themeAdProgress.cyber).toBe(1);
 
       expect(
@@ -172,7 +172,7 @@ describe('V3.0 save migration', () => {
 
       expect(save.unlockedThemes).toContain('alien');
       expect(save.activeTheme).toBe('alien');
-      expect(save.themeAdProgress.alien).toBe(3);
+      expect(save.themeAdProgress.alien).toBe(5);
     });
   }
 });

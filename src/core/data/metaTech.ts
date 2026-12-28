@@ -158,6 +158,7 @@ export function getCheapestAvailableCoreUpgrade(upgrades: MetaLevels): number | 
 }
 
 export function getTotalInvestedMetaValue(upgrades: MetaLevels, tech: TacticalTech, armory?: ArmorySave): number {
+  // Include every historical expansion, even above the current purchase cap.
   let sum = getTotalInvestedArmoryValue(armory);
   for (const spec of CORE_UPGRADE_LIST) {
     const lv = Math.max(0, Math.min(spec.maxLevel, upgrades[spec.key] ?? 0));

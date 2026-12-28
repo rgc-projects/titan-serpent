@@ -267,7 +267,7 @@ describe('ad rolls', () => {
   it('does not spend a roll on an incomplete or duplicate ad', async () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
-    const ui = { armorySlot: 0, conflicts: [], vanguard: false, adsAvailable: true };
+    const ui = { armorySlot: 0, conflicts: [], adsAvailable: true };
     const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
     showRewarded.mockResolvedValueOnce({ rewarded: false }).mockResolvedValueOnce({ rewarded: true });
     await handle('armory:ad_roll');

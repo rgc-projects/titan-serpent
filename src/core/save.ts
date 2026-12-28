@@ -5,11 +5,13 @@ import {
   sanitizeAchievementState,
   type AchievementSaveState,
 } from './data/achievements';
-import { isStartSectorUnlocked, normalizeArmory, type ArmorySave, type StartSector } from './data/armory';
-import type { SerpentId } from './data/serpents';
+import { ARMORY_NEW_MAX_SLOTS, isStartSectorUnlocked, normalizeArmory, type ArmorySave, type StartSector } from './data/armory';
+import { THEME_PROFILES } from './data/themes';
+import { REWARD_LIFETIME } from './systems/RewardDropSystem';
+import { SERPENTS, type SerpentId } from './data/serpents';
 import { META_COSTS } from './data/metaTech';
 import type { RunEconomySnapshot } from './systems/RunEconomy';
-import type { PersonalShieldSource, ControlMode, CoreColor, CoreTier, DifficultyTierId, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId } from './types';
+import type { PersonalShieldSource, ControlMode, CoreColor, CoreTier, DifficultyTierId, MetaLevels, QuickDockPolicy, TacticalTech, ThemeId, VanguardDropSnapshot } from './types';
 
 export type { ArmorySave, StartSector } from './data/armory';
 
@@ -57,6 +59,9 @@ export interface ActiveRunSnapshot {
   totalBuildingsDestroyed: number;
   reviveUsed: boolean;
   doubleCoinsClaimed?: boolean;
+  vanguardActive?: boolean;
+  vanguardOverdriveTimer?: number;
+  vanguardDrops?: VanguardDropSnapshot[];
   tacticalAirdropSectors?: number[];
   tacticalDrops?: { sector: number; color: CoreColor; ttl: number }[];
   ambientShieldPity?: number;
@@ -91,6 +96,10 @@ export interface UserSettings {
 export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades'> {
   schemaVersion: 2;
   shieldMigrated?: boolean;
+  serpentDecoupled?: true;
+  vanguardGrantId?: string | null;
+  consumedVanguardIds?: string[];
+  vanguardRetiredThrough?: string;
   armory?: ArmorySave;
   purpleEverCrafted?: boolean;
   selectedStartDistrict?: StartSector;
@@ -108,24 +117,63 @@ export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades
   revision: number;
 }
 
-function createDefaultV1(): GameSaveV1 {
+const VANGUARD_HISTORY_LIMIT = 32;
+const validGrant = (id: unknown): id is string => typeof id === 'string' && id.length <= 128 && !!id.trim();
+// Shell-issued IDs start with a fixed-width millisecond timestamp. Keep a compact
+// cutoff for retired IDs so a very old cloud copy cannot replay an evicted grant.
+const datedGrant = (id: string) => /^vg-\d{13}-/.test(id);
+
+function usableGrant(save: GameSaveV2, id: unknown): boolean {
+  return validGrant(id) && !save.consumedVanguardIds?.includes(id)
+    && (!datedGrant(id) || id > (save.vanguardRetiredThrough ?? ''));
+}
+
+export function hasVanguardReady(save: GameSaveV2): boolean {
+  return usableGrant(save, save.vanguardGrantId);
+}
+
+export function grantVanguard(save: GameSaveV2, grantId: string): boolean {
+  if (hasVanguardReady(save) || !usableGrant(save, grantId)) return false;
+  save.vanguardGrantId = grantId;
+  return true;
+}
+
+function vanguardState(ids: string[], grants: unknown[], cutoff = '') {
+  const history = [...new Set(ids.filter(validGrant))];
+  // Dated grants are ordered across devices. Opaque IDs retain newest-first insertion order.
+  const dated = history.filter(datedGrant).sort().reverse();
+  let next = 0;
+  const ordered = history.map(id => datedGrant(id) ? dated[next++] : id);
+  for (const id of ordered.slice(VANGUARD_HISTORY_LIMIT)) {
+    if (datedGrant(id) && id > cutoff) cutoff = id;
+  }
+  const candidates = grants.filter(validGrant).filter(id => !history.includes(id) && (!datedGrant(id) || id > cutoff));
+  const ready = candidates.every(datedGrant) ? candidates.sort().pop() : candidates[0];
   return {
-    schemaVersion: 1,
-    bestScore: 0,
-    bestDistrict: 1,
-    coins: 0,
-    totalRuns: 0,
-    upgrades: { armor: 0, supply: 0, bounty: 0 },
-    activeTheme: 'industrial',
-    unlockedThemes: ['industrial'],
-    themeAdProgress: { industrial: 0, cyber: 0, alien: 0 },
-    controlMode: 'auto_cruise',
+    ...(ready || history.length ? { vanguardGrantId: ready ?? null } : {}),
+    ...(history.length ? { consumedVanguardIds: ordered.slice(0, VANGUARD_HISTORY_LIMIT) } : {}),
+    ...(cutoff ? { vanguardRetiredThrough: cutoff } : {}),
   };
+}
+
+export function consumeVanguard(save: GameSaveV2, runSeed: number): boolean {
+  if (!Number.isSafeInteger(runSeed) || runSeed <= 0 || !hasVanguardReady(save)) return false;
+  Object.assign(save, vanguardState([save.vanguardGrantId!, ...(save.consumedVanguardIds ?? [])], [], save.vanguardRetiredThrough));
+  return true;
+}
+
+export function hasAdProgress(save: GameSaveV2): boolean {
+  const armory = save.armory;
+  return !!(save.consumedVanguardIds?.length || save.vanguardRetiredThrough
+    || save.unlockedThemes.length > 1 || (save.unlockedSerpents?.length ?? 0) > 1
+    || Object.values(save.themeAdProgress).some(Boolean) || Object.values(save.serpentAdProgress ?? {}).some(Boolean)
+    || armory?.dailyAdDate || armory?.dailyAdRollsUsed || armory?.freeRolls || armory?.adDiscountPack || armory?.pendingCore);
 }
 
 export function createDefaultSave(): GameSaveV2 {
   return {
     schemaVersion: 2,
+    serpentDecoupled: true,
     activeSerpent: 'industrial',
     unlockedSerpents: ['industrial'],
     serpentAdProgress: { industrial: 0, cyber: 0, alien: 0 },
@@ -226,6 +274,14 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
       tacticalDrops.push({ sector: d.sector, color: d.color, ttl: d.ttl });
     }
   }
+  const vanguardDrops: VanguardDropSnapshot[] = [];
+  if (r.vanguardActive === true && Array.isArray(r.vanguardDrops)) {
+    for (const d of r.vanguardDrops) {
+      if ((d?.color !== 'red' && d?.color !== 'yellow') || d.tier !== 2 || vanguardDrops.some(v => v.color === d.color)) continue;
+      const ttl = bounded(d.ttl, REWARD_LIFETIME);
+      if (ttl) vanguardDrops.push({ color: d.color, tier: 2, ttl });
+    }
+  }
   const difficultyTier: DifficultyTierId = VALID_TIERS.has(r.difficultyTier as DifficultyTierId) ? r.difficultyTier as DifficultyTierId : 'easy';
   const coinMult = typeof rawEco.difficultyCoinMult === 'number' && Number.isFinite(rawEco.difficultyCoinMult)
     ? Math.max(1, Math.min(5, rawEco.difficultyCoinMult))
@@ -258,6 +314,9 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
     doubleCoinsClaimed: r.doubleCoinsClaimed === true,
     tacticalAirdropSectors: [...sectors],
     tacticalDrops,
+    vanguardActive: r.vanguardActive === true,
+    vanguardOverdriveTimer: r.vanguardActive === true ? bounded(r.vanguardOverdriveTimer, 60) ?? 0 : 0,
+    vanguardDrops,
     ambientShieldPity: finiteInt(r.ambientShieldPity, 0, 0, 12),
     economy: {
       committedDistrictBaseCoins: finiteInt(rawEco.committedDistrictBaseCoins, 0, 0),
@@ -281,27 +340,18 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
   };
 }
 
-function sanitizeThemeState(
-  raw: Record<string, unknown>,
-  defaults: Pick<GameSaveV1, 'activeTheme'>,
-): Pick<GameSaveV1, 'activeTheme' | 'unlockedThemes' | 'themeAdProgress'> {
-  const progress = raw.themeAdProgress && typeof raw.themeAdProgress === 'object'
-    ? raw.themeAdProgress as Record<string, unknown>
-    : {};
+function sanitizeUnlocks(
+  owned: unknown, ads: unknown, profiles: Record<ThemeId, { unlockAdsRequired: number }>, legacy: boolean,
+) {
+  const progress = ads && typeof ads === 'object' ? ads as Record<string, unknown> : {};
   const unlocked = new Set<ThemeId>(['industrial']);
-  if (Array.isArray(raw.unlockedThemes)) {
-    for (const value of raw.unlockedThemes) unlocked.add(normalizeTheme(value));
-  }
-  const cyber = finiteInt(progress.cyber, 0, 0, 3);
-  const alien = Math.max(finiteInt(progress.alien, 0, 0, 3), finiteInt(progress.tokusatsu, 0, 0, 3));
-  if (cyber >= 3) unlocked.add('cyber');
-  if (alien >= 3) unlocked.add('alien');
-  const selected = normalizeTheme(raw.activeTheme);
-  return {
-    activeTheme: unlocked.has(selected) ? selected : defaults.activeTheme,
-    unlockedThemes: Array.from(unlocked),
-    themeAdProgress: { industrial: 0, cyber, alien },
-  };
+  if (Array.isArray(owned)) for (const value of owned) unlocked.add(normalizeTheme(value));
+  const cyber = finiteInt(progress.cyber, 0, 0, profiles.cyber.unlockAdsRequired);
+  const oldAlien = Math.max(finiteInt(progress.alien, 0), finiteInt(progress.tokusatsu, 0));
+  const alien = Math.min(profiles.alien.unlockAdsRequired, legacy ? oldAlien * 2 : oldAlien);
+  if (cyber >= profiles.cyber.unlockAdsRequired) unlocked.add('cyber');
+  if (alien >= profiles.alien.unlockAdsRequired) unlocked.add('alien');
+  return { unlocked, progress: { industrial: 0, cyber, alien } };
 }
 
 type LegacyUpgradeKey = 'armor' | 'supply' | 'bounty';
@@ -322,10 +372,9 @@ export function getLegacyUpgradeRefund(key: LegacyUpgradeKey, level: number): nu
   return Math.max(0, oldTotal - newTotal);
 }
 
-function sanitizeV1(raw: Record<string, unknown>): GameSaveV1 {
-  const defaults = createDefaultV1();
+function sanitizeV1(raw: Record<string, unknown>) {
   const rawUpgrades = raw.upgrades && typeof raw.upgrades === 'object' ? raw.upgrades as Record<string, unknown> : {};
-  const themeState = sanitizeThemeState(raw, defaults);
+
   return {
     schemaVersion: 1,
     bestScore: finiteInt(raw.bestScore, 0),
@@ -337,7 +386,6 @@ function sanitizeV1(raw: Record<string, unknown>): GameSaveV1 {
       supply: finiteInt(rawUpgrades.supply, 0, 0, 8),
       bounty: finiteInt(rawUpgrades.bounty, 0, 0, 8),
     },
-    ...themeState,
     controlMode: raw.controlMode === 'manual' ? 'manual' : 'auto_cruise',
   };
 }
@@ -350,6 +398,9 @@ function upgradeV1ToV2(raw: Record<string, unknown>): Record<string, unknown> {
     + getLegacyUpgradeRefund('bounty', old.upgrades.bounty);
   return {
     ...old,
+    // V2 performs the only unlock migration, including the legacy tokusatsu alias.
+    activeTheme: raw.activeTheme, unlockedThemes: raw.unlockedThemes, themeAdProgress: raw.themeAdProgress,
+    activeSerpent: raw.activeSerpent, unlockedSerpents: raw.unlockedSerpents, serpentAdProgress: raw.serpentAdProgress,
     schemaVersion: 2,
     coins: Math.min(Number.MAX_SAFE_INTEGER, old.coins + refund),
     upgrades: { ...old.upgrades, overclock: 0 },
@@ -370,20 +421,14 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
     const rawUpgrades = raw.upgrades && typeof raw.upgrades === 'object' ? raw.upgrades as Record<string, unknown> : {};
     const rawTech = raw.tech && typeof raw.tech === 'object' ? raw.tech as Record<string, unknown> : {};
     const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings as Record<string, unknown> : {};
-    const themeState = sanitizeThemeState(raw, defaults);
-    const rawSerpProg = raw.serpentAdProgress && typeof raw.serpentAdProgress === 'object'
-      ? raw.serpentAdProgress as Record<string, unknown>
-      : {};
-    const serpCyberAds = finiteInt(rawSerpProg.cyber, 0, 0, 3);
-    const serpAlienAds = finiteInt(rawSerpProg.alien, 0, 0, 3);
-    const unlockedSerpentsSet = new Set<SerpentId>(['industrial', ...themeState.unlockedThemes]);
-    if (Array.isArray(raw.unlockedSerpents)) {
-      for (const value of raw.unlockedSerpents) unlockedSerpentsSet.add(normalizeTheme(value));
-    }
-    if (serpCyberAds >= 3) unlockedSerpentsSet.add('cyber');
-    if (serpAlienAds >= 3) unlockedSerpentsSet.add('alien');
-    const unlockedSerpents = Array.from(unlockedSerpentsSet);
-    const activeSerpent: SerpentId = unlockedSerpents.find(id => id === raw.activeSerpent) ?? themeState.activeTheme;
+    const coupled = raw.serpentDecoupled !== true;
+    const themes = sanitizeUnlocks(raw.unlockedThemes, raw.themeAdProgress, THEME_PROFILES, coupled);
+    const serpents = sanitizeUnlocks(raw.unlockedSerpents, raw.serpentAdProgress, SERPENTS, coupled);
+    if (coupled) for (const id of themes.unlocked) serpents.unlocked.add(id);
+    const theme = normalizeTheme(raw.activeTheme);
+    const activeTheme = themes.unlocked.has(theme) ? theme : 'industrial';
+    const selected = coupled && raw.activeSerpent == null ? activeTheme : normalizeTheme(raw.activeSerpent);
+    const activeSerpent = serpents.unlocked.has(selected) ? selected : 'industrial';
     const legacy = raw.shieldMigrated !== true;
     const armory = normalizeArmory(legacy ? migrateArmory(raw.armory) : raw.armory);
     const bestDistrict = finiteInt(raw.bestDistrict, defaults.bestDistrict, 1);
@@ -427,10 +472,11 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
       tutorialCompleted: typeof raw.tutorialCompleted === 'boolean' ? raw.tutorialCompleted : totalRuns > 0,
       ...(raw.activeRun === undefined ? {} : { activeRun: sanitizeActiveRun(raw.activeRun, legacy) }),
       ...(raw.achievements === undefined ? {} : { achievements: sanitizeAchievementState(raw.achievements) }),
-      ...themeState,
-      activeSerpent,
-      unlockedSerpents,
-      serpentAdProgress: { industrial: 0, cyber: serpCyberAds, alien: serpAlienAds },
+      ...vanguardState(Array.isArray(raw.consumedVanguardIds) ? raw.consumedVanguardIds : [], [raw.vanguardGrantId],
+        validGrant(raw.vanguardRetiredThrough) && datedGrant(raw.vanguardRetiredThrough) ? raw.vanguardRetiredThrough : ''),
+      serpentDecoupled: true,
+      activeTheme, unlockedThemes: [...themes.unlocked], themeAdProgress: themes.progress,
+      activeSerpent, unlockedSerpents: [...serpents.unlocked], serpentAdProgress: serpents.progress,
       controlMode: raw.controlMode === 'manual' ? 'manual' : 'auto_cruise',
       revision: finiteInt(raw.revision, defaults.revision),
     };
@@ -462,7 +508,6 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
   const unlockedThemes = Array.from(new Set<ThemeId>(['industrial', ...a.unlockedThemes, ...b.unlockedThemes]));
   const unlockedSerpents = Array.from(new Set<SerpentId>([
     'industrial',
-    ...unlockedThemes,
     ...(a.unlockedSerpents ?? []),
     ...(b.unlockedSerpents ?? []),
   ]));
@@ -476,12 +521,18 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
 
   const aArm = normalizeArmory(a.armory);
   const bArm = normalizeArmory(b.armory);
-  const primArm = normalizeArmory(primary.armory);
-  // Consumable balances (coins, freeRolls, adDiscountPack, pendingCore, slots) strictly follow `primary`
-  // so an older cloud snapshot can NEVER refund already-spent coins/rolls/vouchers!
+  const primArm = primary === a ? aArm : bArm;
+  const otherArm = primary === a ? bArm : aArm;
+  // A smaller profile cannot represent a grandfathered fleet. Keep its cores and
+  // presets together, but never refund spent consumables from the older profile.
+  const legacyFleet = otherArm.unlockedSlots > ARMORY_NEW_MAX_SLOTS && otherArm.unlockedSlots > primArm.unlockedSlots;
   const recentRolls = aArm.dailyAdRollsDate >= bArm.dailyAdRollsDate ? aArm : bArm;
   const mergedArmory = normalizeArmory({
     ...primArm,
+    ...(legacyFleet ? {
+      slots: otherArm.slots, presets: otherArm.presets,
+      pendingCore: otherArm.pendingCore, shieldPity: otherArm.shieldPity,
+    } : {}),
     unlockedSlots: Math.max(aArm.unlockedSlots, bArm.unlockedSlots),
     purpleUnlocked: aArm.purpleUnlocked || bArm.purpleUnlocked,
     reinforcedSlots: Math.max(aArm.reinforcedSlots, bArm.reinforcedSlots) as 0 | 1 | 2,
@@ -507,6 +558,7 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
     mergedActiveRun.tacticalAirdropSectors = [...new Set([
       ...(a.activeRun.tacticalAirdropSectors ?? []), ...(b.activeRun.tacticalAirdropSectors ?? []),
     ])].sort((x, y) => x - y);
+    mergedActiveRun.reviveUsed = a.activeRun.reviveUsed || b.activeRun.reviveUsed;
     mergedActiveRun.doubleCoinsClaimed = a.activeRun.doubleCoinsClaimed || b.activeRun.doubleCoinsClaimed;
   }
 
@@ -517,6 +569,11 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
   const hasActiveRunField = mergedActiveRun !== null || a.activeRun !== undefined || b.activeRun !== undefined;
   const candidate = migrateGameSave({
     ...primary,
+    ...vanguardState(
+      [...(primary.consumedVanguardIds ?? []), ...(secondary.consumedVanguardIds ?? [])],
+      [primary.vanguardGrantId, secondary.vanguardGrantId],
+      [a.vanguardRetiredThrough ?? '', b.vanguardRetiredThrough ?? ''].sort()[1],
+    ),
     bestScore: Math.max(a.bestScore, b.bestScore),
     bestDistrict: Math.max(a.bestDistrict, b.bestDistrict),
     coins: primary.coins,

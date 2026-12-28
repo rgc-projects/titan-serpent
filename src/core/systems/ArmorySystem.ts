@@ -1,5 +1,5 @@
 import {
-  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, PURPLE_COST, REINFORCEMENTS,
+  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, DAILY_AD_ROLL_LIMIT, PURPLE_COST, REINFORCEMENTS,
   computeArmoryMaxCapacity, computeArmoryUsedCapacity, generateArmoryTemplate, getArmoryExpandPackCost,
   getCoreSellValue, isAdDate, localDay, isStartSectorUnlocked, isSupport, normalizeArmory, validateArmorySlots,
   type ArmoryTemplate, type StartSector,
@@ -82,8 +82,8 @@ export class ArmorySystem {
   adRollStatus(now = Date.now()) {
     const date = localDay(now);
     const a = this.state;
-    const used = date > a.dailyAdRollsDate ? 0 : date === a.dailyAdRollsDate ? a.dailyAdRollsUsed : 3;
-    return { date, used, remaining: 3 - used, cooldown: Math.max(0, Math.ceil((a.adRollReadyAt - now) / 1000)) };
+    const used = date > a.dailyAdRollsDate ? 0 : date === a.dailyAdRollsDate ? a.dailyAdRollsUsed : DAILY_AD_ROLL_LIMIT;
+    return { date, used, remaining: DAILY_AD_ROLL_LIMIT - used, cooldown: Math.max(0, Math.ceil((a.adRollReadyAt - now) / 1000)) };
   }
 
   claimAdRoll(coins: number, now = Date.now(), rng = Math.random): CoreRollResult | null {
@@ -102,7 +102,7 @@ export class ArmorySystem {
   }
 
   get nextPackTarget(): number {
-    return Math.min(ARMORY_MAX_SLOTS, this.state.unlockedSlots + ARMORY_EXPAND_STEP);
+    return Math.max(this.state.unlockedSlots, ARMORY_NEW_MAX_SLOTS);
   }
 
   get nextExpandPackCost(): number {
@@ -297,14 +297,14 @@ export class ArmorySystem {
     return { ok: true, refund, sold: target, steps: sim.steps, focusIndex };
   }
 
-  /** Expands maximum segment limit in clean +5 increments up to 50. */
+  /** Expands maximum segment limit in clean +5 increments up to the purchase cap. */
   purchaseExpandPack(coins: number): ExpandPackResult {
     const cost = this.nextExpandPackCost;
-    if (!Number.isFinite(coins) || !Number.isFinite(cost) || coins < cost || this.state.unlockedSlots >= ARMORY_MAX_SLOTS) {
+    if (!Number.isFinite(coins) || !Number.isFinite(cost) || coins < cost || this.state.unlockedSlots >= ARMORY_NEW_MAX_SLOTS) {
       return { ok: false, coins, added: 0, newMax: this.state.unlockedSlots };
     }
     const prev = this.state.unlockedSlots;
-    const next = Math.min(ARMORY_MAX_SLOTS, prev + ARMORY_EXPAND_STEP);
+    const next = Math.min(ARMORY_NEW_MAX_SLOTS, prev + ARMORY_EXPAND_STEP);
     this.state.unlockedSlots = next;
     delete this.state.adDiscountPack;
     delete this.state.adDiscountSlot;
@@ -333,17 +333,17 @@ export class ArmorySystem {
     return !!preset && this.setSlots(preset);
   }
 
-  /** Called only after a rewarded ad impression. Grants +1 free draw + 30% expand voucher (or +2 free draws at 50 cap). */
+  /** Called only after a rewarded ad impression. Grants +1 free draw + 30% expand voucher (or +2 free draws at the purchase cap). */
   claimDailyAd(date: string): 'pack_and_roll' | 'free_rolls' | null {
     const a = this.state;
     if (!isAdDate(date) || date <= a.dailyAdDate) return null;
     a.dailyAdDate = date;
-    if (a.unlockedSlots < ARMORY_MAX_SLOTS) {
+    if (a.unlockedSlots < ARMORY_NEW_MAX_SLOTS) {
       a.adDiscountPack = true;
-      a.freeRolls = Math.min(20, (a.freeRolls ?? 0) + 1);
+      a.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (a.freeRolls ?? 0) + 1);
       return 'pack_and_roll';
     }
-    a.freeRolls = Math.min(20, (a.freeRolls ?? 0) + 2);
+    a.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (a.freeRolls ?? 0) + 2);
     return 'free_rolls';
   }
 

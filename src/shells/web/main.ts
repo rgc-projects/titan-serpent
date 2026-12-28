@@ -3,9 +3,9 @@ import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
-import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createDefaultSave, hasAdProgress, hasVanguardReady, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createBattleActions } from '../battleActions';
-import { createArmoryActions } from '../armoryActions';
+import { createArmoryActions, createRunLauncher, startNewRun } from '../armoryActions';
 import { bindCombatProgress, createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
@@ -46,6 +46,7 @@ async function bootstrap(): Promise<void> {
       }
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
+      && !hasVanguardReady(value) && !hasAdProgress(value)
       && value.activeRun == null && !value.bounties.progress.some(Boolean) && !value.bounties.claimed.some(Boolean)
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
       && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
@@ -140,6 +141,7 @@ async function bootstrap(): Promise<void> {
   const maxSegTier = (): number => engine.serpent.segments.reduce((m, seg) => Math.max(m, seg.tier), 1);
   engine.events.on('run:started', () => {
     checkpointPersist(true);
+    if (engine.vanguardActive && !(import.meta.env.DEV && sandbox)) void cloudSync.push();
     services?.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
   });
   engine.events.on('run:gameover', () => {
@@ -251,7 +253,6 @@ async function bootstrap(): Promise<void> {
   let steerPointerId: number | null = null;
   let dragPointerId: number | null = null;
   let pendingWorldTap: { pointerId: number; x: number; y: number } | null = null;
-  let adBusy = false;
   let labSuspended = false;
   let soundMutedBeforeLab = false;
   let bootComplete = import.meta.env.DEV && (
@@ -267,15 +268,9 @@ async function bootstrap(): Promise<void> {
       y: ((event.clientY - rect.top) / Math.max(1, rect.height)) * engine.viewHeight,
     };
   };
-  const rewarded = async (placement: string): Promise<boolean> => {
-    if (adBusy) return false;
-    adBusy = true;
-    try { return (await sdk.ads.showRewarded(placement)).rewarded; } finally { adBusy = false; }
-  };
-
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
@@ -285,7 +280,9 @@ async function bootstrap(): Promise<void> {
     else if (ev === 'hover_mix') sound.playCoreHover('mix');
     else sound.playCoreHover('insert');
   };
+  const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
+    if (armoryAction.isPending()) return;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
@@ -356,33 +353,18 @@ async function bootstrap(): Promise<void> {
       else showToast('✓ 已切换：简单难度');
       return;
     }
-    if (action === 'start' && engine.phase === 'title' && save.activeRun) {
-      modal = 'confirm_overwrite_run';
-      return;
-    }
-    if (action === 'confirm_new_run_overwrite' && engine.phase === 'title') {
-      // Do NOT clear save.activeRun yet: preserve old checkpoint if high-diff confirm or vanguard ad is canceled!
-      if (engine.armory.selectedStartDistrict >= 7) {
-        modal = 'confirm_high_diff';
-        return;
-      }
-      modal = 'none';
-      ui.titlePrepMode = false;
-      return armoryAction('start');
-    }
-    if (action === 'start' && engine.phase === 'title' && engine.armory.selectedStartDistrict >= 7) {
-      modal = 'confirm_high_diff';
-      return;
-    }
-    if (((action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') && engine.phase === 'title') || action.startsWith('armory:') || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
+    const launched = launch(action, modal);
+    if (launched !== false) return launched;
+    if (action.startsWith('armory:') || action.startsWith('ad_unlock_theme:') || action.startsWith('coin_unlock_theme:')
+      || action === 'quick_dock' || action === 'cycle_dock') return armoryAction(action);
     if (action === 'request_restart') { modal = 'confirm_restart'; return; }
-    if (action === 'confirm_restart_now') {
+    if (action === 'confirm_restart_now' && modal === 'confirm_restart' && engine.phase === 'paused') {
       persist(true, 'exit');
       modal = 'none';
-      engine.startRun();
+      startNewRun(engine, save);
       return;
     }
-    if (action === 'start' || action === 'restart') { persist(engine.phase === 'gameover' || engine.phase === 'paused', engine.phase === 'gameover' ? 'gameover' : 'exit'); modal = 'none'; engine.startRun(); return; }
+    if (action === 'restart' && engine.phase === 'gameover') { persist(true, 'gameover'); modal = 'none'; startNewRun(engine, save); return; }
     if (action === 'open_themes') { modal = 'themes'; return; }
     if (action === 'open_settings') { modal = 'settings'; return; }
     if (action === 'open_privacy') { modal = 'privacy'; return; }
@@ -486,9 +468,6 @@ async function bootstrap(): Promise<void> {
     }
     if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); return; }
     if (action.startsWith('select_theme:')) { const id = action.slice(13) as ThemeId; if (engine.setActiveTheme(id)) { persist(); showToast(`已切换战场：${getThemeProfile(id).name}`); } return; }
-    if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; if ((!ui.adsAvailable || await rewarded(`trial_${id}`)) && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } return; }
-    if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; if (await rewarded(`unlock_${id}`)) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(); services.syncAll(save); } return; }
-    if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const profile = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= profile.unlockCoins; engine.setActiveTheme(id); persist(); services.syncAll(save); } return; }
     if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const remaining = engine.purchaseMetaUpgrade(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('核心底盘升级成功！'); } return; }
     if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const remaining = engine.purchaseTacticalTech(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('战术科技研发成功！'); } }
   };

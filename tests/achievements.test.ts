@@ -119,7 +119,9 @@ describe('Cross-platform achievements & TapTap leaderboard constants', () => {
     expect(merged.upgrades.armor).toBe(3);
     expect(merged.upgrades.overclock).toBe(4);
     expect(merged.unlockedThemes).toEqual(expect.arrayContaining(['industrial', 'cyber', 'alien']));
-    expect(merged.unlockedSerpents).toEqual(expect.arrayContaining(['industrial', 'cyber', 'alien']));
+    expect(merged.unlockedSerpents).toEqual(['industrial', 'alien']);
+    expect(mergeGameSaves({ ...devA, serpentDecoupled: undefined }, devB).unlockedSerpents)
+      .toEqual(expect.arrayContaining(['industrial', 'cyber', 'alien']));
     expect(Object.keys(merged.achievements?.unlocked ?? {})).toEqual(
       expect.arrayContaining(['first_merge', 'cyber_unlock', 'boss_slayer', 'score_1m']),
     );

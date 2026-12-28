@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createArmoryActions } from '../src/shells/armoryActions';
 import { GameEngine } from '../src/core/GameEngine';
 import {
-  ARMORY_DEFAULT_SLOTS, ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST,
+  ARMORY_DEFAULT_SLOTS, ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST,
   generateArmoryTemplate, getArmoryExpandPackCost, getCoreSellValue, getTotalInvestedArmoryValue,
   normalizeArmory, START_CHAIN, START_SECTORS, validateArmorySlots,
 } from '../src/core/data/armory';
@@ -15,7 +15,7 @@ const rewarded = vi.hoisted(() => vi.fn<() => Promise<{ rewarded: boolean }>>())
 vi.mock('virtual:rgc-sdk', () => ({ sdk: { ads: { showRewarded: rewarded } } }));
 
 describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', () => {
-  it('starts at 10-slot limit with 5 starter segments, expands in +5 packs up to 50, and values cloud progress', () => {
+  it('starts at 10-slot limit with 5 starter segments, expands once to 15 and values all eight historical packs', () => {
     const a = new ArmorySystem();
     let coins = 120000;
     expect(a.state.unlockedSlots).toBe(ARMORY_DEFAULT_SLOTS);
@@ -23,18 +23,22 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     expect(a.freeSlotCount).toBe(5);
 
     const expectedCosts = [1200, 2400, 4000, 6000, 8500, 11500, 15000, 19000];
-    for (let step = 0; step < expectedCosts.length; step++) {
-      const cost = expectedCosts[step];
-      expect(getArmoryExpandPackCost(a.state.unlockedSlots)).toBe(cost);
-      expect(a.purchaseExpandPack(cost - 1).ok).toBe(false);
-      const res = a.purchaseExpandPack(coins);
-      expect(res.ok).toBe(true);
-      expect(res.added).toBe(ARMORY_EXPAND_STEP);
-      coins = res.coins;
-      expect(a.state.slots).toEqual(START_CHAIN);
-      expect(validateArmorySlots(a.state.slots, a.state)).toBe(true);
+    expect(getArmoryExpandPackCost(a.state.unlockedSlots)).toBe(expectedCosts[0]);
+    expect(a.purchaseExpandPack(1199).ok).toBe(false);
+    const res = a.purchaseExpandPack(coins);
+    expect(res.ok).toBe(true);
+    expect(res.added).toBe(ARMORY_EXPAND_STEP);
+    coins = res.coins;
+    expect(a.state.slots).toEqual(START_CHAIN);
+    expect(validateArmorySlots(a.state.slots, a.state)).toBe(true);
+    let invested = 0;
+    for (const [index, cost] of expectedCosts.entries()) {
+      const unlockedSlots = 15 + index * ARMORY_EXPAND_STEP;
+      invested += cost;
+      expect(getTotalInvestedArmoryValue(normalizeArmory({ unlockedSlots }))).toBe(invested);
+      expect(getArmoryExpandPackCost(unlockedSlots)).toBe(Infinity);
     }
-    expect(a.state.unlockedSlots).toBe(ARMORY_MAX_SLOTS);
+    expect(a.state.unlockedSlots).toBe(ARMORY_NEW_MAX_SLOTS);
     expect(a.purchaseExpandPack(coins).ok).toBe(false);
     expect(getTotalInvestedArmoryValue(a.state)).toBe(120000 - coins);
   });
@@ -137,7 +141,7 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     expect(engine.isSerpentUnlocked('cyber')).toBe(false);
     expect(engine.isSerpentUnlocked('alien')).toBe(false);
 
-    const ui = { armorySlot: 0, conflicts: [] as number[], vanguard: false, armoryPreviewSkin: null as 'industrial' | 'cyber' | 'alien' | null };
+    const ui = { armorySlot: 0, conflicts: [] as number[], armoryPreviewSkin: null as 'industrial' | 'cyber' | 'alien' | null };
     const toasts: string[] = [];
     const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), (t) => toasts.push(t), vi.fn());
 
@@ -206,7 +210,7 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     const save = createDefaultSave();
     save.coins = 5000;
     engine.hydrateFromSave(save);
-    const ui = { armorySlot: 0, conflicts: [] as number[], vanguard: false };
+    const ui = { armorySlot: 0, conflicts: [] as number[] };
     const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
 
     rewarded.mockResolvedValueOnce({ rewarded: false });

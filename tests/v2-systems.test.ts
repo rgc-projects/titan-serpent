@@ -304,7 +304,7 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
 
     const toLogicalP = (cx: number, cy: number): [number, number] => [(cx / 390) * pv.width, (cy / 844) * pv.height];
     expect(ui.hitTest(...toLogicalP(140, 720))).toBe('start');
-    expect(ui.hitTest(...toLogicalP(320, 720))).toBe('armory:toggle_vanguard');
+    expect(ui.hitTest(...toLogicalP(320, 720))).toBe('armory:vanguard');
     // Lower command deck: Direct Map Switcher + Compact Difficulty Pill sit above Hero Monster Selector Card!
     const pSerpRects = ui.hitRects.filter((r) => r.id.startsWith('armory:serpent_step:'));
     const pMapRects = ui.hitRects.filter((r) => r.id.startsWith('theme_step:'));

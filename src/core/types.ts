@@ -186,6 +186,12 @@ export interface TraySlot {
 }
 
 export type QuickDockPolicy = 'expand' | 'merge' | 'free_mix';
+export interface VanguardDropSnapshot {
+  color: 'red' | 'yellow';
+  tier: 2;
+  ttl: number;
+}
+
 export type DropSource = 'ambient' | 'starter' | 'elite' | 'vault' | 'spire' | 'boss' | 'rescue' | 'vanguard' | 'tactical';
 export interface AirdropCore {
   id: number;

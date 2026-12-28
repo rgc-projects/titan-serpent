@@ -4,7 +4,9 @@ import type { CoreColor, CoreTier } from '../types';
 export const ARMORY_MIN_SLOTS = 3;
 export const ARMORY_DEFAULT_SLOTS = 10;
 export const ARMORY_EXPAND_STEP = 5;
-export const ARMORY_MAX_SLOTS = 50;
+export const ARMORY_NEW_MAX_SLOTS = 15;
+export const ARMORY_LEGACY_MAX_SLOTS = 50;
+export const DAILY_AD_ROLL_LIMIT = 3;
 export const CORE_ROLL_COST = 180;
 export const PURPLE_COST = 900;
 export const REINFORCEMENTS = [{ district: 4, cost: 1800 }, { district: 7, cost: 4800 }] as const;
@@ -62,17 +64,15 @@ export function isStartSectorUnlocked(value: unknown, bestDistrict: number): val
   return START_SECTORS.some(d => value === d && (d === 1 || bestDistrict >= d));
 }
 
-/** Price for expanding capacity by +5 slots (from `currentUnlocked` toward 50). */
+/** Only the first expansion is sold now. Historical prices remain valid for valuation. */
 export function getArmoryExpandPackCost(currentUnlocked: number): number {
-  if (!Number.isFinite(currentUnlocked) || currentUnlocked >= ARMORY_MAX_SLOTS) return Infinity;
-  const safe = Math.max(ARMORY_DEFAULT_SLOTS, Math.floor(currentUnlocked));
-  const tierIdx = Math.min(EXPAND_PACK_COSTS.length - 1, Math.max(0, Math.floor((safe - ARMORY_DEFAULT_SLOTS) / ARMORY_EXPAND_STEP)));
-  return EXPAND_PACK_COSTS[tierIdx];
+  return Number.isFinite(currentUnlocked) && currentUnlocked < ARMORY_NEW_MAX_SLOTS
+    ? EXPAND_PACK_COSTS[0] : Infinity;
 }
 
 /** Legacy per-slot cost helper kept for cloud valuation & compatibility */
 export function getArmorySlotCost(slotNumber: number): number {
-  if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > ARMORY_MAX_SLOTS) return Infinity;
+  if (!Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > ARMORY_LEGACY_MAX_SLOTS) return Infinity;
   if (slotNumber <= ARMORY_DEFAULT_SLOTS) return 0;
   const packIdx = Math.min(EXPAND_PACK_COSTS.length - 1, Math.floor((slotNumber - ARMORY_DEFAULT_SLOTS - 1) / ARMORY_EXPAND_STEP));
   return Math.round(EXPAND_PACK_COSTS[packIdx] / ARMORY_EXPAND_STEP);
@@ -120,7 +120,7 @@ export function validateArmorySlots(
   slots: readonly SegmentSeed[],
   rules: Pick<ArmorySave, 'unlockedSlots'>,
 ): boolean {
-  if (!Array.isArray(slots) || slots.length < 1 || slots.length > rules.unlockedSlots || rules.unlockedSlots > ARMORY_MAX_SLOTS) {
+  if (!Array.isArray(slots) || slots.length < 1 || slots.length > rules.unlockedSlots || rules.unlockedSlots > ARMORY_LEGACY_MAX_SLOTS) {
     return false;
   }
   let offense = 0;
@@ -147,7 +147,7 @@ export function isAdDate(date: unknown): date is string {
 export function normalizeArmory(raw?: unknown): ArmorySave {
   const a = (raw ?? {}) as Partial<ArmorySave>;
   const count = Number.isInteger(a.unlockedSlots)
-    ? Math.min(ARMORY_MAX_SLOTS, Math.max(ARMORY_DEFAULT_SLOTS, a.unlockedSlots!))
+    ? Math.min(ARMORY_LEGACY_MAX_SLOTS, Math.max(ARMORY_DEFAULT_SLOTS, a.unlockedSlots!))
     : ARMORY_DEFAULT_SLOTS;
   const state: ArmorySave = {
     unlockedSlots: count,
@@ -155,15 +155,16 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
     reinforcedSlots: a.reinforcedSlots === 1 || a.reinforcedSlots === 2 ? a.reinforcedSlots : 0,
     dailyAdDate: isAdDate(a.dailyAdDate) ? a.dailyAdDate : '',
     dailyAdRollsDate: isAdDate(a.dailyAdRollsDate) ? a.dailyAdRollsDate : '',
-    dailyAdRollsUsed: Number.isInteger(a.dailyAdRollsUsed) ? Math.max(0, Math.min(3, a.dailyAdRollsUsed!)) : 0,
+    dailyAdRollsUsed: Number.isInteger(a.dailyAdRollsUsed) ? Math.max(0, Math.min(DAILY_AD_ROLL_LIMIT, a.dailyAdRollsUsed!)) : 0,
     adRollReadyAt: Number.isSafeInteger(a.adRollReadyAt) ? Math.max(0, a.adRollReadyAt!) : 0,
     slots: [],
     shieldPity: Number.isInteger(a.shieldPity) ? Math.max(0, Math.min(10, a.shieldPity!)) : 0,
     pendingCore: isValidSegmentSeed(a.pendingCore) ? { color: a.pendingCore.color, tier: a.pendingCore.tier } : null,
-    freeRolls: typeof a.freeRolls === 'number' && Number.isFinite(a.freeRolls) ? Math.max(0, Math.min(20, Math.floor(a.freeRolls))) : 0,
+    freeRolls: typeof a.freeRolls === 'number' && Number.isFinite(a.freeRolls) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(a.freeRolls))) : 0,
   };
-  if (count < ARMORY_MAX_SLOTS && (a.adDiscountPack === true || typeof a.adDiscountSlot === 'number')) {
-    state.adDiscountPack = true;
+  if (a.adDiscountPack === true || typeof a.adDiscountSlot === 'number') {
+    if (count < ARMORY_NEW_MAX_SLOTS) state.adDiscountPack = true;
+    else state.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (state.freeRolls ?? 0) + 2);
   }
   const slots = a.slots && validateArmorySlots(a.slots, state)
     ? a.slots
@@ -180,9 +181,9 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
 export function getTotalInvestedArmoryValue(armory?: ArmorySave): number {
   if (!armory) return 0;
   let sum = armory.purpleUnlocked ? PURPLE_COST : 0;
-  const unlocked = Math.min(armory.unlockedSlots, ARMORY_MAX_SLOTS);
+  const unlocked = Math.min(armory.unlockedSlots, ARMORY_LEGACY_MAX_SLOTS);
   for (let cur = ARMORY_DEFAULT_SLOTS; cur < unlocked; cur += ARMORY_EXPAND_STEP) {
-    sum += getArmoryExpandPackCost(cur);
+    sum += EXPAND_PACK_COSTS[(cur - ARMORY_DEFAULT_SLOTS) / ARMORY_EXPAND_STEP];
   }
   return sum;
 }

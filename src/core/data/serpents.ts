@@ -42,7 +42,7 @@ const base = {
 
 export const SERPENTS = {
   industrial: {
-    ...base, name: '赤铁巨蟒', role: '重装攻城', breath: 'lava' as const,
+    ...base, unlockCoins: 0, unlockAdsRequired: 0, name: '赤铁巨蟒', role: '重装攻城', breath: 'lava' as const,
     headHpMult: 1.12, structureAndBossArmorBonus: 1.15,
     red: { name: '重装集束导弹', shortLabel: '导弹', mutated: true, splashMult: 1.22, shrapnelRatio: 0.22 },
     yellow: { name: '重型火神机炮', shortLabel: '机炮' },
@@ -53,7 +53,7 @@ export const SERPENTS = {
     purple: { name: '攻城重激光', shortLabel: '激光' },
   },
   cyber: {
-    ...base, name: '量子灵蛇', role: '高速破盾', breath: 'emp' as const,
+    ...base, unlockCoins: 3600, unlockAdsRequired: 3, name: '量子灵蛇', role: '高速破盾', breath: 'emp' as const,
     headHpMult: 0.92, speedMult: 1.10, turnRateMult: 1.10, boostCooldownDelta: -2,
     red: { name: '离子追踪微导', shortLabel: '微导', mutated: true, cooldownMult: 0.86, slowSeconds: 1.2 },
     yellow: { name: '磁轨电弧炮', shortLabel: '磁轨', mutated: true, speedMult: 1.25, arcEvery: 4, arcRange: 135, arcRatio: 0.45 },
@@ -64,7 +64,7 @@ export const SERPENTS = {
     purple: { name: '量子折射镜', shortLabel: '折射', mutated: true, extraPierce: 1, shieldMult: 1.35 },
   },
   alien: {
-    ...base, name: '星核利维坦', role: '续航长蛇', breath: 'acid' as const,
+    ...base, unlockCoins: 6800, unlockAdsRequired: 5, name: '星核利维坦', role: '续航长蛇', breath: 'acid' as const,
     weaponDmgMult: 0.94, poiOrBossHealRatio: 0.10,
     red: { name: '爆裂噬虫巢', shortLabel: '噬虫', mutated: true, vulnerableSeconds: 2.2, leechHeal: 4 },
     yellow: { name: '毒针连射腺', shortLabel: '毒针' },
@@ -74,7 +74,7 @@ export const SERPENTS = {
     green: { name: '共生再生', shortLabel: '共生', mutated: true, healMult: 1.18, conversion: 0.30, seconds: 3, maxRatio: 0.10 },
     purple: { name: '虚空晶眼射线', shortLabel: '晶眼' },
   },
-} as const satisfies Record<SerpentId, typeof base & { name: string; role: string; breath: 'lava' | 'emp' | 'acid' } & Record<CoreColor, SerpentCoreTrait>>;
+} as const satisfies Record<SerpentId, typeof base & { unlockCoins: number; unlockAdsRequired: number; name: string; role: string; breath: 'lava' | 'emp' | 'acid' } & Record<CoreColor, SerpentCoreTrait>>;
 
 export function getSerpentWeaponName(serpentId: SerpentId, color: CoreColor): string {
   return SERPENTS[serpentId][color].name;

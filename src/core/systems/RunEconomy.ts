@@ -63,6 +63,7 @@ export class RunEconomy {
   private bonusLootCoins = 0;
   private currentDistrict = 1;
   private difficultyCoinMult = 1;
+  vanguardActive = false;
   private currentStats: DistrictEconomyStats = createDistrictEconomyStats();
   settlement: RunSettlement = {
     baseCoinsEarned: 0,
@@ -71,7 +72,8 @@ export class RunEconomy {
     starterGuaranteeAwarded: false,
   };
 
-  reset(district = 1, difficultyCoinMult = 1): void {
+  reset(district = 1, difficultyCoinMult = 1, vanguardActive = false): void {
+    this.vanguardActive = vanguardActive;
     this.committedDistrictBaseCoins = 0;
     this.bonusLootCoins = 0;
     this.currentDistrict = Math.max(1, Math.floor(district));
@@ -130,7 +132,8 @@ export class RunEconomy {
 
   getTotalEarnedCoins(bountyLevel: number): number {
     const lv = Math.max(0, Math.min(8, Math.floor(bountyLevel)));
-    return Math.floor(((this.getTotalBaseCoins() * (100 + lv * 4)) / 100) * this.difficultyCoinMult);
+    const earned = this.getTotalBaseCoins() * (100 + lv * 4) * this.difficultyCoinMult;
+    return Math.floor(earned * (this.vanguardActive ? 120 : 100) / 10000 + 1e-9);
   }
 
   captureSnapshot(): RunEconomySnapshot {
@@ -144,7 +147,8 @@ export class RunEconomy {
     };
   }
 
-  restoreSnapshot(snap: RunEconomySnapshot): void {
+  restoreSnapshot(snap: RunEconomySnapshot, vanguardActive = false): void {
+    this.vanguardActive = vanguardActive;
     this.committedDistrictBaseCoins = Math.max(0, Math.floor(snap.committedDistrictBaseCoins));
     this.bonusLootCoins = Math.max(0, Math.floor(snap.bonusLootCoins));
     this.currentDistrict = Math.max(1, Math.floor(snap.currentDistrict));

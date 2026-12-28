@@ -44,6 +44,7 @@ export interface ThemeProfile {
 function profile(
   id: ThemeId,
   coins: number,
+  unlockAdsRequired: number,
   effectStyle: ThemeProfile['effectStyle'],
   palette: ThemePalette,
 ): ThemeProfile {
@@ -55,7 +56,7 @@ function profile(
 
     free: coins === 0,
     unlockCoins: coins,
-    unlockAdsRequired: coins ? 3 : 0,
+    unlockAdsRequired,
 
     palette,
     effectStyle,
@@ -67,7 +68,7 @@ function profile(
 export const THEME_PROFILES: Record<ThemeId, ThemeProfile> = {
   industrial: profile(
     'industrial',
-    0,
+    0, 0,
     'flame',
     {
       grass: '#3b4654',
@@ -93,7 +94,7 @@ export const THEME_PROFILES: Record<ThemeId, ThemeProfile> = {
 
   cyber: profile(
     'cyber',
-    600,
+    2400, 3,
     'neon',
     {
       grass: '#10162e',
@@ -119,7 +120,7 @@ export const THEME_PROFILES: Record<ThemeId, ThemeProfile> = {
 
   alien: profile(
     'alien',
-    900,
+    4800, 5,
     'spore',
     {
       grass: '#291639',

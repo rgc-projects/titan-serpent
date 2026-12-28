@@ -122,6 +122,8 @@ export class GameEngine {
   runEndReason: 'defeat' | 'extracted' = 'defeat';
   private tacticalAirdropSectors = new Set<number>();
   reviveUsed = false;
+  get vanguardActive(): boolean { return this.economy.vanguardActive; }
+  vanguardOverdriveTimer = 0;
   private lastRunTopUpCoins = 0;
   doubleCoinsClaimed = false;
   tutorialCompleted = false;
@@ -187,18 +189,25 @@ export class GameEngine {
   }
 
   setActiveSerpent(id: SerpentId): boolean {
-    if (!this.unlockedSerpents.includes(id) && !this.unlockedThemes.includes(id)) return false;
-    if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
+    if (!this.isSerpentUnlocked(id)) return false;
     this.activeSerpent = id;
     return true;
   }
 
   isSerpentUnlocked(id: SerpentId): boolean {
-    return id === 'industrial' || this.unlockedSerpents.includes(id) || this.unlockedThemes.includes(id);
+    return id === 'industrial' || this.unlockedSerpents.includes(id);
+  }
+
+  unlockSerpentWithCoins(id: SerpentId, walletCoins: number): boolean {
+    const profile = SERPENTS[id];
+    if (!profile || this.isSerpentUnlocked(id) || !Number.isFinite(walletCoins) || walletCoins < profile.unlockCoins) return false;
+    this.unlockedSerpents.push(id);
+    this.serpentAdProgress[id] = profile.unlockAdsRequired;
+    return true;
   }
 
   recordSerpentAd(id: SerpentId): { progress: number; required: number; unlocked: boolean } {
-    const required = 3;
+    const required = SERPENTS[id].unlockAdsRequired;
     if (id === 'industrial' || this.isSerpentUnlocked(id)) {
       if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
       return { progress: required, required, unlocked: true };
@@ -527,7 +536,8 @@ export class GameEngine {
     this.rng = new SeededRng((this.runSeed ^ 0x517cc1b7) >>> 0);
     this.director.reset();
     this.lootRng = new SeededRng((this.runSeed ^ 0xd1b54a35) >>> 0);
-    this.economy.reset(this.district, startDiff.coinMult);
+    this.economy.reset(this.district, startDiff.coinMult, options.vanguardAdBoost);
+    this.vanguardOverdriveTimer = this.vanguardActive ? 60 : 0;
     this.headDamageHistory = [];
     this.emergencyRepairUsed = false;
     this.highHpBurstAt = -Infinity;
@@ -591,7 +601,7 @@ export class GameEngine {
     this.serpent.colorMixUnlocked = true;
     this.resetReviveSnapshots();
     this.combat.difficultyTier = tier;
-    this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
+    this.refreshWeaponDamage(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
     this.cameraZoom = this.targetZoom;
     this.cameraX = this.serpent.headX;
@@ -624,15 +634,19 @@ export class GameEngine {
       this.spawnBattlefieldAirdrop(headX + 168, headY - 120, 'red');
       this.spawnBattlefieldAirdrop(headX - 160, headY - 135, 'yellow');
     }
+    if (this.vanguardActive) {
+      this.rewardDrops.commit({ id: 'vanguard', source: 'vanguard', committed: false,
+        cores: [{ color: 'red', tier: 2 }, { color: 'yellow', tier: 2 }] });
+    }
     if (this.tech.starter) {
       this.rewardDrops.commit({ id: 'starter', source: 'starter', cores: [{ color: 'blue', tier: 1 }], committed: false });
     }
     this.sinceLastDrop = 0;
-    this.events.emit('run:started', { seed });
-    if (options.vanguardAdBoost) {
-      const cores = Array.from({ length: 5 }, (_, i) => primaryCore(this.lootRng, i === 4 ? 2 : 1));
-      this.rewardDrops.commit({ id: 'vanguard', source: 'vanguard', cores, committed: false });
-    }
+    this.events.emit('run:started', { seed: this.runSeed });
+  }
+
+  private refreshWeaponDamage(base = getMetaStats(this.upgrades).weaponDamageMult): void {
+    this.combat.setWeaponDamageMultiplier(base * (this.vanguardOverdriveTimer > 0 ? 1.15 : 1));
   }
 
   private buildCombatCallbacks() {
@@ -1199,45 +1213,40 @@ export class GameEngine {
 
   /** Safely syncs cloud-merged permanent meta state into engine mid-battle without interrupting active combat! */
   syncMetaFromSave(save: GameSaveV2): void {
+    if (!save.serpentDecoupled) Object.assign(save, migrateGameSave(save));
     if (save.activeRun?.runSeed === this.runSeed) {
       for (const sector of save.activeRun.tacticalAirdropSectors ?? []) this.tacticalAirdropSectors.add(sector);
+      if (save.activeRun.reviveUsed) this.reviveUsed = true;
       if (save.activeRun.doubleCoinsClaimed) this.doubleCoinsClaimed = true;
     }
-    this.armory.hydrate(save);
-    this.upgrades = { ...save.upgrades };
-    this.tech = { ...save.tech };
-    this.unlockedThemes = [...save.unlockedThemes];
-    this.themeAdProgress = { ...save.themeAdProgress };
-    const serpSet = new Set<SerpentId>(['industrial', ...this.unlockedThemes, ...(save.unlockedSerpents ?? [])]);
-    this.unlockedSerpents = Array.from(serpSet);
-    this.serpentAdProgress = {
-      industrial: 0,
-      cyber: save.serpentAdProgress?.cyber ?? 0,
-      alien: save.serpentAdProgress?.alien ?? 0,
-    };
+    this.loadPermanentProgress(save);
+    this.refreshWeaponDamage();
     this.tutorialCompleted = this.tutorialCompleted || save.tutorialCompleted === true;
   }
 
-  hydrateFromSave(save: GameSaveV2): void {
-    if (!save.shieldMigrated) Object.assign(save, migrateGameSave(save));
+  private loadPermanentProgress(save: GameSaveV2): void {
     this.armory.hydrate(save);
-    this.cameraZoomPreset = save.settings.cameraZoomPreset ?? 'standard';
-    this.autoZoom = save.settings.autoZoom;
-    this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
     this.upgrades = { ...save.upgrades };
     this.tech = { ...save.tech };
-    this.themeId = save.activeTheme;
-    this.activeSerpent = save.activeSerpent ?? save.activeTheme;
-    this.trialThemeId = null;
     this.unlockedThemes = [...save.unlockedThemes];
     this.themeAdProgress = { ...save.themeAdProgress };
-    const serpSet = new Set<SerpentId>(['industrial', ...this.unlockedThemes, ...(save.unlockedSerpents ?? [])]);
-    this.unlockedSerpents = Array.from(serpSet);
+    this.unlockedSerpents = [...new Set<SerpentId>(['industrial', ...(save.unlockedSerpents ?? [])])];
     this.serpentAdProgress = {
       industrial: 0,
       cyber: save.serpentAdProgress?.cyber ?? 0,
       alien: save.serpentAdProgress?.alien ?? 0,
     };
+  }
+
+  hydrateFromSave(save: GameSaveV2): void {
+    if (!save.shieldMigrated || !save.serpentDecoupled) Object.assign(save, migrateGameSave(save));
+    this.loadPermanentProgress(save);
+    this.cameraZoomPreset = save.settings.cameraZoomPreset ?? 'standard';
+    this.autoZoom = save.settings.autoZoom;
+    this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
+    this.themeId = save.activeTheme;
+    this.trialThemeId = null;
+    this.activeSerpent = save.activeSerpent && this.isSerpentUnlocked(save.activeSerpent) ? save.activeSerpent : 'industrial';
     this.controlMode = save.controlMode === 'manual' ? 'manual' : 'auto_cruise';
     this.tutorialCompleted = save.tutorialCompleted === true;
     if (this.phase === 'title') {
@@ -1290,6 +1299,10 @@ export class GameEngine {
       totalBuildingsDestroyed: this.totalBuildingsDestroyed,
       reviveUsed: this.reviveUsed,
       doubleCoinsClaimed: this.doubleCoinsClaimed,
+      vanguardActive: this.vanguardActive,
+      vanguardOverdriveTimer: this.vanguardOverdriveTimer,
+      vanguardDrops: this.airdrops.flatMap(d => d.source === 'vanguard' && (d.color === 'red' || d.color === 'yellow')
+        ? [{ color: d.color, tier: 2 as const, ttl: d.ttl }] : []),
       tacticalAirdropSectors: [...this.tacticalAirdropSectors],
       tacticalDrops: this.airdrops.filter(d => d.tacticalSector !== undefined).map(d => ({
         color: d.color, ttl: d.ttl, sector: d.tacticalSector!,
@@ -1307,12 +1320,13 @@ export class GameEngine {
     this.district = Math.max(1, Math.floor(snapshot.district));
     this.themeId = snapshot.themeId;
     this.trialThemeId = null;
-    this.activeSerpent = snapshot.activeSerpent;
+    this.activeSerpent = this.isSerpentUnlocked(snapshot.activeSerpent) ? snapshot.activeSerpent : 'industrial';
     this.runSeed = (Math.floor(snapshot.runSeed) >>> 0) || 1337;
     this.rng = new SeededRng((this.runSeed ^ Math.imul(this.district, 0x517cc1b7)) >>> 0);
     this.lootRng = new SeededRng((this.runSeed ^ Math.imul(this.district, 0xd1b54a35)) >>> 0);
     this.director.reset();
-    this.economy.restoreSnapshot(snapshot.economy);
+    this.economy.restoreSnapshot(snapshot.economy, snapshot.vanguardActive);
+    this.vanguardOverdriveTimer = this.vanguardActive ? Math.min(60, Math.max(0, snapshot.vanguardOverdriveTimer ?? 0)) : 0;
     this.headDamageHistory = [];
     this.emergencyRepairUsed = false;
     this.highHpBurstAt = -Infinity;
@@ -1395,7 +1409,7 @@ export class GameEngine {
     this.resetReviveSnapshots();
 
     this.combat.difficultyTier = tier;
-    this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
+    this.refreshWeaponDamage(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
     this.cameraZoom = this.targetZoom;
     this.cameraX = this.serpent.headX;
@@ -1418,6 +1432,14 @@ export class GameEngine {
     ];
     this.rewardDrops.reset();
     this.drag = null;
+    if (this.vanguardActive) {
+      const cores = snapshot.vanguardDrops ?? [];
+      this.rewardDrops.commit({ id: 'vanguard', source: 'vanguard', committed: false, cores });
+      for (const drop of this.airdrops) {
+        const saved = cores.find(c => c.color === drop.color);
+        if (saved) drop.ttl = saved.ttl;
+      }
+    }
     for (const d of snapshot.tacticalDrops ?? []) this.rewardDrops.addTactical(d.color, d.sector, d.ttl);
     this.bannerText = `✓ 已恢复战局 · 第 ${this.district} 区 · ${this.serpent.segments.length} 节（2秒无敌保护）`;
     this.bannerTimer = 2.6;
@@ -1427,6 +1449,7 @@ export class GameEngine {
 
   applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): GameSaveV2 {
     save.shieldMigrated = true;
+    save.serpentDecoupled = true;
     save.activeTheme = this.themeId;
     save.activeSerpent = this.activeSerpent;
     save.unlockedThemes = [...this.unlockedThemes];
@@ -1475,7 +1498,7 @@ export class GameEngine {
 
   unlockThemeWithCoins(theme: ThemeId, walletCoins: number): boolean {
     const p = getThemeProfile(theme);
-    if (p.free || this.unlockedThemes.includes(theme) || walletCoins < p.unlockCoins) return false;
+    if (p.free || this.unlockedThemes.includes(theme) || !Number.isFinite(walletCoins) || walletCoins < p.unlockCoins) return false;
     this.unlockedThemes.push(theme);
     this.themeAdProgress[theme] = p.unlockAdsRequired;
     return true;
@@ -1752,6 +1775,10 @@ export class GameEngine {
     );
     // Advance independent real-time presentation clocks so 0.18x drag slow-mo never stretches orbital warning banners!
     this.combat.advanceOrbitalFireVisuals(dt);
+    if (this.vanguardOverdriveTimer > 0) {
+      this.vanguardOverdriveTimer = tickTimer(this.vanguardOverdriveTimer, effDt);
+      if (!this.vanguardOverdriveTimer) this.refreshWeaponDamage();
+    }
     if (this.serpentCollapseTimer > 0) return;
     this.destruction = this.combat.destruction;
     this.destructionTarget = this.combat.destructionTarget;
