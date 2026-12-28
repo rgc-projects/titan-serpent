@@ -56,7 +56,7 @@ describe('vanguard ad and cloud lifecycle', () => {
     expect(hasVanguardReady(s)).toBe(false);
     expect(persist).toHaveBeenCalledTimes(1);
     expect(playUpgrade).toHaveBeenCalledTimes(1);
-    expect(toast).toHaveBeenLastCalledWith('✓ 先锋增援已就绪，下一局开战自动生效');
+    expect(toast).toHaveBeenLastCalledWith('✓ 先锋增援已就绪：下局 +5 颗 ★2 星核与 +20% 赏金');
     expect(close).not.toHaveBeenCalled();
     expect(e.phase).toBe('title');
     expect(current.activeRun).toEqual(prior);

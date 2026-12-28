@@ -1610,9 +1610,9 @@ export class CanvasUiRenderer {
           ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
           ctx.fillStyle = '#ffffff';
           ctx.fillText(ready ? '✓ 先锋增援已就绪' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
-          ctx.font = `800 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+          ctx.font = `800 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
           ctx.fillStyle = ready ? '#fef08a' : '#fde047';
-          ctx.fillText(ready ? '下局生效 · +5核★2+20%金' : '看广告 · +5核★2+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 16 * s);
+          ctx.fillText(ready ? '下局 +5 颗 ★2' : '送 5 颗 ★2 核', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 18 * s);
           ctx.restore();
           this.hitRects.push({ id: 'armory:vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
         }

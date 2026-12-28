@@ -430,7 +430,7 @@ export function createArmoryActions(
           persist();
           sound?.playUpgrade();
         }
-        return toast('✓ 先锋增援已就绪，下一局开战自动生效');
+        return toast('✓ 先锋增援已就绪：下局 +5 颗 ★2 星核与 +20% 赏金');
       } catch {
         return toast('广告暂不可用，请稍后再试');
       } finally {
