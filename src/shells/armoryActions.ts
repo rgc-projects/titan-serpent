@@ -142,7 +142,7 @@ export function createArmoryActions(
       try {
         const result = await sdk.ads.showRewarded(`unlock_skin_${target}`);
         if (!result.rewarded) return toast('完整观看广告后即可累计皮肤解锁进度');
-        if (getSave() !== save || engine.phase !== 'title') return;
+        if (engine.phase !== 'title') return;
         const res = engine.recordSerpentAd(target);
         if (res.unlocked) {
           ui.armoryPreviewSkin = null;
@@ -360,10 +360,11 @@ export function createArmoryActions(
       try {
         const result = await sdk.ads.showRewarded('armory_' + kind);
         if (!result.rewarded) return toast('完整观看后可领取奖励');
-        if (getSave() !== save || engine.phase !== 'title') return;
+        if (engine.phase !== 'title') return;
+        const latestSave = getSave();
         if (kind === 'vanguard') {
           ui.vanguard = false;
-          save.activeRun = null;
+          latestSave.activeRun = null;
           persist();
           close();
           engine.startRun({ vanguardAdBoost: true });

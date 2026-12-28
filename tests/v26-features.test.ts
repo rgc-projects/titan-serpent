@@ -690,7 +690,9 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
 
       expect(stdAudioUsed).toBe(1);
       expect(wxAudioUsed).toBe(0);
-      expect(fetchCalls).toBeGreaterThanOrEqual(24);
+      // Staggered concurrency=2 preloading intentionally paces decodeAudioData rather than slamming all 30 MP3s in 30ms
+      expect(fetchCalls).toBeGreaterThanOrEqual(4);
+      expect(fetchCalls).toBeLessThan(24);
       expect(wxReadCalls).toBe(0);
       sound.dispose();
 
@@ -708,7 +710,7 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
       const sound2 = new SoundEngine(engine);
       sound2.unlock();
       await new Promise((r) => setTimeout(r, 30));
-      expect(wxReadCalls).toBeGreaterThanOrEqual(24);
+      expect(wxReadCalls).toBeGreaterThanOrEqual(4);
       sound2.dispose();
     } finally {
       g.AudioContext = prevAudioCtx;

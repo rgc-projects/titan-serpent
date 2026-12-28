@@ -51,6 +51,8 @@ export function createPlatformServices(opts: {
   const { sdk, persist, onUnlockToast, onNotice, getCloudSnapshot } = opts;
   let lastSubmittedScore = 0;
   let lastSubmittedDistrict = 0;
+  const scoreInflight = new Set<LeaderboardKey>();
+  let scoreBackoffUntilMs = 0;
   const pendingStepsById = new Map<string, number>();
   const stepAttemptsById = new Map<string, number>();
   let stepBackoffUntilMs = 0;
@@ -59,6 +61,7 @@ export function createPlatformServices(opts: {
   const unlockAttempts = new Map<string, number>();
   let unlockBackoffUntilMs = 0;
   const boardCache = new Map<LeaderboardKey, { at: number; entries: LeaderboardEntry[] }>();
+  const boardInflight = new Map<LeaderboardKey, Promise<void>>();
 
   const isTapTap = sdk.platform.id === 'taptap';
   const nativeAchSupported = Boolean(sdk.achievements?.isSupported?.());
@@ -91,7 +94,7 @@ export function createPlatformServices(opts: {
         continue;
       }
       const attempts = stepAttemptsById.get(id) ?? 0;
-      if (attempts >= MAX_SESSION_ATTEMPTS && now < stepBackoffUntilMs) continue;
+      if (attempts >= MAX_SESSION_ATTEMPTS) continue;
       pendingStepsById.delete(id);
       stepAttemptsById.set(id, attempts + 1);
       void Promise.resolve()
@@ -156,8 +159,11 @@ export function createPlatformServices(opts: {
     refreshPlayerLabel();
     const unlockedNew = recordLocal(save, ctx);
     if (!save.achievements) return;
+    const steppedInQueue = new Set(pendingStepsById.keys());
     flushStepDelta(false);
     for (const id of Object.keys(save.achievements.unlocked)) {
+      // Avoid sending redundant unlockAchievement in the same batch as incrementAchievement for stepped IDs
+      if (steppedInQueue.has(id)) continue;
       pushUnlock(id);
     }
     if (unlockedNew) {
@@ -169,13 +175,31 @@ export function createPlatformServices(opts: {
   const submitScores = (save: GameSaveV2) => {
     refreshPlayerLabel();
     flushStepDelta(false);
-    if (save.bestScore > 0 && save.bestScore > lastSubmittedScore) {
-      lastSubmittedScore = save.bestScore;
-      void sdk.leaderboard.submit(LEADERBOARD_IDS.bestScore, save.bestScore);
+    const now = Date.now();
+    if (now < scoreBackoffUntilMs) return;
+    if (save.bestScore > 0 && save.bestScore > lastSubmittedScore && !scoreInflight.has('bestScore')) {
+      const targetScore = save.bestScore;
+      scoreInflight.add('bestScore');
+      void Promise.resolve()
+        .then(() => sdk.leaderboard.submit(LEADERBOARD_IDS.bestScore, targetScore))
+        .catch(() => false)
+        .then((ok) => {
+          scoreInflight.delete('bestScore');
+          if (ok) lastSubmittedScore = Math.max(lastSubmittedScore, targetScore);
+          else scoreBackoffUntilMs = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
+        });
     }
-    if (save.bestDistrict > 1 && save.bestDistrict > lastSubmittedDistrict) {
-      lastSubmittedDistrict = save.bestDistrict;
-      void sdk.leaderboard.submit(LEADERBOARD_IDS.bestDistrict, save.bestDistrict);
+    if (save.bestDistrict > 1 && save.bestDistrict > lastSubmittedDistrict && !scoreInflight.has('bestDistrict')) {
+      const targetDistrict = save.bestDistrict;
+      scoreInflight.add('bestDistrict');
+      void Promise.resolve()
+        .then(() => sdk.leaderboard.submit(LEADERBOARD_IDS.bestDistrict, targetDistrict))
+        .catch(() => false)
+        .then((ok) => {
+          scoreInflight.delete('bestDistrict');
+          if (ok) lastSubmittedDistrict = Math.max(lastSubmittedDistrict, targetDistrict);
+          else scoreBackoffUntilMs = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
+        });
     }
   };
 
@@ -193,16 +217,27 @@ export function createPlatformServices(opts: {
       honors.loading = false;
       return;
     }
-    honors.loading = true;
-    try {
-      const list = await sdk.leaderboard.getEntries(LEADERBOARD_IDS[boardKey], { limit: 15 });
-      boardCache.set(boardKey, { at: Date.now(), entries: list });
-      if (honors.boardKey === boardKey) honors.entries = list;
-    } catch {
-      if (honors.boardKey === boardKey) honors.entries = [];
-    } finally {
-      if (honors.boardKey === boardKey) honors.loading = false;
+    const existing = boardInflight.get(boardKey);
+    if (existing) {
+      honors.loading = true;
+      await existing;
+      return;
     }
+    honors.loading = true;
+    const req = (async () => {
+      try {
+        const list = await sdk.leaderboard.getEntries(LEADERBOARD_IDS[boardKey], { limit: 15 });
+        boardCache.set(boardKey, { at: Date.now(), entries: list });
+        if (honors.boardKey === boardKey) honors.entries = list;
+      } catch {
+        if (honors.boardKey === boardKey) honors.entries = [];
+      } finally {
+        boardInflight.delete(boardKey);
+        if (honors.boardKey === boardKey) honors.loading = false;
+      }
+    })();
+    boardInflight.set(boardKey, req);
+    await req;
   };
 
   const openNativeBoard = async (boardKey: LeaderboardKey = honors.boardKey): Promise<boolean> => {

@@ -10,6 +10,7 @@ import {
 import { createDefaultSave, mergeGameSaves, migrateGameSave } from '../src/core/save';
 import { ArmorySystem } from '../src/core/systems/ArmorySystem';
 import { GameEngine } from '../src/core/GameEngine';
+import { SoundEngine } from '../src/render/SoundEngine';
 import { createPlatformServices } from '../src/shells/platformServices';
 
 describe('Cross-platform achievements & TapTap leaderboard constants', () => {
@@ -298,5 +299,62 @@ describe('Cross-platform achievements & TapTap leaderboard constants', () => {
     await new Promise((r) => setTimeout(r, 15));
     expect(increment).toHaveBeenCalledTimes(1);
     expect(unlock).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1-4: mergeGameSaves preserves identical revision without unnecessary +1 bump', () => {
+    const a = migrateGameSave({ ...createDefaultSave(), revision: 5, bestScore: 100_000 });
+    const b = migrateGameSave(JSON.parse(JSON.stringify(a)));
+    const merged = mergeGameSaves(a, b);
+    expect(merged.revision).toBe(5);
+    expect(JSON.stringify(merged)).toBe(JSON.stringify(a));
+  });
+
+  it('P1-1: SoundEngine keeps AudioContext suspended during rewarded ad even when document is visible and statechange/unlock fire', async () => {
+    const listeners: Record<string, Array<() => void>> = {};
+    const fakeParam = { setValueAtTime: vi.fn(), setTargetAtTime: vi.fn(), cancelScheduledValues: vi.fn() };
+    const fakeNode = () => ({ connect: vi.fn(), disconnect: vi.fn(), gain: fakeParam, threshold: fakeParam, knee: fakeParam, ratio: fakeParam, attack: fakeParam, release: fakeParam, curve: null, oversample: 'none' });
+    const fakeCtx = {
+      state: 'running' as string,
+      currentTime: 1,
+      destination: {},
+      createDynamicsCompressor: fakeNode,
+      createGain: fakeNode,
+      createWaveShaper: fakeNode,
+      addEventListener: (ev: string, fn: () => void) => { (listeners[ev] ??= []).push(fn); },
+      suspend: vi.fn(async () => {
+        fakeCtx.state = 'suspended';
+        for (const fn of listeners.statechange ?? []) fn();
+      }),
+      resume: vi.fn(async () => {
+        fakeCtx.state = 'running';
+        for (const fn of listeners.statechange ?? []) fn();
+      }),
+    };
+    const origAudioCtx = (globalThis as Record<string, unknown>).AudioContext;
+    (globalThis as Record<string, unknown>).AudioContext = function FakeAudioContext() { return fakeCtx; };
+    try {
+      const engine = new GameEngine();
+      const sound = new SoundEngine(engine);
+      sound.unlock();
+      expect(fakeCtx.state).toBe('running');
+
+      // Enter rewarded ad while page stays visible: statechange & pointerdown->unlock MUST NOT resume!
+      sound.suspend('ad');
+      await new Promise((r) => setTimeout(r, 5));
+      expect(fakeCtx.state).toBe('suspended');
+      expect(fakeCtx.resume).not.toHaveBeenCalled();
+
+      sound.unlock();
+      expect(fakeCtx.resume).not.toHaveBeenCalled();
+
+      // Even if host sets state to 'interrupted' (iOS WebKit), resume('ad') must recover cleanly
+      fakeCtx.state = 'interrupted';
+      sound.resume('ad');
+      await new Promise((r) => setTimeout(r, 5));
+      expect(fakeCtx.resume).toHaveBeenCalledTimes(1);
+      expect(fakeCtx.state).toBe('running');
+    } finally {
+      (globalThis as Record<string, unknown>).AudioContext = origAudioCtx;
+    }
   });
 });

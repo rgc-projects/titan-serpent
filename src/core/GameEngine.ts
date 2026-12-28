@@ -1981,9 +1981,10 @@ export class GameEngine {
       committed: false,
     });
     this.runBossesDefeated += 1;
-    const clearedCfg = getDifficultyConfig(this.district, this.difficultyTier);
-    this.events.emit('district:cleared', { district: this.district, score: this.score });
+    const clearedDistrict = this.district;
+    const clearedCfg = getDifficultyConfig(clearedDistrict, this.difficultyTier);
     if (import.meta.env.DEV && this.devRules?.autoAdvance === false) {
+      this.events.emit('district:cleared', { district: clearedDistrict, score: this.score });
       this.combat.bossSpawned = false;
       return;
     }
@@ -2002,6 +2003,8 @@ export class GameEngine {
     this.destruction = 0;
     this.colorMixUnlocked = true;
     this.serpent.colorMixUnlocked = true;
+    // Emit AFTER district advancement & combat reset so listeners/checkpoints always observe the new district!
+    this.events.emit('district:cleared', { district: clearedDistrict, score: this.score });
     if (clearedCfg.stageInSector === 2) {
       this.bannerText = `战区 ${clearedCfg.sector} 制霸 · 全蛇微修 +${clearedCfg.clearRepairHp} HP`;
       this.bannerTimer = 3.2;

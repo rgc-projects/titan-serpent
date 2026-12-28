@@ -1,3 +1,4 @@
+import '../../polyfills';
 import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
@@ -85,30 +86,43 @@ async function bootstrapMiniGame(): Promise<void> {
   });
 
   let services: ReturnType<typeof createPlatformServices> | null = null;
+  let pendingStartupCloudPull = false;
   const cloudSync = sdk.storage.createCloudSync({
     schemaVersion: 2,
     readLocal: () => save,
     merge: mergeGameSaves,
     writeLocal: (next) => {
-      save = next;
-      localStore.save(next);
       if (engine.phase === 'title' || engine.phase === 'gameover') {
+        save = next;
+        localStore.save(save);
         engine.hydrateFromSave(save);
         applyAudioSettings();
         services?.syncAll(save);
         services?.submitScores(save);
       } else {
+        save = mergeGameSaves(save, next);
+        localStore.save(save);
         engine.syncMetaFromSave(save);
       }
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
+      && value.activeRun == null
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
       && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
     scoreProgress: (value) => value.bestScore + value.bestDistrict * 1000 + value.coins
       + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory)
       + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
+  const runPendingCloudPull = (): void => {
+    if (!pendingStartupCloudPull || engine.phase === 'playing') return;
+    pendingStartupCloudPull = false;
+    void cloudSync.pullAndMerge();
+  };
   setTimeout(() => {
+    if (engine.phase === 'playing') {
+      pendingStartupCloudPull = true;
+      return;
+    }
     void cloudSync.pullAndMerge();
   }, 2200);
 
@@ -149,8 +163,8 @@ async function bootstrapMiniGame(): Promise<void> {
     sdk.platform.vibrate(level);
   };
   sdk.ads.setHooks({
-    onBeforeShow: () => sound.suspend(),
-    onAfterClose: () => sound.resume(),
+    onBeforeShow: () => sound.suspend('ad'),
+    onAfterClose: () => sound.resume('ad'),
   });
   services = createPlatformServices({
     sdk,
@@ -176,16 +190,15 @@ async function bootstrapMiniGame(): Promise<void> {
   });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
+    runPendingCloudPull();
     services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
     services?.submitScores(save);
     services?.track('run_gameover', { district: engine.district, score: engine.score });
   });
-  engine.events.on('district:cleared', () => {
-    checkpointPersist(true);
-    services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
-    services?.submitScores(save);
-    services?.track('district_clear', { district: engine.district, score: engine.score });
-    void cloudSync.push();
+  engine.events.on('district:cleared', ({ district }) => {
+    services?.recordLocal(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services?.track('district_clear', { district, score: engine.score });
+    setTimeout(() => checkpointPersist(true), 150);
   });
   engine.events.on('core:merged', () => {
     triggerVibrate('medium');
@@ -221,7 +234,7 @@ async function bootstrapMiniGame(): Promise<void> {
     pendingWorldTap = null;
   };
   const handleHide = (): void => {
-    sound.suspend();
+    sound.suspend('hidden');
     resetTouchInput();
     if (engine.phase === 'playing') {
       engine.phase = 'paused';
@@ -230,7 +243,7 @@ async function bootstrapMiniGame(): Promise<void> {
     services?.flushPendingSteps();
   };
   const handleShow = (): void => {
-    sound.resume();
+    sound.resume('hidden');
   };
   wxApi?.onHide?.(handleHide);
   wxApi?.onShow?.(handleShow);
@@ -288,7 +301,6 @@ async function bootstrapMiniGame(): Promise<void> {
       if (save.activeRun && engine.resumeRun(save.activeRun)) {
         ui.titlePrepMode = false;
         modal = 'none';
-        checkpointPersist(true);
         showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
       }
       return;
@@ -346,7 +358,7 @@ async function bootstrapMiniGame(): Promise<void> {
     else if (action === 'open_upgrades') modal = 'upgrades';
     else if (action === 'open_settings') modal = 'settings';
     else if (action === 'open_privacy') modal = 'privacy';
-    else if (action === 'open_honors') { modal = 'honors'; services.syncAll(save); void services.refreshLeaderboard(); }
+    else if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); void services.refreshLeaderboard(); }
     else if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); }
     else if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); }
     else if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); }
@@ -392,6 +404,9 @@ async function bootstrapMiniGame(): Promise<void> {
       if (engine.phase === 'paused') {
         resetTouchInput();
         checkpointPersist(true);
+        runPendingCloudPull();
+        services?.syncAll(save);
+        services?.submitScores(save);
       }
     }
     else if (action === 'resume') engine.phase = 'playing';
@@ -406,6 +421,7 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.showTitle();
       ui.titlePrepMode = false;
       modal = 'none';
+      runPendingCloudPull();
       services?.syncAll(save);
       services?.submitScores(save);
     }

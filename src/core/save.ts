@@ -464,7 +464,12 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
       ? (primary.activeRun.savedAt >= secondary.activeRun.savedAt ? primary.activeRun : secondary.activeRun)
       : (primary.activeRun ?? secondary.activeRun ?? null);
 
-  return migrateGameSave({
+  const baseRevision = Math.max(a.revision, b.revision, secondary.revision);
+  const hasAch = a.achievements !== undefined || b.achievements !== undefined
+    || Object.keys(mergedUnlocked).length > 0
+    || Math.max(aAch.buildingsDestroyed, bAch.buildingsDestroyed, aAch.bossesDefeated, bAch.bossesDefeated, aAch.orbitalSurvived, bAch.orbitalSurvived) > 0;
+  const hasActiveRunField = mergedActiveRun !== null || a.activeRun !== undefined || b.activeRun !== undefined;
+  const candidate = migrateGameSave({
     ...primary,
     bestScore: Math.max(a.bestScore, b.bestScore),
     bestDistrict: Math.max(a.bestDistrict, b.bestDistrict),
@@ -496,17 +501,26 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
       alien: Math.max(a.serpentAdProgress?.alien ?? 0, b.serpentAdProgress?.alien ?? 0),
     },
     armory: mergedArmory,
-    achievements: sanitizeAchievementState({
-      unlocked: mergedUnlocked,
-      buildingsDestroyed: Math.max(aAch.buildingsDestroyed, bAch.buildingsDestroyed),
-      bossesDefeated: Math.max(aAch.bossesDefeated, bAch.bossesDefeated),
-      orbitalSurvived: Math.max(aAch.orbitalSurvived, bAch.orbitalSurvived),
-    }),
-    activeRun: mergedActiveRun,
+    ...(hasAch ? {
+      achievements: sanitizeAchievementState({
+        unlocked: mergedUnlocked,
+        buildingsDestroyed: Math.max(aAch.buildingsDestroyed, bAch.buildingsDestroyed),
+        bossesDefeated: Math.max(aAch.bossesDefeated, bAch.bossesDefeated),
+        orbitalSurvived: Math.max(aAch.orbitalSurvived, bAch.orbitalSurvived),
+      }),
+    } : {}),
+    ...(hasActiveRunField ? { activeRun: mergedActiveRun } : {}),
     // Keep local user preferences (audio/vibration/control mode) on the current device
     settings: a.settings,
     controlMode: a.controlMode,
     tutorialCompleted: a.tutorialCompleted || b.tutorialCompleted,
-    revision: Math.max(a.revision, b.revision, secondary.revision) + 1,
+    revision: baseRevision,
   });
+
+  // Preserve revision when merged content is already identical to migrated local OR remote
+  const candJson = JSON.stringify(candidate);
+  if (candJson === JSON.stringify(a) || candJson === JSON.stringify(b)) {
+    return candidate;
+  }
+  return { ...candidate, revision: baseRevision + 1 };
 }

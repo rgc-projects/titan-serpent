@@ -1,3 +1,4 @@
+import '../../polyfills';
 import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
@@ -22,26 +23,29 @@ async function bootstrap(): Promise<void> {
   const engine = new GameEngine();
   engine.hydrateFromSave(save);
 
+  let pendingStartupCloudPull = false;
   const cloudSync = sdk.storage.createCloudSync({
     schemaVersion: 2,
     readLocal: () => save,
     merge: mergeGameSaves,
     writeLocal: (next) => {
       if (import.meta.env.DEV && sandbox) return;
-      save = next;
-      localStore.save(next);
-      // Never interrupt an active mid-run battle when slow startup cloud pull completes,
-      // but ALWAYS sync merged permanent meta unlocks/upgrades so next applyToSave never clobbers cloud!
+      // Never interrupt an active mid-run battle or clobber in-flight activeRun when startup cloud pull completes
       if (engine.phase === 'title' || engine.phase === 'gameover') {
+        save = next;
+        localStore.save(save);
         engine.hydrateFromSave(save);
         applyAudioSettings();
         services?.syncAll(save);
         services?.submitScores(save);
       } else {
+        save = mergeGameSaves(save, next);
+        localStore.save(save);
         engine.syncMetaFromSave(save);
       }
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
+      && value.activeRun == null
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
       && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
     scoreProgress: (value) => value.bestScore + value.bestDistrict * 1000 + value.coins
@@ -49,8 +53,18 @@ async function bootstrap(): Promise<void> {
       + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
   let services: ReturnType<typeof createPlatformServices> | null = null;
-  // Defer startup cloud pull by 2.2s so Web Audio MP3 decoding & BGM playback start with 0 JSBridge contention!
+  const runPendingCloudPull = (): void => {
+    if (!pendingStartupCloudPull || engine.phase === 'playing') return;
+    pendingStartupCloudPull = false;
+    void cloudSync.pullAndMerge();
+  };
+  // Defer startup cloud pull by 2.2s so Web Audio MP3 decoding & BGM start cleanly;
+  // if player already entered active combat, defer until pause / gameover / home!
   setTimeout(() => {
+    if (engine.phase === 'playing') {
+      pendingStartupCloudPull = true;
+      return;
+    }
     void cloudSync.pullAndMerge();
   }, 2200);
 
@@ -64,8 +78,8 @@ async function bootstrap(): Promise<void> {
   const sound = new SoundEngine(engine);
   // Guarantee Web Audio cleanly suspends during rewarded ads and resumes immediately on close!
   sdk.ads.setHooks({
-    onBeforeShow: () => sound.suspend(),
-    onAfterClose: () => sound.resume(),
+    onBeforeShow: () => sound.suspend('ad'),
+    onAfterClose: () => sound.resume('ad'),
   });
 
   const applyAudioSettings = (): void => {
@@ -129,16 +143,16 @@ async function bootstrap(): Promise<void> {
   });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
+    runPendingCloudPull();
     services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
     services?.submitScores(save);
     services?.track('run_gameover', { district: engine.district, score: engine.score });
   });
-  engine.events.on('district:cleared', () => {
-    checkpointPersist(true);
-    services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
-    services?.submitScores(save);
-    services?.track('district_clear', { district: engine.district, score: engine.score });
-    void cloudSync.push();
+  engine.events.on('district:cleared', ({ district }) => {
+    // District transition still runs inside active `playing` frame: keep ZERO native IPC here!
+    services?.recordLocal(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services?.track('district_clear', { district, score: engine.score });
+    setTimeout(() => checkpointPersist(true), 150);
   });
   // Hot combat events: PURE in-memory achievement check ONLY (ZERO native JSBridge IPC during combat!)
   engine.events.on('core:merged', () => {
@@ -184,15 +198,26 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  let lastVpW = -1;
+  let lastVpH = -1;
+  let lastVpDpr = -1;
+  let cachedEnvSafe = { top: 0, right: 0, bottom: 0, left: 0 };
+  let vpRafPending = false;
   const updateViewport = (): void => {
     const cssW = Math.max(1, window.innerWidth);
     const cssH = Math.max(1, window.innerHeight);
+    const dpr = window.devicePixelRatio || 1;
+    if (cssW === lastVpW && cssH === lastVpH && dpr === lastVpDpr) return;
+    lastVpW = cssW;
+    lastVpH = cssH;
+    lastVpDpr = dpr;
     const ratio = cssW / cssH;
     const { width, height } = battlefieldViewport(ratio);
     engine.setViewport(width, height, cssW, cssH);
-    renderer.resize(width, height, window.devicePixelRatio || 1, cssW, cssH);
+    renderer.resize(width, height, dpr, cssW, cssH);
     const insets = sdk.platform.getSafeInsets();
-    const envSafe = probeEnvSafe();
+    cachedEnvSafe = probeEnvSafe();
+    const envSafe = cachedEnvSafe;
     const isPortrait = cssH > cssW;
     const isTallFullScreen = isPortrait && cssH / cssW >= 1.85;
     const gHost = globalThis as unknown as { tap?: unknown; wx?: unknown };
@@ -223,6 +248,14 @@ async function bootstrap(): Promise<void> {
       right: rightCss * sx,
     });
   };
+  const scheduleViewportUpdate = (): void => {
+    if (vpRafPending) return;
+    vpRafPending = true;
+    requestAnimationFrame(() => {
+      vpRafPending = false;
+      updateViewport();
+    });
+  };
   updateViewport();
 
   let modal: UiModal = 'none';
@@ -236,8 +269,10 @@ async function bootstrap(): Promise<void> {
   let adBusy = false;
   let labSuspended = false;
   let soundMutedBeforeLab = false;
-  let bootComplete = new URLSearchParams(window.location.search).get('lab') === '1'
-    || new URLSearchParams(window.location.search).get('director') === '1';
+  let bootComplete = import.meta.env.DEV && (
+    new URLSearchParams(window.location.search).get('lab') === '1'
+    || new URLSearchParams(window.location.search).get('director') === '1'
+  );
   const bootStartMs = performance.now();
   const keys = new Set<string>();
   const logicalPoint = (event: PointerEvent): { x: number; y: number } => {
@@ -300,7 +335,7 @@ async function bootstrap(): Promise<void> {
       if (save.activeRun && engine.resumeRun(save.activeRun)) {
         ui.titlePrepMode = false;
         modal = 'none';
-        checkpointPersist(true);
+        // engine.resumeRun() already emits 'run:started' which performs the initial checkpoint save
         showToast(`✓ 已继续第 ${engine.district} 区作战（${engine.serpent.segments.length} 节）`);
       }
       return;
@@ -363,7 +398,7 @@ async function bootstrap(): Promise<void> {
     if (action === 'open_upgrades') { modal = 'upgrades'; return; }
     if (action === 'open_settings') { modal = 'settings'; return; }
     if (action === 'open_privacy') { modal = 'privacy'; return; }
-    if (action === 'open_honors') { modal = 'honors'; services.syncAll(save); void services.refreshLeaderboard(); return; }
+    if (action === 'open_honors') { modal = 'honors'; runPendingCloudPull(); services.syncAll(save); void services.refreshLeaderboard(); return; }
     if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); return; }
     if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); return; }
     if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); return; }
@@ -394,6 +429,9 @@ async function bootstrap(): Promise<void> {
       if (engine.phase === 'paused') {
         resetGameplayInput();
         checkpointPersist(true);
+        runPendingCloudPull();
+        services?.syncAll(save);
+        services?.submitScores(save);
       }
       return;
     }
@@ -410,6 +448,7 @@ async function bootstrap(): Promise<void> {
       engine.showTitle();
       ui.titlePrepMode = false;
       modal = 'none';
+      runPendingCloudPull();
       services?.syncAll(save);
       services?.submitScores(save);
       return;
@@ -631,10 +670,10 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     ui.scrollArmoryBy((Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * 0.9);
   }, { passive: false });
-  window.addEventListener('resize', updateViewport);
-  window.visualViewport?.addEventListener('resize', updateViewport);
+  window.addEventListener('resize', scheduleViewportUpdate);
+  window.visualViewport?.addEventListener('resize', scheduleViewportUpdate);
   if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(updateViewport).observe(document.documentElement);
+    new ResizeObserver(scheduleViewportUpdate).observe(document.documentElement);
   }
   window.addEventListener('keydown', (event) => {
     sound.unlock();
@@ -650,13 +689,13 @@ async function bootstrap(): Promise<void> {
   document.addEventListener('visibilitychange', () => {
     if (labSuspended) return;
     if (document.hidden) {
-      sound.suspend();
+      sound.suspend('hidden');
       resetGameplayInput();
       if (engine.phase === 'playing') engine.phase = 'paused';
       checkpointPersist(true);
       services?.flushPendingSteps();
     } else {
-      sound.resume();
+      sound.resume('hidden');
     }
   });
   const flushOnUnload = (): void => {

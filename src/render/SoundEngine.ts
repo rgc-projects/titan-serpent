@@ -139,12 +139,18 @@ export class SoundEngine {
   private sfxVolumeScale = 1;
   private readonly samples = new Map<SfxKey, AudioBuffer>();
   private readonly bgmBuffers = new Map<BgmKey, AudioBuffer>();
+  private readonly bgmInflight = new Set<BgmKey>();
   private readonly lastPlayedAt = new Map<SfxKey, number>();
   private readonly voices = new VoiceBudget();
+  private readonly pauseReasons = new Set<'ad' | 'hidden' | 'host'>();
   private samplesLoading = false;
   private bgmLoading = false;
   private sampleRetryCount = 0;
   private bgmRetryCount = 0;
+  private watchdogLastWallMs = 0;
+  private watchdogLastAudioTime = 0;
+  private watchdogStallStrikes = 0;
+  private watchdogLastHealMs = 0;
   private readonly isWebKit = typeof navigator !== 'undefined'
     && /AppleWebKit/i.test(navigator.userAgent ?? '')
     && !/Chrome|Chromium|Edg|OPR|CriOS|FxiOS/i.test(navigator.userAgent ?? '');
@@ -784,16 +790,28 @@ export class SoundEngine {
     }
   }
 
-  suspend(): void {
+  suspend(reason: 'ad' | 'hidden' | 'host' = 'host'): void {
+    this.pauseReasons.add(reason);
+    this.watchdogStallStrikes = 0;
     if (this.audio && this.audio.state === 'running' && typeof this.audio.suspend === 'function') {
       void this.audio.suspend().catch(() => {});
     }
   }
 
-  resume(): void {
-    if (this.audio && this.audio.state === 'suspended' && typeof this.audio.resume === 'function') {
-      void this.audio.resume().catch(() => {});
+  resume(reason: 'ad' | 'hidden' | 'host' = 'host'): void {
+    this.pauseReasons.delete(reason);
+    if (this.pauseReasons.size > 0) return;
+    if (this.audio && typeof this.audio.resume === 'function') {
+      const st = this.audio.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        this.configureAudioSession();
+        void this.audio.resume().catch(() => {});
+      }
     }
+  }
+
+  get isExplicitlyPaused(): boolean {
+    return this.pauseReasons.size > 0;
   }
 
   toggleMute(): boolean {
@@ -854,14 +872,15 @@ export class SoundEngine {
           ctx.addEventListener('statechange', () => {
             const st = ctx.state as string;
             const visible = typeof document === 'undefined' || !document.hidden;
-            if (visible && !this.muted && (st === 'interrupted' || st === 'suspended') && typeof ctx.resume === 'function') {
+            // NEVER auto-resume while explicitly paused (e.g. rewarded ad playing or app hidden)!
+            if (visible && !this.muted && this.pauseReasons.size === 0 && (st === 'interrupted' || st === 'suspended') && typeof ctx.resume === 'function') {
               this.configureAudioSession();
               void ctx.resume().catch(() => {});
             }
           });
         }
       }
-    } else {
+    } else if (this.pauseReasons.size === 0) {
       const st = this.audio.state as string;
       if ((st === 'suspended' || st === 'interrupted') && typeof this.audio.resume === 'function') {
         void this.audio.resume().catch(() => {});
@@ -945,12 +964,50 @@ export class SoundEngine {
     }
     this.boostWasActive = engine.serpent.isBoosting;
 
-    if (!this.audio || this.audio.state !== 'running' || this.muted || this.bgmVolumeScale <= 0.001 || engine.phase === 'gameover') {
+    if (!this.audio) return;
+    if (this.muted || this.bgmVolumeScale <= 0.001 || engine.phase === 'gameover') {
       this.desiredBgm = null;
       this.bossWasPresent = false;
       this.bossIntroEndsAt = 0;
       if (this.activeBgm) this.stopBgm(0.35);
       return;
+    }
+    // Preserve active BGM node across transient suspend/interrupted/ad pauses so playback resumes seamlessly!
+    if (this.pauseReasons.size > 0 || this.audio.state !== 'running') {
+      this.watchdogLastWallMs = 0;
+      this.watchdogStallStrikes = 0;
+      return;
+    }
+
+    // Lenient audio clock watchdog for mobile WebViews whose AudioContext reports 'running' while frozen
+    const nowWall = Date.now();
+    const curAudioTime = this.audio.currentTime;
+    if (this.activeBgm && this.watchdogLastWallMs > 0) {
+      if (nowWall - this.watchdogLastWallMs >= 3000) {
+        if (curAudioTime - this.watchdogLastAudioTime < 0.005) {
+          this.watchdogStallStrikes += 1;
+          if (this.watchdogStallStrikes >= 2 && nowWall - this.watchdogLastHealMs >= 15_000) {
+            this.watchdogStallStrikes = 0;
+            this.watchdogLastHealMs = nowWall;
+            const ctx = this.audio;
+            if (typeof ctx.suspend === 'function' && typeof ctx.resume === 'function') {
+              void ctx.suspend().catch(() => {}).then(() => {
+                if (this.pauseReasons.size === 0 && this.audio === ctx) {
+                  this.configureAudioSession();
+                  void ctx.resume().catch(() => {});
+                }
+              });
+            }
+          }
+        } else {
+          this.watchdogStallStrikes = 0;
+        }
+        this.watchdogLastWallMs = nowWall;
+        this.watchdogLastAudioTime = curAudioTime;
+      }
+    } else if (this.activeBgm) {
+      this.watchdogLastWallMs = nowWall;
+      this.watchdogLastAudioTime = curAudioTime;
     }
 
     const now = this.audio.currentTime;
@@ -968,7 +1025,10 @@ export class SoundEngine {
       this.desiredBgm = target;
       if (this.activeBgm?.key === target) return;
       const buf = this.bgmBuffers.get(target);
-      if (!buf) return;
+      if (!buf) {
+        this.ensureBgmLoaded(target);
+        return;
+      }
       this.crossfadeToBgm(target, buf, 0.65, true);
       return;
     }
@@ -984,6 +1044,7 @@ export class SoundEngine {
           this.crossfadeToBgm('bgm_boss_intro', introBuf, 0.25, false);
           return;
         }
+        this.ensureBgmLoaded('bgm_boss_intro');
       }
       if (this.activeBgm?.key === 'bgm_boss_intro' && now < this.bossIntroEndsAt) {
         return;
@@ -992,7 +1053,10 @@ export class SoundEngine {
       this.desiredBgm = target;
       if (this.activeBgm?.key === target) return;
       const buf = this.bgmBuffers.get(target);
-      if (!buf) return;
+      if (!buf) {
+        this.ensureBgmLoaded(target);
+        return;
+      }
       this.crossfadeToBgm(target, buf, 0.70, true);
       return;
     }
@@ -1010,7 +1074,10 @@ export class SoundEngine {
     if (this.activeBgm?.key === target) return;
 
     const buf = this.bgmBuffers.get(target);
-    if (!buf) return;
+    if (!buf) {
+      this.ensureBgmLoaded(target);
+      return;
+    }
     this.crossfadeToBgm(target, buf, 0.60, true);
   }
 
@@ -1205,19 +1272,61 @@ export class SoundEngine {
     });
   }
 
-  private async preloadSamples(audio: AudioContext): Promise<void> {
+  private yieldMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async loadSingleBgm(audio: AudioContext, key: BgmKey): Promise<void> {
+    if (this.bgmBuffers.has(key) || this.bgmInflight.has(key)) return;
+    this.bgmInflight.add(key);
     try {
-      await Promise.all(SFX_KEYS.map(async (key) => {
-        if (this.samples.has(key)) return;
+      const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
+      if (!arr || this.audio !== audio) return;
+      const decoded = await this.decodeAudioBuffer(audio, arr);
+      if (this.audio !== audio) return;
+      this.bgmBuffers.set(key, decoded);
+      if (this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.pauseReasons.size === 0 && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
+        this.crossfadeToBgm(key, decoded, 0.5, key !== 'bgm_boss_intro');
+      }
+    } catch (err) {
+      if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load BGM ${key}:`, err);
+    } finally {
+      this.bgmInflight.delete(key);
+    }
+  }
+
+  private ensureBgmLoaded(key: BgmKey): void {
+    if (!this.audio || this.bgmBuffers.has(key) || this.bgmInflight.has(key)) return;
+    void this.loadSingleBgm(this.audio, key);
+  }
+
+  private async preloadSamples(audio: AudioContext): Promise<void> {
+    // Staggered concurrency=2 decoding prevents 24 simultaneous MP3 decodes from choking mobile audio threads!
+    const priorityOrder: SfxKey[] = [
+      'ui_click', 'ui_upgrade', 'core_pickup', 'core_snap', 'core_merge', 'core_mix',
+      'laser_small', 'laser_heavy', 'laser_retro', 'thruster_fire', 'shield_pulse',
+      'explosion_med', 'explosion_heavy', 'impact_metal', 'loot_coin', 'boost_ignite',
+      ...SFX_KEYS,
+    ];
+    const queue = Array.from(new Set(priorityOrder)).filter((k) => !this.samples.has(k));
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < queue.length && this.audio === audio) {
+        const key = queue[cursor++]!;
+        if (this.samples.has(key)) continue;
         try {
           const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
-          if (!arr) return;
+          if (!arr || this.audio !== audio) continue;
           const decoded = await this.decodeAudioBuffer(audio, arr);
-          this.samples.set(key, decoded);
+          if (this.audio === audio) this.samples.set(key, decoded);
         } catch (err) {
           if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load SFX ${key}:`, err);
         }
-      }));
+        await this.yieldMs(16);
+      }
+    };
+    try {
+      await Promise.all([worker(), worker()]);
     } finally {
       this.samplesLoading = false;
       if (this.samples.size < SFX_KEYS.length) this.sampleRetryCount += 1;
@@ -1225,21 +1334,28 @@ export class SoundEngine {
   }
 
   private async preloadBgm(audio: AudioContext): Promise<void> {
+    // Decode ONLY currently needed BGM first (strictly serial, 1 at a time!) so 54 MiB of BGM PCM never spikes mobile memory/CPU
+    const theme = this.engine.trialThemeId ?? this.engine.themeId;
+    const activeThemeBgm: BgmKey = theme === 'cyber'
+      ? 'bgm_cyber'
+      : theme === 'alien'
+        ? 'bgm_alien'
+        : 'bgm_industrial';
+    const ordered: BgmKey[] = Array.from(new Set<BgmKey>([
+      'bgm_title',
+      activeThemeBgm,
+      'bgm_boss_intro',
+      'bgm_boss',
+      ...BGM_KEYS,
+    ]));
     try {
-      await Promise.all(BGM_KEYS.map(async (key) => {
-        if (this.bgmBuffers.has(key)) return;
-        try {
-          const arr = await this.readAudioBytes(`./audio/${key}.mp3${AUDIO_QUERY}`);
-          if (!arr) return;
-          const decoded = await this.decodeAudioBuffer(audio, arr);
-          this.bgmBuffers.set(key, decoded);
-          if (this.desiredBgm === key && this.activeBgm?.key !== key && !this.muted && this.bgmVolumeScale > 0.001 && this.audio?.state === 'running') {
-            this.crossfadeToBgm(key, decoded, 0.5, key !== 'bgm_boss_intro');
-          }
-        } catch (err) {
-          if (import.meta.env.DEV) console.warn(`[SoundEngine] Failed to load BGM ${key}:`, err);
-        }
-      }));
+      for (let i = 0; i < ordered.length; i += 1) {
+        if (this.audio !== audio) break;
+        const key = ordered[i]!;
+        await this.loadSingleBgm(audio, key);
+        // Yield generously after initial title+active theme so combat BGM stays rock-solid
+        await this.yieldMs(i < 2 ? 40 : 180);
+      }
     } finally {
       this.bgmLoading = false;
       if (this.bgmBuffers.size < BGM_KEYS.length) this.bgmRetryCount += 1;
