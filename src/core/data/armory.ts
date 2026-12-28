@@ -6,6 +6,7 @@ export const ARMORY_DEFAULT_SLOTS = 10;
 export const ARMORY_EXPAND_STEP = 5;
 export const ARMORY_NEW_MAX_SLOTS = 15;
 export const ARMORY_LEGACY_MAX_SLOTS = 50;
+export const EXPAND_AD_LIMIT = 3;
 export const DAILY_AD_ROLL_LIMIT = 3;
 export const CORE_ROLL_COST = 180;
 export const PURPLE_COST = 900;
@@ -20,6 +21,7 @@ export interface ArmorySave {
   reinforcedSlots: ReinforcedSlots;
   slots: SegmentSeed[];
   pendingCore?: SegmentSeed | null;
+  expandAdProgress?: number;
   dailyAdDate: string;
   dailyAdRollsDate: string;
   dailyAdRollsUsed: number;
@@ -149,8 +151,11 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
   const count = Number.isInteger(a.unlockedSlots)
     ? Math.min(ARMORY_LEGACY_MAX_SLOTS, Math.max(ARMORY_DEFAULT_SLOTS, a.unlockedSlots!))
     : ARMORY_DEFAULT_SLOTS;
+  const expandAdProgress = Number.isInteger(a.expandAdProgress)
+    ? Math.max(0, Math.min(EXPAND_AD_LIMIT, a.expandAdProgress!)) : 0;
   const state: ArmorySave = {
-    unlockedSlots: count,
+    expandAdProgress,
+    unlockedSlots: expandAdProgress === EXPAND_AD_LIMIT ? Math.max(count, ARMORY_NEW_MAX_SLOTS) : count,
     purpleUnlocked: a.purpleUnlocked === true,
     reinforcedSlots: a.reinforcedSlots === 1 || a.reinforcedSlots === 2 ? a.reinforcedSlots : 0,
     dailyAdDate: isAdDate(a.dailyAdDate) ? a.dailyAdDate : '',
@@ -163,8 +168,7 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
     freeRolls: typeof a.freeRolls === 'number' && Number.isFinite(a.freeRolls) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(a.freeRolls))) : 0,
   };
   if (a.adDiscountPack === true || typeof a.adDiscountSlot === 'number') {
-    if (count < ARMORY_NEW_MAX_SLOTS) state.adDiscountPack = true;
-    else state.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (state.freeRolls ?? 0) + 2);
+    state.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (state.freeRolls ?? 0) + 2);
   }
   const slots = a.slots && validateArmorySlots(a.slots, state)
     ? a.slots

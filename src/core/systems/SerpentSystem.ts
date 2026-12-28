@@ -430,7 +430,7 @@ export class SerpentSystem {
     this.combatTime = time;
     this.headX = WORLD_WIDTH / 2 + 272;
     const phase = time * 1.65;
-    for (let d = 672; d >= 0; d -= 8) {
+    for (let d = Math.max(672, this.segments.length * 80 + 160); d >= 0; d -= 8) {
       this.headY = WORLD_HEIGHT / 2 + 51 * Math.sin(phase - d / 88);
       this.trail.advance(this.headX - d, this.headY);
     }

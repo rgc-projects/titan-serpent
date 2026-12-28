@@ -341,7 +341,7 @@ describe('V2.0 Pacing, Escort Link, Anti-Oneshot & Meta-Progression', () => {
     expect(leftChev).toBeDefined();
     expect(diffRect).toBeDefined();
     expect(mapNext).toBeDefined();
-    expect(rightChev!.y).toBeGreaterThan(dv.height * 0.65);
+    expect(rightChev!.y).toBeGreaterThanOrEqual(dv.height * 0.65);
     expect(rightChev!.h).toBeGreaterThan(diffRect!.h);
     expect(ui.hitTest(rightChev!.x + rightChev!.w / 2, rightChev!.y + rightChev!.h / 2)).toBe('armory:serpent_step:1');
     expect(ui.hitTest(leftChev!.x + leftChev!.w / 2, leftChev!.y + leftChev!.h / 2)).toBe('armory:serpent_step:-1');

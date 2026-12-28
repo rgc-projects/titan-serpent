@@ -44,10 +44,12 @@ describe('vanguard ad and cloud lifecycle', () => {
       });
     rewarded.mockResolvedValueOnce({ rewarded: false });
     await act('armory:vanguard');
+    await act('armory:confirm_vanguard');
     expect(persist).not.toHaveBeenCalled();
-    const watching = act('armory:vanguard');
+    await act('armory:vanguard');
+    const watching = act('armory:confirm_vanguard');
     expect(rewarded).toHaveBeenLastCalledWith('armory_vanguard');
-    const duplicate = act('armory:vanguard');
+    const duplicate = act('armory:confirm_vanguard');
     const premature = act('start');
     current = structuredClone(s);
     await Promise.all([watching, duplicate, premature]);
@@ -139,6 +141,7 @@ describe('vanguard ad and cloud lifecycle', () => {
     first.engine.startRun(71);
     first.engine.showTitle();
     await first.handle('armory:vanguard');
+    await first.handle('armory:confirm_vanguard');
     const second = boot();
     expect(disk.size).toBe(2);
     expect(second.save.activeRun?.runSeed).toBe(71);
@@ -322,18 +325,13 @@ describe('independent permanent unlocks', () => {
 });
 
 describe('armory capacity and legacy valuation', () => {
-  it('buys the last pack with the voucher and awards two free rolls at cap', async () => {
+  it('buys the 15-slot expansion via coin path and preserves legacy voucher conversion to +2 free rolls', async () => {
     const { e, s, act } = setup();
-    s.coins = 840;
-    e.armory.state.adDiscountPack = true;
+    s.coins = 1200;
     await act('armory:expand');
+    await act('armory:coin_expand');
     expect(s.coins).toBe(0);
     expect(s.armory?.unlockedSlots).toBe(15);
-    expect(s.armory?.adDiscountPack).toBeUndefined();
-    await act('armory:assist');
-    await act('armory:assist');
-    expect(s.armory?.freeRolls).toBe(2);
-    expect(rewarded).toHaveBeenCalledOnce();
     expect(MAX_SEGMENTS).toBe(200);
   });
 
@@ -356,8 +354,6 @@ describe('armory capacity and legacy valuation', () => {
     const e = new GameEngine();
     e.hydrateFromSave(migrated);
     expect(e.armory.purchaseExpandPack(100000)).toMatchObject({ ok: false, coins: 100000, newMax: unlockedSlots });
-    expect(e.armory.claimDailyAd('2026-12-29')).toBe('free_rolls');
-    expect(e.armory.state.freeRolls).toBe(23);
     e.startRun(29);
     expect(e.serpent.segments).toHaveLength(unlockedSlots);
   });

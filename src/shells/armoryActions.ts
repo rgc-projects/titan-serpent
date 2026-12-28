@@ -1,7 +1,7 @@
 import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
-  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue, localDay,
+  ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue, EXPAND_AD_LIMIT,
   type StartSector,
 } from '../core/data/armory';
 import { getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -74,15 +74,21 @@ export function createRunLauncher(
 
 export function createArmoryActions(
   engine: GameEngine,
-  ui: Pick<CanvasUiRenderer, 'armorySlot' | 'conflicts'> & Partial<Pick<CanvasUiRenderer, 'armoryPage' | 'armoryPresetsOpen' | 'armoryPreviewSkin' | 'adsAvailable' | 'scrollArmoryBy' | 'triggerArmoryPulse' | 'triggerArmoryRitual'>>,
+  ui: Pick<CanvasUiRenderer, 'armorySlot' | 'conflicts'> & Partial<Pick<CanvasUiRenderer, 'sale' | 'titlePrepMode' | 'cancelArmoryDrag' | 'armoryPage' | 'armoryPresetsOpen' | 'armoryPreviewSkin' | 'adsAvailable' | 'scrollArmoryBy' | 'triggerArmoryPulse' | 'triggerArmoryRitual'>>,
   getSave: () => GameSaveV2,
   persist: () => void,
   toast: (text: string) => void,
   close: () => void,
   sound?: ArmorySoundHooks,
   deploy: (launch: () => void) => void = launch => launch(),
+  setModal: (modal: UiModal) => void = () => {},
 ) {
   let pending = false;
+  let choice: UiModal = 'none';
+  const prompt = (modal: UiModal) => {
+    choice = modal;
+    setModal(modal);
+  };
 
   const fireSynthesisFeedback = (
     focusIdx: number,
@@ -108,6 +114,7 @@ export function createArmoryActions(
 
   const handle = async (action: UiActionId, trial?: ThemeId) => {
     if (pending) return;
+    if (!action.startsWith('armory:sell:')) ui.sale = null;
     if (action === 'quick_dock') {
       if (!engine.quickDockActive && !engine.startQuickDockAll()) toast('暂无可装配位置');
       return;
@@ -128,6 +135,27 @@ export function createArmoryActions(
     const displaySkin = ui.armoryPreviewSkin ?? engine.activeSerpent;
     ui.conflicts = [];
     let [, kind, value, extra] = action.split(':');
+
+    if (action === 'open_armory' || action === 'exit_new_run_prep' || action === 'armory:exit_preview' || action === 'close_modal') {
+      ui.armoryPreviewSkin = null;
+      ui.cancelArmoryDrag?.();
+      engine.previewTitle();
+      if (action === 'exit_new_run_prep') ui.titlePrepMode = false;
+      return prompt(action === 'open_armory' || choice === 'confirm_expand' ? 'armory' : 'none');
+    }
+    if (action.startsWith('theme_step:') || kind === 'serpent_step' || kind === 'serpent') {
+      const map = action.startsWith('theme_step:');
+      const order: ThemeId[] = ['industrial', 'cyber', 'alien'];
+      const current = map ? engine.displayTheme : engine.displaySerpent;
+      const target = kind === 'serpent' ? value as ThemeId
+        : order[(order.indexOf(current) + (Number(map ? kind : value) > 0 ? 1 : 2)) % 3];
+      if (save.activeRun) ui.titlePrepMode = true;
+      if (map ? engine.setActiveTheme(target) : engine.setActiveSerpent(target)) persist();
+      else engine.previewTitle(map ? 'theme' : 'skin', target);
+      return;
+    }
+    if (ui.armoryPreviewSkin && !engine.isSerpentUnlocked(ui.armoryPreviewSkin)
+      && !['skin', 'coin_unlock_skin', 'ad_unlock_skin', 'scroll'].includes(kind)) return;
 
     if (action === 'start' || action === 'start_confirmed' || action === 'reset_easy_start') {
       const approvedSeed = save.activeRun?.runSeed;
@@ -170,13 +198,18 @@ export function createArmoryActions(
           pending = false;
         }
       }
-      if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id);
+      const unlocked = engine.setActiveTheme(id);
       persist();
-      return;
+      if (unlocked) {
+        sound?.playUpgrade();
+        return toast(`✓ 已永久解锁并装备 ${profile.name}！`);
+      }
+      return toast(`✓ 战场解锁进度 ${engine.themeAdProgress[id]}/${profile.unlockAdsRequired}`);
     }
 
     // ==================== 1. SERPENT SKIN SWITCHING & AD UNLOCK ====================
     if (kind === 'skin') {
+      ui.cancelArmoryDrag?.();
       const target = value as ThemeId;
       if (engine.isSerpentUnlocked(target)) {
         engine.setActiveSerpent(target);
@@ -185,10 +218,7 @@ export function createArmoryActions(
         return toast(`✓ 已切换巨蟒形态：${SERPENTS[target].name}`);
       }
       ui.armoryPreviewSkin = target;
-      const prog = engine.serpentAdProgress[target] ?? 0;
-      return toast(ui.adsAvailable !== false
-        ? `正在预览 ${SERPENTS[target].name}，可用金币或广告解锁（${prog}/${SERPENTS[target].unlockAdsRequired}）`
-        : `正在预览 ${SERPENTS[target].name}，可用 ${SERPENTS[target].unlockCoins} 金币解锁`);
+      return;
     }
 
     if (kind === 'ad_unlock_skin' || kind === 'coin_unlock_skin') {
@@ -230,26 +260,6 @@ export function createArmoryActions(
       } finally {
         pending = false;
       }
-    }
-
-    if (kind === 'serpent') {
-      if (!engine.setActiveSerpent(value as ThemeId)) return toast('请在军械库解锁该巨蟒皮肤');
-      persist();
-      return;
-    }
-
-    if (kind === 'serpent_step') {
-      const order: ThemeId[] = ['industrial', 'cyber', 'alien'];
-      const delta = Number(value) >= 0 ? 1 : -1;
-      const cur = order.indexOf(engine.activeSerpent);
-      for (let step = 1; step <= order.length; step += 1) {
-        const nextId = order[(cur + delta * step + order.length * 2) % order.length];
-        if (nextId !== engine.activeSerpent && engine.setActiveSerpent(nextId)) {
-          persist();
-          return;
-        }
-      }
-      return toast('进入「军械库」可预览和解锁量子灵蛇与星核利维坦');
     }
 
     if (kind === 'sector_step') {
@@ -392,6 +402,15 @@ export function createArmoryActions(
     // ==================== 4. SELL / RECYCLE SEGMENT FOR COIN REFUND ====================
     if (kind === 'sell') {
       const idx = Number(value);
+      const slot = a.slots[idx];
+      if (!slot) return;
+      const now = Date.now();
+      if (a.slots.length > ARMORY_MIN_SLOTS && (ui.sale?.slot !== slot || ui.armorySlot !== idx || now >= ui.sale.until)) {
+        ui.armorySlot = idx;
+        ui.sale = { slot, until: now + 3000 };
+        return;
+      }
+      ui.sale = null;
       const res = armory.sellSegment(idx);
       if (!res.ok) {
         if (res.reason === 'min_length') return toast(`最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身，无法继续卖出`);
@@ -411,70 +430,60 @@ export function createArmoryActions(
     }
 
     // ==================== 5. +5 SLOT PACK EXPANSION ====================
-    if (kind === 'expand') {
+    if (kind === 'expand' || kind === 'coin_expand' || kind === 'ad_expand') {
       if (a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS) return toast(`已达最大编队上限（${a.unlockedSlots} 节）`);
-      const cost = armory.nextExpandPackCost;
-      if (save.coins < cost) {
-        return toast(`金币不足！扩编 +${ARMORY_EXPAND_STEP} 节还差 ${(cost - save.coins).toLocaleString()} 金币（需 ${cost.toLocaleString()}）`);
+      if (kind === 'expand') return prompt('confirm_expand');
+      if (choice !== 'confirm_expand') return;
+      if (kind === 'coin_expand') {
+        const res = armory.purchaseExpandPack(save.coins);
+        if (!res.ok) return toast(`扩编 +${ARMORY_EXPAND_STEP} 节还差 ${armory.nextExpandPackCost - save.coins} 金币`);
+        save.coins = res.coins;
+      } else {
+        if (ui.adsAvailable === false) return;
+        pending = true;
+        try {
+          if (!(await sdk.ads.showRewarded('armory_expand')).rewarded) return toast('完整观看广告后可累计扩编进度');
+          if (engine.phase !== 'title') return;
+          const progress = armory.recordExpandAd();
+          if (progress < EXPAND_AD_LIMIT) {
+            persist();
+            return toast(`✓ 免费扩编进度 ${progress}/${EXPAND_AD_LIMIT}`);
+          }
+        } catch {
+          return toast('广告暂不可用，请稍后再试');
+        } finally {
+          pending = false;
+        }
       }
-      const res = armory.purchaseExpandPack(save.coins);
-      if (!res.ok) return toast('当前无法扩编');
-      save.coins = res.coins;
-      sound?.playUpgrade();
       persist();
-      return toast(`✓ 编队上限已扩编 +${res.added} 节（当前上限 ${res.newMax} 节）！`);
+      prompt('armory');
+      sound?.playUpgrade();
+      return toast(`✓ 编队上限已扩编至 ${armory.state.unlockedSlots} 节！`);
     }
 
-    // ==================== 6. REWARDED AD ASSIST & VANGUARD ====================
-    if (kind === 'assist' || kind === 'vanguard') {
-      if (kind === 'vanguard') {
-        if (hasVanguardReady(save)) return toast('✓ 先锋增援已就绪，下一局开战自动生效');
-        if (ui.adsAvailable === false) return;
-      }
-      const date = localDay();
-      if (kind === 'assist' && date <= a.dailyAdDate) {
-        return toast(ui.adsAvailable !== false ? '今日广告助力已领取，明天再来吧' : '今日军械补给已领取，明天再来吧');
-      }
-      if (kind === 'assist' && ui.adsAvailable === false) {
-        const reward = armory.claimDailyAd(date);
-        if (reward) {
-          sound?.playUpgrade();
-          persist();
-          return toast(reward === 'pack_and_roll'
-            ? '✓ 每日补给到账！获得 1 次免费抽核 + 下次扩编 7 折券！'
-            : '✓ 每日补给到账！获得 2 次免费抽取星核！');
-        }
-        return;
-      }
+    if (kind === 'vanguard' || kind === 'confirm_vanguard') {
+      if (hasVanguardReady(save)) return toast('✓ 先锋增援已就绪，下一局开战自动生效');
+      if (ui.adsAvailable === false) return;
+      if (kind === 'confirm_vanguard') {
+        if (choice !== 'confirm_vanguard_new_run') return;
+        prompt('none');
+      } else if (save.activeRun) return prompt('confirm_vanguard_new_run');
       pending = true;
       try {
-        const result = await sdk.ads.showRewarded('armory_' + kind);
-        if (!result.rewarded) return toast('完整观看后可领取奖励');
-        if (kind === 'vanguard') {
-          const latest = getSave();
+        if (!(await sdk.ads.showRewarded('armory_vanguard')).rewarded) return toast('完整观看后可领取奖励');
+        const latest = getSave();
+        if (!hasVanguardReady(latest)) {
           const id = `vg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-          if (!hasVanguardReady(latest)) {
-            if (!grantVanguard(latest, id)) return toast('先锋凭证未保存，请检查设备时间');
-            persist();
-            sound?.playUpgrade();
-          }
-          return toast('✓ 先锋增援已就绪，下一局开战自动生效');
-        }
-        if (engine.phase !== 'title') return;
-        const reward = armory.claimDailyAd(date);
-        if (reward) {
-          sound?.playUpgrade();
+          if (!grantVanguard(latest, id)) return toast('先锋凭证未保存，请检查设备时间');
           persist();
-          return toast(reward === 'pack_and_roll'
-            ? '✓ 助力到账！获得 1 次免费抽核 + 下次扩编 7 折券！'
-            : '✓ 助力到账！获得 2 次免费抽取星核！');
+          sound?.playUpgrade();
         }
+        return toast('✓ 先锋增援已就绪，下一局开战自动生效');
       } catch {
         return toast('广告暂不可用，请稍后再试');
       } finally {
         pending = false;
       }
-      return;
     }
 
     // Legacy unexposed reset/template actions are intentionally disabled to prevent sell-and-reset infinite-gold loops.

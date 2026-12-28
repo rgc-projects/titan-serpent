@@ -2,7 +2,6 @@ import '../../polyfills';
 import { sdk } from 'virtual:rgc-sdk';
 import { miniGameStorage, type MiniGameStorageApi } from './storage';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
-import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
 import { createDefaultSave, hasAdProgress, hasVanguardReady, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createBattleActions } from '../battleActions';
@@ -219,6 +218,7 @@ async function bootstrapMiniGame(): Promise<void> {
   });
 
   const resetTouchInput = (): void => {
+    ui.endStage();
     ui.cancelArmoryDrag();
     engine.cancelDrag();
     engine.endTouchJoystick(true);
@@ -254,7 +254,7 @@ async function bootstrapMiniGame(): Promise<void> {
 
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy, next => { modal = next; });
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
     else if (ev === 'hover_sell') sound.playCoreHover('sell');
@@ -266,38 +266,20 @@ async function bootstrapMiniGame(): Promise<void> {
   const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
     if (transitions.busy || armoryAction.isPending()) return;
+    ui.endStage();
+    if (!action.startsWith('armory:sell:')) ui.sale = null;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
     const battleResult = battleAction(action, modal);
     if (battleResult !== false) return battleResult;
-    if (action === 'open_armory') { ui.conflicts = []; ui.armoryPreviewSkin = null; modal = 'armory'; return; }
-    if (action === 'open_difficulty') { modal = 'difficulty'; return; }
-    if (action === 'theme_step:-1' || action === 'theme_step:1') {
-      const order: ThemeId[] = ['industrial', 'cyber', 'alien'];
-      const delta = action === 'theme_step:1' ? 1 : -1;
-      if (engine.unlockedThemes.length <= 1) {
-        modal = 'themes';
-        showToast('解锁更多星域战场后即可在主页直接切换');
-        return;
-      }
-      const cur = Math.max(0, order.indexOf(engine.themeId));
-      for (let step = 1; step <= order.length; step += 1) {
-        const nextId = order[(cur + delta * step + order.length * 2) % order.length];
-        if (engine.unlockedThemes.includes(nextId) && engine.setActiveTheme(nextId)) {
-          persist(false);
-          showToast(`✓ 已切换战场：${getThemeProfile(nextId).name}`);
-          return;
-        }
-      }
-      return;
+    if (action === 'open_armory' || action.startsWith('theme_step:') || action === 'exit_new_run_prep'
+      || (action === 'close_modal' && (modal === 'armory' || modal === 'confirm_expand' || modal === 'confirm_vanguard_new_run'))) {
+      return armoryAction(action);
     }
+    if (action === 'open_difficulty') { modal = 'difficulty'; return; }
     if (action === 'enter_new_run_prep') {
       ui.titlePrepMode = true;
-      return;
-    }
-    if (action === 'exit_new_run_prep') {
-      ui.titlePrepMode = false;
       return;
     }
     if (action === 'resume_saved_run') {
@@ -451,6 +433,7 @@ async function bootstrapMiniGame(): Promise<void> {
         void handleAction(action);
         continue;
       }
+      if (modal === 'none') ui.beginStage(engine, save, tid, p.x, p.y, touch.clientX, touch.clientY);
       if (engine.phase !== 'playing' || modal !== 'none') continue;
       const world = engine.screenToWorld(p.x, p.y);
       if (dragTouchId === null) {
@@ -505,6 +488,7 @@ async function bootstrapMiniGame(): Promise<void> {
     }
     for (const touch of canceled) {
       const tid = touchIdOf(touch);
+      ui.endStage(tid);
       if (tid === armoryTouchId) {
         armoryTouchId = null;
         ui.cancelArmoryDrag();
@@ -523,6 +507,8 @@ async function bootstrapMiniGame(): Promise<void> {
     if (!endedList?.length) return;
     for (const ended of endedList) {
       const tid = touchIdOf(ended);
+      const stage = ui.endStage(tid, ended.clientX, ended.clientY);
+      if (stage && modal === 'none' && engine.phase === 'title') void handleAction(stage);
       if (tid === armoryTouchId) {
         armoryTouchId = null;
         if (ui.isArmoryPointerActive) {
@@ -576,7 +562,7 @@ async function bootstrapMiniGame(): Promise<void> {
     }
     flushCombat();
     sound.updateBgm(engine);
-    renderer.render(engine, sceneTime);
+    renderer.render(engine, sceneTime, ui.titleStage(engine, save));
     ui.render(engine, save, modal, toast, sound.isMuted, transitions.frame);
     requestAnimationFrame(tick);
   };

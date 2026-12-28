@@ -183,7 +183,7 @@ export function hasAdProgress(save: GameSaveV2): boolean {
   return !!(save.consumedVanguardIds?.length || save.vanguardRetiredThrough
     || save.unlockedThemes.length > 1 || (save.unlockedSerpents?.length ?? 0) > 1
     || Object.values(save.themeAdProgress).some(Boolean) || Object.values(save.serpentAdProgress ?? {}).some(Boolean)
-    || armory?.dailyAdDate || armory?.dailyAdRollsUsed || armory?.freeRolls || armory?.adDiscountPack || armory?.pendingCore);
+    || armory?.expandAdProgress || armory?.dailyAdDate || armory?.dailyAdRollsUsed || armory?.freeRolls || armory?.adDiscountPack || armory?.pendingCore);
 }
 
 export function createDefaultSave(): GameSaveV2 {
@@ -606,6 +606,7 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
       ? Math.max(aArm.dailyAdRollsUsed, bArm.dailyAdRollsUsed)
       : recentRolls.dailyAdRollsUsed,
     adRollReadyAt: Math.max(aArm.adRollReadyAt, bArm.adRollReadyAt),
+    expandAdProgress: Math.max(aArm.expandAdProgress ?? 0, bArm.expandAdProgress ?? 0),
     dailyAdDate: aArm.dailyAdDate >= bArm.dailyAdDate ? aArm.dailyAdDate : bArm.dailyAdDate,
   });
 

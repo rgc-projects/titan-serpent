@@ -1,0 +1,164 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { GameEngine } from '../src/core/GameEngine';
+import { createDefaultSave, mergeGameSaves, migrateGameSave } from '../src/core/save';
+import { CanvasUiRenderer, type UiModal } from '../src/render/CanvasUiRenderer';
+import { createArmoryActions } from '../src/shells/armoryActions';
+
+const rewarded = vi.hoisted(() => vi.fn<(placement: string) => Promise<{ rewarded: boolean }>>());
+vi.mock('virtual:rgc-sdk', () => ({ sdk: { ads: { showRewarded: rewarded } } }));
+beforeEach(() => { rewarded.mockReset().mockResolvedValue({ rewarded: true }); });
+
+function makeCtx(w: number, h: number, labels: string[] = []) {
+  const noop = () => {};
+  const gradient = () => ({ addColorStop: noop });
+  return new Proxy({
+    canvas: { width: w, height: h },
+    measureText: (v: string) => ({ width: v.length * 12 }),
+    fillText: (t: string) => labels.push(t),
+    createLinearGradient: gradient,
+    createRadialGradient: gradient,
+  }, { get: (o, k) => Reflect.get(o, k) ?? noop }) as unknown as CanvasRenderingContext2D;
+}
+
+describe('V3.1 Lobby & Armory UX overhaul', () => {
+  it('renders the real player armory formation on the Home Lobby and updates live after armory changes', () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    save.armory!.slots = [
+      { color: 'shield', tier: 2 },
+      { color: 'purple', tier: 3 },
+      { color: 'green', tier: 2 },
+      { color: 'orange', tier: 2 },
+    ];
+    engine.hydrateFromSave(save);
+    engine.showTitle();
+    expect(engine.serpent.segments.map((s) => `${s.color}:${s.tier}`)).toEqual([
+      'shield:2', 'purple:3', 'green:2', 'orange:2',
+    ]);
+  });
+
+  it('supports in-place preview and direct unlock of locked serpents & themes on the Home Lobby', async () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    save.coins = 5000;
+    engine.hydrateFromSave(save);
+    engine.setViewport(748, 1620, 390, 844);
+    const ui = new CanvasUiRenderer(makeCtx(748, 1620));
+    ui.adsAvailable = true;
+    const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
+
+    // Step to locked Cyber serpent directly in Lobby (no dead-end rejection!)
+    await act('armory:serpent_step:1');
+    expect(engine.displaySerpent).toBe('cyber');
+    expect(engine.activeSerpent).toBe('industrial');
+
+    ui.render(engine, save, 'none');
+    const ids = ui.hitRects.map((r) => r.id);
+    expect(ids).toContain('armory:ad_unlock_skin:cyber');
+    expect(ids).toContain('armory:coin_unlock_skin:cyber');
+    expect(ids).not.toContain('start');
+
+    // Coin-unlock directly in place -> immediately equips Cyber serpent and returns Start button!
+    await act('armory:coin_unlock_skin:cyber');
+    expect(engine.activeSerpent).toBe('cyber');
+    expect(save.coins).toBe(1400);
+    ui.render(engine, save, 'none');
+    expect(ui.hitRects.map((r) => r.id)).toContain('start');
+  });
+
+  it('requires two-tap arm-then-confirm to sell a segment and resets after 3s or slot change', async () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    engine.hydrateFromSave(save);
+    const ui = { armorySlot: 1, conflicts: [] as number[], adsAvailable: true, sale: null as CanvasUiRenderer['sale'] };
+    const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
+    const countBefore = engine.armory.state.slots.length;
+
+    // 1st tap only arms confirmation — MUST NOT destroy the segment!
+    await act('armory:sell:1');
+    expect(engine.armory.state.slots.length).toBe(countBefore);
+    expect(ui.sale).not.toBeNull();
+
+    // Selecting another slot clears armed state
+    await act('armory:slot:2');
+    expect(ui.sale).toBeNull();
+
+    // Arm slot 2 and confirm within 3s -> sells cleanly
+    await act('armory:sell:2');
+    expect(engine.armory.state.slots.length).toBe(countBefore);
+    await act('armory:sell:2');
+    expect(engine.armory.state.slots.length).toBe(countBefore - 1);
+    expect(save.coins).toBeGreaterThan(0);
+  });
+
+  it('hides armory editing buttons when previewing a locked serpent and displays dedicated unlock CTAs', () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    engine.hydrateFromSave(save);
+    engine.setViewport(748, 1620, 390, 844);
+    const ui = new CanvasUiRenderer(makeCtx(748, 1620));
+    ui.adsAvailable = true;
+    ui.armoryPreviewSkin = 'cyber';
+    ui.render(engine, save, 'armory');
+    const ids = ui.hitRects.map((r) => r.id);
+
+    expect(ids).toContain('armory:ad_unlock_skin:cyber');
+    expect(ids).toContain('armory:coin_unlock_skin:cyber');
+    expect(ids).not.toContain('armory:roll');
+    expect(ids).not.toContain('armory:ad_roll');
+    expect(ids).not.toContain('armory:expand');
+    expect(ids.some((id) => id.startsWith('armory:sell:'))).toBe(false);
+  });
+
+  it('prompts confirm_vanguard_new_run when an activeRun exists and supports 3-ad expansion with cloud merge', async () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    engine.hydrateFromSave(save);
+    engine.startRun(77);
+    engine.applyToSave(save, true, 'checkpoint');
+    engine.showTitle();
+
+    let modal: UiModal = 'none';
+    const ui = { armorySlot: 0, conflicts: [] as number[], adsAvailable: true };
+    const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn(), undefined, undefined, (m) => { modal = m; });
+
+    await act('armory:vanguard');
+    expect(modal).toBe('confirm_vanguard_new_run');
+    expect(rewarded).not.toHaveBeenCalled();
+
+    // 3-ad expansion unlocks 15 slots and merges cleanly across cloud devices
+    await act('armory:expand');
+    expect(modal).toBe('confirm_expand');
+    await act('armory:ad_expand');
+    await act('armory:ad_expand');
+    expect(save.armory?.expandAdProgress).toBe(2);
+    expect(save.armory?.unlockedSlots).toBe(10);
+
+    const other = createDefaultSave();
+    other.armory!.expandAdProgress = 1;
+    expect(mergeGameSaves(other, migrateGameSave(save)).armory?.expandAdProgress).toBe(2);
+
+    await act('armory:ad_expand');
+    expect(save.armory?.unlockedSlots).toBe(15);
+  });
+
+  it('opens Armory on centerpiece serpent tap and switches serpent on horizontal stage swipe', () => {
+    const engine = new GameEngine();
+    const save = createDefaultSave();
+    engine.hydrateFromSave(save);
+    engine.setViewport(748, 1620, 390, 844);
+    engine.showTitle();
+    const ui = new CanvasUiRenderer(makeCtx(748, 1620));
+    ui.render(engine, save, 'none');
+
+    // Logical point corresponding to CSS (200, 355) on 390x844
+    const lx = 200 * (748 / 390);
+    const ly = 355 * (1620 / 844);
+    expect(ui.beginStage(engine, save, 1, lx, ly, 200, 355)).toBe(true);
+    expect(ui.endStage(1, 200, 355)).toBe('open_armory');
+
+    // Horizontal swipe across stage switches serpent
+    expect(ui.beginStage(engine, save, 2, lx, ly, 200, 355)).toBe(true);
+    expect(ui.endStage(2, 140, 355)).toBe('armory:serpent_step:1');
+  });
+});

@@ -205,35 +205,35 @@ describe('Titan Armory v2 (Blind-Box Forge, +5 Packs, Sell Refund, Ad Skins)', (
     }
   });
 
-  it('handles daily ad grants (free roll + 30% pack discount) and single-flight ad dedupe', async () => {
+  it('handles dual-path +5 expansion (3 ads or 1200 coins) and single-flight ad dedupe', async () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
     save.coins = 5000;
     engine.hydrateFromSave(save);
-    const ui = { armorySlot: 0, conflicts: [] as number[] };
-    const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
+    let modal = 'armory';
+    const ui = { armorySlot: 0, conflicts: [] as number[], adsAvailable: true };
+    const handle = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn(), undefined, undefined, next => { modal = next; });
+
+    await handle('armory:expand');
+    expect(modal).toBe('confirm_expand');
 
     rewarded.mockResolvedValueOnce({ rewarded: false });
-    await handle('armory:assist');
-    expect(engine.armory.state.freeRolls).toBe(0);
+    await handle('armory:ad_expand');
+    expect(engine.armory.state.expandAdProgress ?? 0).toBe(0);
 
     rewarded.mockResolvedValueOnce({ rewarded: true });
-    await Promise.all([handle('armory:assist'), handle('armory:assist')]);
-    await handle('armory:assist');
-    expect(engine.armory.state.freeRolls).toBe(1);
-    expect(engine.armory.state.adDiscountPack).toBe(true);
-    // 30% off first 1200 pack -> 840!
-    expect(engine.armory.nextExpandPackCost).toBe(840);
-    // Free roll costs 0 coins!
+    await Promise.all([
+      handle('armory:ad_expand'),
+      handle('armory:ad_expand'),
+    ]);
+    expect(engine.armory.state.expandAdProgress).toBe(1);
+    expect(engine.armory.state.unlockedSlots).toBe(10);
+
+    // Coin path finishes expansion immediately
     const coinsBefore = save.coins;
-    await handle('armory:roll');
-    expect(save.coins).toBe(coinsBefore);
-    expect(engine.armory.state.freeRolls).toBe(0);
-    expect(engine.armory.state.pendingCore).not.toBeNull();
-    // Cloud value tracks +5 expansion accurately
-    await handle('armory:expand');
+    await handle('armory:coin_expand');
     expect(engine.armory.state.unlockedSlots).toBe(15);
-    expect(save.coins).toBe(coinsBefore - 840);
+    expect(save.coins).toBe(coinsBefore - 1200);
     expect(getTotalInvestedMetaValue(save.upgrades, save.tech, engine.armory.state)).toBe(1200);
   });
 });

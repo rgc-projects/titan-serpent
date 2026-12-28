@@ -182,9 +182,9 @@ describe('V10 battlefield invariants', () => {
     expect(battlefieldViewport(0.9)).toEqual({ width: 748, height: 920 });
   });
 
-  it('restores the ten-pod showcase on home and starts clean with two reachable drops', () => {
+  it('displays the player armory formation on home and starts clean with two reachable drops', () => {
     const e = new GameEngine();
-    const colors = ['shield', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'red', 'orange', 'blue'];
+    const colors = ['shield', 'red', 'red', 'orange', 'green'];
     expect(e.serpent.segments.map(s => s.color)).toEqual(colors);
     e.setViewport(680, 1360);
     e.startRun(7);

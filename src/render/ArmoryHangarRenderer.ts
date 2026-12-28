@@ -11,9 +11,9 @@ import type { GameSaveV2 } from '../core/save';
 import type { CoreColor, CoreTier, ThemeId } from '../core/types';
 import { CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry } from './SpriteRegistry';
-import type { ArmoryDragState, HitRect, SafeAreaInsets, UiActionId } from './CanvasUiRenderer';
+import type { CanvasUiRenderer, ArmoryDragState, HitRect, SafeAreaInsets, UiActionId } from './CanvasUiRenderer';
 
-export interface ArmoryHangarHost {
+export interface ArmoryHangarHost extends Pick<CanvasUiRenderer, 'sale' | 'drawConsoleKey' | 'drawUnlock'> {
   armorySlot: number;
   armoryPreviewSkin: ThemeId | null;
   armoryDrag: ArmoryDragState | null;
@@ -186,17 +186,6 @@ export class ArmoryHangarRenderer {
     this.panning = null;
   }
 
-  private drawChamferedFrame(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, cut: number): void {
-    ctx.beginPath();
-    ctx.moveTo(x + cut, y);
-    ctx.lineTo(x + w - cut, y);
-    ctx.lineTo(x + w, y + cut);
-    ctx.lineTo(x + w, y + h);
-    ctx.lineTo(x, y + h);
-    ctx.lineTo(x, y + cut);
-    ctx.closePath();
-  }
-
   private drawHoloChevron(ctx: CanvasRenderingContext2D, cx: number, cy: number, dir: -1 | 1, size: number, active: boolean): void {
     ctx.save();
     ctx.strokeStyle = active ? '#38bdf8' : 'rgba(56, 189, 248, 0.22)';
@@ -210,58 +199,6 @@ export class ArmoryHangarRenderer {
       ctx.lineTo(ox + dir * size * 0.22, cy);
       ctx.lineTo(ox - dir * size * 0.24, cy + size * 0.48);
       ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  private drawHoloCardGlyph(
-    ctx: CanvasRenderingContext2D,
-    kind: 'roll' | 'expand' | 'sell' | 'ad' | 'skin',
-    cx: number,
-    cy: number,
-    r: number,
-    color: string,
-  ): void {
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.fillStyle = color + '28';
-    ctx.strokeStyle = color;
-    ctx.lineWidth = Math.max(2, r * 0.12);
-    const bw = r * 1.48;
-    const bh = r * 1.06;
-    ctx.beginPath();
-    ctx.roundRect(-bw / 2, -bh / 2, bw, bh, r * 0.24);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = color + '66';
-    ctx.fillRect(-bw / 2 - r * 0.20, -bh * 0.24, r * 0.20, bh * 0.48);
-    ctx.fillRect(bw / 2, -bh * 0.24, r * 0.20, bh * 0.48);
-
-    ctx.textAlign = 'center';
-    if (kind === 'roll') {
-      ctx.fillStyle = '#fde047';
-      ctx.font = `900 ${Math.round(r * 0.95)}px system-ui, sans-serif`;
-      ctx.fillText('?', 0, r * 0.35);
-    } else if (kind === 'expand') {
-      ctx.fillStyle = '#e0f2fe';
-      ctx.font = `900 ${Math.round(r * 0.88)}px system-ui, sans-serif`;
-      ctx.fillText('+5', 0, r * 0.33);
-    } else if (kind === 'sell') {
-      ctx.fillStyle = '#fca5a5';
-      ctx.font = `900 ${Math.round(r * 0.82)}px system-ui, sans-serif`;
-      ctx.fillText('¥', 0, r * 0.32);
-    } else if (kind === 'skin') {
-      ctx.fillStyle = '#fde047';
-      ctx.font = `900 ${Math.round(r * 0.84)}px system-ui, sans-serif`;
-      ctx.fillText('★', 0, r * 0.32);
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(-r * 0.26, -r * 0.34);
-      ctx.lineTo(r * 0.38, 0);
-      ctx.lineTo(-r * 0.26, r * 0.34);
-      ctx.closePath();
-      ctx.fillStyle = '#fde047';
-      ctx.fill();
     }
     ctx.restore();
   }
@@ -689,7 +626,8 @@ export class ArmoryHangarRenderer {
     const armory = engine.armory;
     const a = armory.state;
     const portrait = h > w;
-    const s = portrait ? Math.max(1, Math.min(1.72, w / 390)) : 1;
+    const available = h - host.safeArea.top - host.safeArea.bottom;
+    const s = portrait ? Math.min(1.72, w / 390, available / 595) : Math.min(1.42, available / 590, w / 940);
     const nowSec = engine.elapsedSec;
     this.lastNow = nowSec;
     const { top: topSafe, bottom: botSafe, left: leftSafe, right: rightSafe } = host.safeArea;
@@ -698,11 +636,10 @@ export class ArmoryHangarRenderer {
     const selected = a.slots[host.armorySlot];
     const skin: ThemeId = host.armoryPreviewSkin ?? engine.activeSerpent;
     const skinUnlocked = engine.isSerpentUnlocked(skin);
-    const skinAds = engine.serpentAdProgress[skin] ?? 0;
     const serpentAccent = { industrial: '#fb923c', cyber: '#38bdf8', alien: '#4ade80' }[skin];
 
     // Smoothly lerp hydraulic gap opening when dragging near any gap!
-    const drag = host.armoryDrag;
+    const drag = skinUnlocked ? host.armoryDrag : null;
     const wantGap = drag?.moved && !drag.overRecycle ? drag.hoverGap : null;
     if (wantGap !== null) {
       if (this.partingGap !== wantGap) {
@@ -831,7 +768,7 @@ export class ArmoryHangarRenderer {
       { id: 'alien', name: '星核利维坦', accent: '#4ade80' },
     ];
     const skinGap = Math.round(8 * s);
-    const skinGroupW = portrait ? consoleMaxW : Math.min(480, consoleMaxW * 0.58);
+    const skinGroupW = portrait ? consoleMaxW : Math.min(480 * s, consoleMaxW * 0.58);
     const skinBtnW = (skinGroupW - skinGap * 2) / 3;
     const skinStartX = portrait ? cx0 : (w - skinGroupW) / 2;
 
@@ -884,20 +821,23 @@ export class ArmoryHangarRenderer {
 
     // ==================== 4. BOTTOM CONSOLE & FLOATING PEDESTAL GEOMETRY ====================
     const botPad = Math.max(Math.round(10 * s), botSafe + Math.round(6 * s));
-    const holoCardH = Math.round((portrait ? 92 : 96) * s);
+    const holoCardH = Math.round((skinUnlocked ? 68 : 78) * s);
     const holoCardY = h - botPad - holoCardH;
     this.holoCardTop = holoCardY;
 
     // Recycle Furnace / Selected Segment bar sits right above the 4 holo cards (hidden when a drawn core is free-floating!)
-    const pedH = Math.round((portrait ? 78 : 76) * s);
+    const pedH = Math.round((skinUnlocked ? 78 : 190) * s);
     const pedY = holoCardY - Math.round(10 * s) - pedH;
     const pedW = Math.min(consoleMaxW, Math.round((portrait ? 356 : 520) * s));
     const pedX = (w - pedW) / 2;
     this.recycleZone = { x: pedX - 24 * s, y: pedY - 12 * s, w: pedW + 48 * s, h: pedH + holoCardH + 24 * s };
-    const cardCount = host.adsAvailable ? 5 : 4;
-    const hcGap = Math.round((portrait ? 6 : 14) * s);
-    const hcW = (consoleMaxW - hcGap * (cardCount - 1)) / cardCount;
-    this.rollCardCenter = { x: cx0 + hcW / 2, y: holoCardY + holoCardH * 0.45 };
+    const gap = Math.round((portrait ? 6 : 10) * s);
+    const deckW = Math.min(consoleMaxW, 620 * s);
+    const deckX = (w - deckW) / 2;
+    const count = host.adsAvailable ? 4 : 3;
+    const keyW = (deckW - (count - 1) * gap) / (count + 0.18);
+    const mainW = keyW * 1.18;
+    this.rollCardCenter = { x: deckX + mainW / 2, y: holoCardY + holoCardH * 0.45 };
 
     const stageTop = skinBarY + skinBarH + Math.round(8 * s);
     const stageBot = pedY - Math.round(8 * s);
@@ -905,15 +845,17 @@ export class ArmoryHangarRenderer {
 
     // ==================== 5. CRUISING GIANT TITAN SERPENT IN DEEP SPACE ====================
     const stageCy = stageTop + (stageBot - stageTop) * 0.44;
-    const segRadius = Math.round((portrait ? 26 : 30) * s);
+    const segRadius = Math.round(skinUnlocked ? (portrait ? 26 : 30) * s
+      : Math.min(39 * s, (w - leftSafe - rightSafe - 38 * s) / (a.slots.length * 1.88 + 6)));
     const segStep = Math.round(segRadius * 1.88);
     const headLead = Math.round(segRadius * 2.18);
     const totalUnits = a.slots.length;
-    const padSide = Math.round((portrait ? 48 : 88) * s);
+    const padSide = skinUnlocked ? Math.round((portrait ? 48 : 88) * s) : 0;
     const partGapPx = this.partingGap !== null ? this.partingOpen * segStep * 0.88 : 0;
     const totalSnakeW = headLead + Math.max(1, totalUnits) * segStep + segStep * 1.3 + partGapPx;
     const visibleSpan = w - padSide * 2;
-    this.scrollMax = Math.max(0, totalSnakeW - visibleSpan);
+    this.scrollMax = skinUnlocked ? Math.max(0, totalSnakeW - visibleSpan) : 0;
+    if (!skinUnlocked) this.scrollX = 0;
     this.scrollTargetX = Math.max(0, Math.min(this.scrollMax, this.scrollTargetX));
     this.scrollX += (this.scrollTargetX - this.scrollX) * 0.22;
 
@@ -968,24 +910,6 @@ export class ArmoryHangarRenderer {
       this.gapCenters.push({ gap: g, x: gx, y: gy, angle: ga });
     }
 
-    // Subtle skin preview badge floating above the snake when viewing a locked skin!
-    if (!skinUnlocked) {
-      const bannerTxt = host.adsAvailable
-        ? `预览皮肤 · ${SERPENTS[skin].name}（金币或广告 ${skinAds}/${SERPENTS[skin].unlockAdsRequired}）`
-        : `预览皮肤 · ${SERPENTS[skin].name}（${SERPENTS[skin].unlockCoins} 金币解锁）`;
-      ctx.save();
-      ctx.font = `800 ${Math.round(12 * s)}px system-ui, sans-serif`;
-      const bw = ctx.measureText(bannerTxt).width + Math.round(24 * s);
-      const bh = Math.round(24 * s);
-      const bx = (w - bw) / 2;
-      const by = stageTop + Math.round(6 * s);
-      host.drawMattePill(bx, by, bw, bh, bh / 2, 'rgba(88, 28, 135, 0.88)', '#e879f9');
-      ctx.fillStyle = '#fae8ff';
-      ctx.textAlign = 'center';
-      ctx.fillText(bannerTxt, w / 2, by + bh * 0.69);
-      ctx.restore();
-    }
-
     // Draw Spine Links + Telescoping Hydraulic Rail in parted gap!
     ctx.save();
     ctx.lineCap = 'round';
@@ -1033,7 +957,7 @@ export class ArmoryHangarRenderer {
 
     // Highlight merge-ready candidate segments when a pendingCore is sitting in the pedestal!
     const pendingHighlightIndices = new Set<number>();
-    if (a.pendingCore && !drag?.moved) {
+    if (skinUnlocked && a.pendingCore && !drag?.moved) {
       const pc = a.pendingCore;
       for (let i = 0; i < a.slots.length; i += 1) {
         const sl = a.slots[i];
@@ -1056,7 +980,7 @@ export class ArmoryHangarRenderer {
       this.slotCenters.set(i, { cx: p.x, cy: p.y, r: hitR });
       if (p.x < -segStep * 1.5 || p.x > w + segStep * 1.5) continue;
 
-      const isSel = host.armorySlot === i;
+      const isSel = skinUnlocked && host.armorySlot === i;
       const isDragOrigin = drag?.moved && drag.kind === 'slot' && drag.sourceSlot === i;
       const isPendingMatch = pendingHighlightIndices.has(i);
 
@@ -1085,6 +1009,7 @@ export class ArmoryHangarRenderer {
         }
       }
 
+      if (!skinUnlocked) { ctx.restore(); continue; }
       // Micro index pill above segment + ★2/★3 badge below
       const nw = Math.round((i >= 9 ? 20 : 16) * s);
       const nh = Math.round(14 * s);
@@ -1162,6 +1087,41 @@ export class ArmoryHangarRenderer {
       }
     }
 
+    if (!skinUnlocked) {
+      const profile = SERPENTS[skin];
+      const features: [CoreColor, string][] = skin === 'cyber'
+        ? [['yellow', '每 4 发触发连锁电弧'], ['blue', '额外锁定 1 个目标'], ['purple', '穿透 +1 · 对盾伤害 +35%']]
+        : [['red', '噬虫命中施加易伤'], ['green', '治疗强化 18% · 溢出转护盾'], ['shield', '护盾持续时间 +0.4 秒']];
+      host.drawMattePill(pedX, pedY, pedW, 149 * s, 15 * s, '#0c1c33', serpentAccent + '99');
+      ctx.fillStyle = serpentAccent;
+      ctx.font = `900 ${17 * s}px system-ui, sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.fillText(profile.name, pedX + 18 * s, pedY + 29 * s);
+      const tagX = pedX + pedW - 98 * s;
+      host.drawMattePill(tagX, pedY + 10 * s, 82 * s, 24 * s, 12 * s, serpentAccent + '21', serpentAccent + '88');
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${12 * s}px system-ui, sans-serif`;
+      ctx.fillText(profile.role, tagX + 41 * s, pedY + 27 * s);
+      features.forEach(([color, note], i) => {
+        const cy = pedY + (57 + i * 34) * s;
+        host.drawCoreUnit(pedX + 27 * s, cy, 24 * s, color, 1, skin);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#f3f8ff';
+        ctx.font = `900 ${13 * s}px system-ui, sans-serif`;
+        ctx.fillText(profile[color].name, pedX + 47 * s, cy + 5 * s, 95 * s);
+        ctx.fillStyle = '#b8d2ed';
+        ctx.font = `700 ${12 * s}px system-ui, sans-serif`;
+        ctx.fillText(note, pedX + 151 * s, cy + 5 * s, pedW - 164 * s);
+      });
+      ctx.fillStyle = '#ffdf89';
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${14 * s}px system-ui, sans-serif`;
+      ctx.fillText(`🔒 ${profile.name}尚未解锁（解锁后永久可用）`, w / 2, pedY + 181 * s, pedW);
+      host.drawUnlock(engine, skin, pedX, holoCardY, pedW, holoCardH, s);
+      ctx.restore();
+      return;
+    }
+
     // ==================== 6. FREE-FLOATING DRAWN CORE OR RECYCLE FURNACE DROP ZONE ====================
     const draggingSegment = drag?.moved && drag.kind === 'slot' && drag.sourceSlot !== undefined;
     if (draggingSegment) {
@@ -1179,7 +1139,7 @@ export class ArmoryHangarRenderer {
       ctx.fillStyle = hot ? '#ffffff' : '#fecaca';
       ctx.font = `900 ${Math.round(15 * s)}px system-ui, sans-serif`;
       ctx.fillText(
-        canSell ? (hot ? `松手销毁卖出 · 返还 +${refund} 金币` : `拖至此处销毁卖出（返还 +${refund} 金币）`) : `最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身`,
+        canSell ? (hot ? `松手后点亮卖出确认 · 返还 +${refund} 金币` : `拖至此处准备卖出（返还 +${refund} 金币）`) : `最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身`,
         pedX + pedW / 2,
         pedY + pedH * 0.48,
         pedW - 24 * s,
@@ -1383,113 +1343,29 @@ export class ArmoryHangarRenderer {
       ctx.fillText(`蛇头天基 P${resistance}·${protection}  |  第${host.armorySlot + 1}节 · ${selInfo.name} ★${selected.tier}${selInfo.mutated ? ' [本命]' : ''} · 回收价 ${refund}`, ix, pedY + pedH * 0.40, iw);
       ctx.fillStyle = '#94a3b8';
       ctx.font = `700 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
-      ctx.fillText(`独立盾核 7% · ${(a.shieldPity ?? 0) >= 10 ? '下抽必出盾核' : '保底进度 ' + (a.shieldPity ?? 0) + '/10'} · 同星三合一，不混色 · 下拖回收`, ix, pedY + pedH * 0.73, iw);
+      ctx.fillText(`独立盾核 7% · ${(a.shieldPity ?? 0) >= 10 ? '下抽必出盾核' : '保底进度 ' + (a.shieldPity ?? 0) + '/10'} · 同星三合一，不混色 · 下拖后确认`, ix, pedY + pedH * 0.73, iw);
       ctx.restore();
     }
 
-    // ==================== 7. CHAMFERED HOLO-CARDS ====================
-    const fullCap = a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
-    const expandCost = armory.nextExpandPackCost;
-    const sellRefund = selected ? getCoreSellValue(selected.color, selected.tier) : 0;
-    const canSellSelected = a.slots.length > ARMORY_MIN_SLOTS;
-    const freeRolls = a.freeRolls ?? 0;
-
-    const card4 = !skinUnlocked
-      ? {
-          id: `armory:coin_unlock_skin:${skin}` as UiActionId,
-          title: `解锁 ${SERPENTS[skin].name}`,
-          price: `${SERPENTS[skin].unlockCoins} 金币`,
-          glyph: 'skin' as const,
-          accent: '#e879f9',
-          priceCol: '#fde047',
-        }
-      : {
-          id: 'armory:assist' as UiActionId,
-          title: host.adsAvailable ? '每日广告助力' : '每日军械补给',
-          price: a.adDiscountPack
-            ? (portrait ? '✓ 7折生效中' : '✓ 7折券生效中')
-            : fullCap
-              ? (portrait ? (host.adsAvailable ? '▶ 领2次免费抽' : '领2次免费抽') : (host.adsAvailable ? '▶ 领 2 次免费抽' : '免费领 2 次抽核'))
-              : (portrait ? (host.adsAvailable ? '▶ 免费抽+7折' : '免费抽+7折') : (host.adsAvailable ? '▶ 免费抽 + 7折扩编' : '免费抽 + 7折扩编')),
-          glyph: 'ad' as const,
-          accent: a.adDiscountPack ? '#34d399' : '#a855f7',
-          priceCol: a.adDiscountPack ? '#6ee7b7' : '#fde047',
-        };
-
-    const holoCards = [
-      {
-        id: 'armory:roll' as UiActionId,
-        title: a.pendingCore ? '重新抽取星核' : '抽取星核',
-        price: freeRolls > 0 ? `免费抽取 ×${freeRolls}` : `🪙 ${CORE_ROLL_COST}`,
-        glyph: 'roll' as const,
-        accent: '#38bdf8',
-        priceCol: freeRolls > 0 ? '#6ee7b7' : '#fbbf24',
-      },
-      {
-        id: 'armory:expand' as UiActionId,
-        title: fullCap ? '扩编已满' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
-        price: fullCap ? `上限 ${a.unlockedSlots} 节` : a.adDiscountPack ? `🪙 ${host.formatCompactNum(expandCost)} (7折)` : `🪙 ${host.formatCompactNum(expandCost)}`,
-        glyph: fullCap ? 'skin' as const : 'expand' as const,
-        accent: fullCap ? '#34d399' : '#fb923c',
-        priceCol: fullCap ? '#6ee7b7' : '#fde047',
-      },
-      {
-        id: `armory:sell:${host.armorySlot}` as UiActionId,
-        title: `卖出第 ${host.armorySlot + 1} 节`,
-        price: canSellSelected ? `+${sellRefund} 金币` : `最少保留${ARMORY_MIN_SLOTS}节`,
-        glyph: 'sell' as const,
-        accent: canSellSelected ? '#fb7185' : '#64748b',
-        priceCol: canSellSelected ? '#fecdd3' : '#94a3b8',
-      },
-      card4,
-    ];
-
-    if (host.adsAvailable && !skinUnlocked) {
-      holoCards.splice(1, 0, {
-        id: `armory:ad_unlock_skin:${skin}`, title: '广告解锁', glyph: 'ad',
-        price: `▶ ${skinAds}/${SERPENTS[skin].unlockAdsRequired}`, accent: '#c084fc', priceCol: '#fde047',
-      });
-    } else if (host.adsAvailable) {
+    const full = a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
+    const refund = getCoreSellValue(selected.color, selected.tier);
+    const armed = host.sale?.slot === selected && Date.now() < host.sale.until;
+    host.drawConsoleKey('armory:roll', '抽取星核', a.freeRolls ? `免费 ×${a.freeRolls}` : `◉ ${CORE_ROLL_COST} 金币`,
+      'gold', deckX, holoCardY, mainW, holoCardH, s, nowSec, true);
+    let keyX = deckX + mainW + gap;
+    if (host.adsAvailable) {
       const { remaining, cooldown } = armory.adRollStatus();
-      const ready = remaining && !cooldown;
-      holoCards.splice(1, 0, {
-        id: 'armory:ad_roll', title: '免费广告抽核', glyph: 'ad',
-        price: (!remaining ? '今日 ' : cooldown ? cooldown + 's · ' : '▶ 剩余 ') + remaining + '/' + DAILY_AD_ROLL_LIMIT,
-        accent: ready ? '#2dd4bf' : '#64748b', priceCol: ready ? '#fde047' : '#cbd5e1',
-      });
+      const status = `${remaining}/${DAILY_AD_ROLL_LIMIT}`;
+      host.drawConsoleKey('armory:ad_roll', '▶ 免费抽核', cooldown && remaining ? `${cooldown}s · ${status}` : `剩余 ${status}`,
+        'purple', keyX, holoCardY, keyW, holoCardH, s, nowSec);
+      keyX += keyW + gap;
     }
-    const cut = Math.round(11 * s);
-    holoCards.forEach((card, i) => {
-      const x = cx0 + i * (hcW + hcGap);
-      const y = holoCardY;
-      ctx.save();
-      this.drawChamferedFrame(ctx, x, y + Math.round(14 * s), hcW, holoCardH - Math.round(14 * s), cut);
-      const cg = ctx.createLinearGradient(x, y + 14 * s, x, y + holoCardH);
-      cg.addColorStop(0, 'rgba(11, 30, 58, 0.88)');
-      cg.addColorStop(1, 'rgba(6, 15, 32, 0.96)');
-      ctx.fillStyle = cg;
-      ctx.fill();
-      ctx.strokeStyle = card.accent;
-      ctx.lineWidth = Math.max(1.8, 1.8 * s);
-      ctx.stroke();
-
-      ctx.font = `800 ${Math.round((portrait ? 10 : 11.2) * s)}px system-ui, sans-serif`;
-      const tw = Math.min(hcW - Math.round(8 * s), ctx.measureText(card.title).width + Math.round(16 * s));
-      ctx.fillStyle = '#071124';
-      ctx.fillRect(x + (hcW - tw) / 2, y + Math.round(5 * s), tw, Math.round(16 * s));
-      ctx.fillStyle = '#bae6fd';
-      ctx.textAlign = 'center';
-      ctx.fillText(card.title, x + hcW / 2, y + Math.round(16 * s), hcW - Math.round(10 * s));
-
-      this.drawHoloCardGlyph(ctx, card.glyph, x + hcW / 2, y + holoCardH * 0.54, Math.round((portrait ? 15 : 19) * s), card.accent);
-
-      ctx.fillStyle = card.priceCol;
-      ctx.font = `italic 900 ${Math.round((portrait ? 11 : 14) * s)}px system-ui, sans-serif`;
-      ctx.fillText(card.price, x + hcW / 2, y + holoCardH - Math.round(9 * s), hcW - Math.round(12 * s));
-      ctx.restore();
-
-      if (card.id !== 'armory:expand' || !fullCap) host.hitRects.push({ id: card.id, x, y, w: hcW, h: holoCardH });
-    });
+    host.drawConsoleKey(full ? null : 'armory:expand', full ? '扩编已满' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
+      full ? `上限 ${a.unlockedSlots} 节` : armory.nextExpandPackCost + (host.adsAvailable ? '/广告' : ' 金币'),
+      'steel', keyX, holoCardY, keyW, holoCardH, s, nowSec);
+    host.drawConsoleKey(`armory:sell:${host.armorySlot}`, armed ? `确认卖出 ★${selected.tier}?` : `卖出第 ${host.armorySlot + 1} 节`,
+      armed ? `再点回收 +${refund}` : `+${refund} 金币`, armed ? 'armed' : 'red',
+      keyX + keyW + gap, holoCardY, keyW, holoCardH, s, nowSec);
 
     // ==================== 8. FORGE RITUAL VFX (BLADE / SPARKS / POPPING ★ CREST / COINS) ====================
     this.drawRitualEffects(ctx, nowSec, s);
@@ -1521,7 +1397,7 @@ export class ArmoryHangarRenderer {
           accent = '#fb7185';
           baseCol = '#ef4444';
           headline = `已达 ${a.unlockedSlots}/${a.unlockedSlots} 节上限！`;
-          subline = fullCap ? '可拖至合成位或卖出旧节' : '可拖至合成位、扩编 +5 节或卖出旧节';
+          subline = full ? '可拖至合成位或卖出旧节' : '可拖至合成位、扩编 +5 节或卖出旧节';
         } else if (preview.noOffense) {
           accent = '#fb7185';
           baseCol = '#ef4444';

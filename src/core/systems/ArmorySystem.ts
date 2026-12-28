@@ -1,7 +1,7 @@
 import {
   ARMORY_EXPAND_STEP, ARMORY_NEW_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, DAILY_AD_ROLL_LIMIT, PURPLE_COST, REINFORCEMENTS,
   computeArmoryMaxCapacity, computeArmoryUsedCapacity, generateArmoryTemplate, getArmoryExpandPackCost,
-  getCoreSellValue, isAdDate, localDay, isStartSectorUnlocked, isSupport, normalizeArmory, validateArmorySlots,
+  getCoreSellValue, EXPAND_AD_LIMIT, localDay, isStartSectorUnlocked, isSupport, normalizeArmory, validateArmorySlots,
   type ArmoryTemplate, type StartSector,
 } from '../data/armory';
 import type { GameSaveV2 } from '../save';
@@ -106,9 +106,15 @@ export class ArmorySystem {
   }
 
   get nextExpandPackCost(): number {
-    const base = getArmoryExpandPackCost(this.state.unlockedSlots);
-    if (!Number.isFinite(base)) return Infinity;
-    return this.state.adDiscountPack ? Math.round(base * 0.7) : base;
+    return getArmoryExpandPackCost(this.state.unlockedSlots);
+  }
+
+  recordExpandAd(): number {
+    const a = this.state;
+    if (a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS) return a.expandAdProgress ?? 0;
+    a.expandAdProgress = Math.min(EXPAND_AD_LIMIT, (a.expandAdProgress ?? 0) + 1);
+    if (a.expandAdProgress === EXPAND_AD_LIMIT) a.unlockedSlots = ARMORY_NEW_MAX_SLOTS;
+    return a.expandAdProgress;
   }
 
   /** Alias kept for Home Lobby affordability pip & legacy callers. */
@@ -331,20 +337,6 @@ export class ArmorySystem {
   loadPreset(index: number): boolean {
     const preset = this.state.presets?.[index];
     return !!preset && this.setSlots(preset);
-  }
-
-  /** Called only after a rewarded ad impression. Grants +1 free draw + 30% expand voucher (or +2 free draws at the purchase cap). */
-  claimDailyAd(date: string): 'pack_and_roll' | 'free_rolls' | null {
-    const a = this.state;
-    if (!isAdDate(date) || date <= a.dailyAdDate) return null;
-    a.dailyAdDate = date;
-    if (a.unlockedSlots < ARMORY_NEW_MAX_SLOTS) {
-      a.adDiscountPack = true;
-      a.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (a.freeRolls ?? 0) + 1);
-      return 'pack_and_roll';
-    }
-    a.freeRolls = Math.min(Number.MAX_SAFE_INTEGER, (a.freeRolls ?? 0) + 2);
-    return 'free_rolls';
   }
 
   // Legacy stubs kept so no external callers break

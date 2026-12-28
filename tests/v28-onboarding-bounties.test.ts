@@ -203,7 +203,7 @@ it.each([[748, 1620], [1680, 920]])('separates lobby and bounty targets at %i ×
   ui.render(engine, save, 'none');
   const b = ui.hitRects.find(r => r.id === 'open_bounties')!;
   for (const r of ui.hitRects) {
-    if (r !== b) expect(r.y >= b.y + b.h || r.x >= b.x + b.w || r.x + r.w <= b.x).toBe(true);
+    if (r !== b) expect(r.y + r.h <= b.y || r.y >= b.y + b.h || r.x >= b.x + b.w || r.x + r.w <= b.x).toBe(true);
   }
   ui.render(engine, save, 'bounties');
   expect(ui.hitRects.map(r => r.id)).toEqual(['close_modal', 'bounty:base:0', 'bounty:double:0']);

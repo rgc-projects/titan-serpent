@@ -275,7 +275,7 @@ async function bootstrap(): Promise<void> {
   };
   const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
     next => { modal = next; }, showToast, () => sound.playUpgrade(), () => cloudSync.pullAndMerge());
-  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); if (transitions.canSync) services?.syncAll(save); }, showToast, () => { ui.titlePrepMode = false; ui.armoryPreviewSkin = null; modal = 'none'; }, sound, transitions.deploy, next => { modal = next; });
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
@@ -288,38 +288,20 @@ async function bootstrap(): Promise<void> {
   const launch = createRunLauncher(engine, () => save, armoryAction, next => { modal = next; });
   const handleAction = async (action: UiActionId): Promise<void> => {
     if (transitions.busy || armoryAction.isPending()) return;
+    ui.endStage();
+    if (!action.startsWith('armory:sell:')) ui.sale = null;
     if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
     const battleResult = battleAction(action, modal);
     if (battleResult !== false) return battleResult;
-    if (action === 'open_armory') { ui.conflicts = []; ui.armoryPreviewSkin = null; modal = 'armory'; return; }
-    if (action === 'open_difficulty') { modal = 'difficulty'; return; }
-    if (action === 'theme_step:-1' || action === 'theme_step:1') {
-      const order: ThemeId[] = ['industrial', 'cyber', 'alien'];
-      const delta = action === 'theme_step:1' ? 1 : -1;
-      if (engine.unlockedThemes.length <= 1) {
-        modal = 'themes';
-        showToast('解锁更多星域战场后即可在主页直接切换');
-        return;
-      }
-      const cur = Math.max(0, order.indexOf(engine.themeId));
-      for (let step = 1; step <= order.length; step += 1) {
-        const nextId = order[(cur + delta * step + order.length * 2) % order.length];
-        if (engine.unlockedThemes.includes(nextId) && engine.setActiveTheme(nextId)) {
-          persist(false);
-          showToast(`✓ 已切换战场：${getThemeProfile(nextId).name}`);
-          return;
-        }
-      }
-      return;
+    if (action === 'open_armory' || action.startsWith('theme_step:') || action === 'exit_new_run_prep'
+      || (action === 'close_modal' && (modal === 'armory' || modal === 'confirm_expand' || modal === 'confirm_vanguard_new_run'))) {
+      return armoryAction(action);
     }
+    if (action === 'open_difficulty') { modal = 'difficulty'; return; }
     if (action === 'enter_new_run_prep') {
       ui.titlePrepMode = true;
-      return;
-    }
-    if (action === 'exit_new_run_prep') {
-      ui.titlePrepMode = false;
       return;
     }
     if (action === 'resume_saved_run') {
@@ -511,6 +493,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
+    if (modal === 'none' && ui.beginStage(engine, save, pid, point.x, point.y, event.clientX, event.clientY)) safeCapture(pid);
     if (engine.phase !== 'playing' || modal !== 'none') return;
 
     const world = engine.screenToWorld(point.x, point.y);
@@ -574,6 +557,9 @@ async function bootstrap(): Promise<void> {
   const release = (event?: PointerEvent): void => {
     const isUp = event?.type === 'pointerup';
     const pid = event?.pointerId ?? null;
+
+    const stage = isUp && event ? ui.endStage(event.pointerId, event.clientX, event.clientY) : ui.endStage(event?.pointerId);
+    if (stage && modal === 'none' && engine.phase === 'title') void handleAction(stage);
 
     // Release Armory channel
     if (armoryPointerId !== null && (pid === null || pid === armoryPointerId)) {
@@ -705,7 +691,7 @@ async function bootstrap(): Promise<void> {
           save = temporary;
           engine.hydrateFromSave(save);
         }
-      }, () => { modal = 'armory'; }));
+      }, () => { void handleAction('open_armory'); }));
       const labHooks = {
         onOpen: (): void => {
           bootComplete = true;
@@ -779,7 +765,7 @@ async function bootstrap(): Promise<void> {
     if (import.meta.env.DEV) {
       document.body.classList.toggle('titan-modal-open', modal !== 'none');
     }
-    renderer.render(engine, sceneTime);
+    renderer.render(engine, sceneTime, ui.titleStage(engine, save));
     ui.render(engine, save, modal, toast, sound.isMuted, transitions.frame);
     requestAnimationFrame(loop);
   };

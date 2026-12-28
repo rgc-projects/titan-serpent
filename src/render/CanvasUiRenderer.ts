@@ -16,8 +16,9 @@ import type { GameEngine } from '../core/GameEngine';
 import { CAMERA_ZOOMS, hasVanguardReady, type GameSaveV2, type CameraZoomPreset } from '../core/save';
 import { findNextMerge } from '../core/systems/MergeResolver';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
+import { WORLD_HEIGHT } from '../core/types';
 import type { BossEntranceState, CoreColor, CoreTier, PrimaryColor, TechKey, ThemeId, UpgradeKey } from '../core/types';
-import { ARMORY_NEW_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
+import { EXPAND_AD_LIMIT, ARMORY_NEW_MAX_SLOTS, REINFORCEMENTS, START_SECTORS, type ArmoryTemplate, type StartSector } from '../core/data/armory';
 import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpriteKey, POD_SPRITE_BY_COLOR, TURRET_SPRITE_BY_COLOR } from './SerpentRenderer';
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
@@ -26,7 +27,7 @@ function zoomLabel(preset: CameraZoomPreset): string {
   return (preset === 'standard' ? '1.0' : CAMERA_ZOOMS[preset]) + '×';
 }
 
-export type UiModal = 'bounties' | 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
+export type UiModal = 'confirm_expand' | 'confirm_vanguard_new_run' | 'bounties' | 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -54,7 +55,7 @@ export type UiActionId =
   | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
   | `armory:save:${number}` | `armory:load:${number}`
   | 'open_armory' | 'quick_dock' | 'cycle_dock'
-  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:assist' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
+  | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:confirm_vanguard' | 'armory:exit_preview' | 'armory:coin_expand' | 'armory:ad_expand' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
   | `armory:template:${ArmoryTemplate}` | `armory:slot:${number}` | `armory:swap:${number}:${number}` | `armory:assign:${number}:${CoreColor}` | `armory:sector:${StartSector}` | `armory:color:${CoreColor}`
   | 'open_themes'
   | 'open_upgrades'
@@ -129,6 +130,7 @@ export class CanvasUiRenderer {
   private wasBoostCooling = false;
   private boostTriggerAt = -10;
   private boostReadyAt = -10;
+  sale: { slot: { color: CoreColor; tier: CoreTier }; until: number } | null = null;
   armorySlot = 0;
   armoryPage = 0;
   armoryPresetsOpen = false;
@@ -272,7 +274,12 @@ export class CanvasUiRenderer {
     }
     if (modal !== 'none' || engine.phase === 'paused' || engine.phase === 'gameover') this.hitRects = [];
     if (transition?.kind !== 'ready' && modal === 'none' && (engine.phase === 'paused' || engine.phase === 'gameover')) this.drawStatusModal(engine, save, w, h);
-    if (modal === 'armory') this.drawArmory(engine, save, w, h);
+    if (modal !== 'armory' || (this.sale && (Date.now() >= this.sale.until || this.sale.slot !== engine.armory.state.slots[this.armorySlot]))) this.sale = null;
+    if (modal === 'armory' || modal === 'confirm_expand') this.drawArmory(engine, save, w, h);
+    if (modal === 'confirm_expand' || modal === 'confirm_vanguard_new_run') {
+      this.hitRects = [];
+      this.drawOffer(engine, save, w, h, modal === 'confirm_expand');
+    }
     if (modal === 'themes') this.drawThemeModal(engine, save, w, h);
     if (modal === 'difficulty') this.drawDifficultyModal(engine, w, h);
     if (modal === 'confirm_high_diff') this.drawHighDiffConfirmModal(engine, w, h);
@@ -400,6 +407,8 @@ export class CanvasUiRenderer {
   beginArmoryDrag(engine: GameEngine, x: number, y: number): boolean {
     this.armoryEngineRef = engine;
     const hit = this.hitTest(x, y);
+    if (!hit?.startsWith('armory:sell:')) this.sale = null;
+    if (this.armoryPreviewSkin && !engine.isSerpentUnlocked(this.armoryPreviewSkin)) return false;
     const a = engine.armory.state;
     if (hit === 'armory:pending' && a.pendingCore) {
       this.armoryDrag = {
@@ -625,6 +634,124 @@ export class CanvasUiRenderer {
   }
 
   /** Modern 2025-2026 mainstream tactile CTA button (Brawl Stars / Archero 2 style: clean satin fill, crisp 1.5px top rim, clean physical lip, ZERO milky half-gloss) */
+  private titleScale(w: number, h: number): number {
+    const available = h - this.safeArea.top - this.safeArea.bottom;
+    return h > w ? Math.min(1.72, w / 390, available / 700) : Math.min(1.36, available / 675, w / 950);
+  }
+
+  private stageTap: { id: number; x: number; y: number; onSnake: boolean } | null = null;
+  private stageTop = 0;
+  private stageBottom = 0;
+
+  titleStage(engine: GameEngine, save: GameSaveV2) {
+    if (engine.phase !== 'title') return;
+    const { viewWidth: w, viewHeight: h, serpent } = engine;
+    const s = this.titleScale(w, h);
+    const resume = save.activeRun && !this.titlePrepMode;
+    this.stageTop = this.safeArea.top + 151 * s;
+    this.stageBottom = h - this.safeArea.bottom - (resume ? 256 : 291 +
+      (save.activeRun ? 38 : 0) + (engine.armory.selectedStartDistrict >= 7 ? 35 : 0)) * s;
+    const tail = serpent.getTailNodes()[2];
+    const span = serpent.headX - tail.x + 106;
+    const scale = Math.min(2.45, (w - this.safeArea.left - this.safeArea.right - 80 * s) / span,
+      Math.max(0.45, (this.stageBottom - this.stageTop) / 240));
+    const cx = (serpent.headX + tail.x) / 2 + 18;
+    const cy = (this.stageTop + this.stageBottom) / 2;
+    return { scale, x: engine.cameraX + 22 * s - cx * scale,
+      y: engine.cameraY + cy - h / 2 - WORLD_HEIGHT / 2 * scale };
+  }
+
+  beginStage(engine: GameEngine, save: GameSaveV2, id: number, x: number, y: number, px: number, py: number): boolean {
+    const stage = this.titleStage(engine, save);
+    if (!stage || this.stageTap || y < this.stageTop || y > this.stageBottom || this.hitTest(x, y)) return false;
+    const world = engine.screenToWorld(x, y);
+    const sx = (world.x - stage.x) / stage.scale, sy = (world.y - stage.y) / stage.scale;
+    const sp = engine.serpent;
+    const onSnake = Math.hypot(sx - sp.headX, sy - sp.headY) <= sp.headRadius * 2.2
+      || [...sp.segments, ...sp.getTailNodes()].some(n => Math.hypot(sx - n.x, sy - n.y) <= n.radius * 2.2);
+    this.stageTap = { id, x: px, y: py, onSnake };
+    return true;
+  }
+
+  endStage(id?: number, x?: number, y?: number): UiActionId | null {
+    const tap = this.stageTap;
+    if (!tap || (id != null && tap.id !== id)) return null;
+    this.stageTap = null;
+    if (x == null || y == null) return null;
+    const dx = x - tap.x, dy = y - tap.y;
+    if (Math.abs(dx) >= 36 && Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'armory:serpent_step:1' : 'armory:serpent_step:-1';
+    return tap.onSnake && Math.hypot(dx, dy) < 16 ? 'open_armory' : null;
+  }
+
+  drawConsoleKey(id: UiActionId | null, title: string, sub: string, tone: 'gold' | 'purple' | 'steel' | 'red' | 'armed',
+    x: number, y: number, w: number, h: number, s: number, time: number, large = false): void {
+    const ctx = this.ctx;
+    const colors = {
+      gold: ['#ffdf70', '#f39816', '#91410c', '#fff5be'],
+      purple: ['#9562ec', '#5231ad', '#30166b', '#c2fff6'],
+      steel: ['#44668d', '#203551', '#101a33', '#98c5ef'],
+      red: ['#89394a', '#4c1e32', '#290f21', '#ed9198'],
+      armed: [Math.sin(time * 10) > 0 ? '#ff455a' : '#e52e42', '#b30726', '#700e27', '#ffe1cb'],
+    }[tone];
+    const depth = 5 * s;
+    ctx.save();
+    if (!id) ctx.globalAlpha = 0.58;
+    this.drawModernButton(x, y, w, h - depth, Math.min(13 * s, w / 6), depth,
+      colors[0], colors[1], colors[2], colors[3], tone === 'gold' ? (time * 0.36) % 2 : -1);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = tone === 'gold' ? '#3e2308' : '#fff';
+    ctx.font = `900 ${Math.round((large ? 16 : 13) * s)}px system-ui, sans-serif`;
+    ctx.fillText(title, x + w / 2, y + (h - depth) * (sub ? 0.35 : 0.5), w - 10 * s);
+    if (sub) {
+      ctx.fillStyle = tone === 'gold' ? '#593107' : tone === 'purple' ? '#a7fff4' : '#e3ecff';
+      ctx.font = `800 ${Math.round((large ? 13 : 11.5) * s)}px system-ui, sans-serif`;
+      ctx.fillText(sub, x + w / 2, y + (h - depth) * 0.71, w - 10 * s);
+    }
+    ctx.restore();
+    if (id) this.hitRects.push({ id, x, y, w, h });
+  }
+
+  drawUnlock(engine: GameEngine, skin: ThemeId | null, x: number, y: number, w: number, h: number, s: number): void {
+    const id = skin ?? engine.displayTheme;
+    const profile = skin ? SERPENTS[id] : THEME_PROFILES[id];
+    const progress = (skin ? engine.serpentAdProgress : engine.themeAdProgress)[id];
+    const gap = 9 * s;
+    const bw = this.adsAvailable ? (w - gap) / 2 : w;
+    if (this.adsAvailable) this.drawConsoleKey(skin ? `armory:ad_unlock_skin:${id}` : `ad_unlock_theme:${id}`,
+      '▶ 看广告解锁', `已完成 ${progress}/${profile.unlockAdsRequired}`, 'purple', x, y, bw, h, s, engine.elapsedSec, true);
+    this.drawConsoleKey(skin ? `armory:coin_unlock_skin:${id}` : `coin_unlock_theme:${id}`,
+      `${profile.unlockCoins.toLocaleString('en-US')} 金币`, '立即解锁', 'gold', x + w - bw, y, bw, h, s, engine.elapsedSec, true);
+  }
+
+  private drawOffer(engine: GameEngine, save: GameSaveV2, w: number, h: number, expand: boolean): void {
+    this.drawBackdrop(w, h);
+    const ctx = this.ctx, s = this.titleScale(w, h);
+    const mw = Math.min(w - 32 * s, 382 * s), mh = (expand ? 232 : 200) * s;
+    const x = (w - mw) / 2, y = (h - mh) / 2;
+    const left = x + 14 * s, bw = mw - 28 * s, half = (bw - 10 * s) / 2;
+    ctx.save();
+    this.drawMattePill(x, y, mw, mh, 18 * s, '#101e35', '#5a91bd');
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffdd89';
+    ctx.font = `900 ${18 * s}px system-ui, sans-serif`;
+    ctx.fillText(expand ? '扩编至 15 节' : '先锋增援仅对新开一局生效', w / 2, y + 38 * s);
+    ctx.fillStyle = '#d5e9ff';
+    ctx.font = `700 ${13 * s}px system-ui, sans-serif`;
+    ctx.fillText(expand ? `当前上限 ${engine.armory.state.unlockedSlots} 节  ·  持有 ${save.coins.toLocaleString('en-US')} 金币`
+      : `不会作用于当前保留的第 ${save.activeRun?.district} 区战局`, w / 2, y + 70 * s, bw);
+    const by = y + 94 * s, t = engine.elapsedSec;
+    if (expand) {
+      if (this.adsAvailable) this.drawConsoleKey('armory:ad_expand', '▶ 看广告免费扩编', `已完成 ${engine.armory.state.expandAdProgress ?? 0}/${EXPAND_AD_LIMIT}`,
+        'purple', left, by, half, 62 * s, s, t);
+      this.drawConsoleKey('armory:coin_expand', `${engine.armory.nextExpandPackCost.toLocaleString('en-US')} 金币`, '立即扩编', 'gold',
+        this.adsAvailable ? left + bw - half : left, by, this.adsAvailable ? half : bw, 62 * s, s, t, true);
+    } else this.drawConsoleKey('armory:confirm_vanguard', '确认看广告领取', '', 'purple', left, by, half, 58 * s, s, t, true);
+    this.drawConsoleKey('close_modal', '取消', '', 'steel', expand ? left : left + bw - half, expand ? by + 74 * s : by,
+      expand ? bw : half, (expand ? 44 : 58) * s, s, t, true);
+    ctx.restore();
+  }
+
   private drawModernButton(
     x: number, y: number, w: number, h: number, r: number, depth: number,
     topCol: string, botCol: string, lipCol: string, topRimCol: string,
@@ -781,8 +908,8 @@ export class CanvasUiRenderer {
     const leftSafe = this.safeArea.left;
     const rightSafe = this.safeArea.right;
     const nowSec = engine.elapsedSec;
-    // Normalize portrait logical units (e.g. 640x1385 mapped onto 390x844 CSS) so mobile CSS typography & touch targets hit exact mainstream specs!
-    const s = portrait ? Math.max(1, Math.min(1.72, w / 390)) : 1;
+    const s = this.titleScale(w, h);
+    this.titleStage(engine, save);
 
     // ==================== 0. ATMOSPHERIC STAGE FRAMING ====================
     const grad = ctx.createLinearGradient(0, 0, 0, h);
@@ -799,33 +926,18 @@ export class CanvasUiRenderer {
     const barY = Math.max(10 * s, topSafe + 8 * s);
     const pillH = Math.round(34 * s);
     const ageX = Math.round(12 * s) + leftSafe;
-    const ageW = pillH;
-
-    // Clean 8+ compliance square badge (clickable -> opens age-rating & privacy compliance notice directly!)
-    this.drawMattePill(ageX, barY, ageW, pillH, Math.round(10 * s), 'rgba(16, 46, 32, 0.92)', 'rgba(74, 222, 128, 0.50)');
-    this.hitRects.push({ id: 'open_privacy', x: ageX - 6 * s, y: barY - 6 * s, w: ageW + 12 * s, h: pillH + 12 * s });
     ctx.save();
-    ctx.fillStyle = '#4ade80';
-    ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.fillText('8+', ageX + ageW / 2, barY + pillH * 0.65);
-
     const setSize = pillH;
     const setX = w - setSize - Math.max(Math.round(12 * s), rightSafe);
     const coinText = this.formatCompactNum(save.coins);
     ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
     const coinW = Math.min(100 * s, Math.max(74 * s, ctx.measureText(coinText).width + 34 * s));
     const coinX = setX - coinW - 7 * s;
-    const honX = coinX - setSize - 8 * s;
-    const recX = ageX + ageW + Math.round(8 * s);
-    const showTrophy = honX - recX >= 199 * s;
-    const bountyW = 76 * s;
-    const bountyX = (showTrophy ? honX : coinX) - bountyW - 9 * s;
-
+    const recX = ageX;
     // Clean Record capsule (clickable -> opens cross-platform Honors / Leaderboard & Achievements!)
-    const recText = `第${save.bestDistrict}区 · ${this.formatCompactNum(save.bestScore)}`;
+    const recText = `最高战绩  第${save.bestDistrict}区 · ${this.formatCompactNum(save.bestScore)}分`;
     ctx.font = `800 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
-    const recW = Math.min(bountyX - recX - 8 * s, portrait ? w * 0.37 : 210, ctx.measureText(recText).width + Math.round(30 * s));
+    const recW = Math.min(coinX - recX - 8 * s, 230 * s, ctx.measureText(recText).width + Math.round(30 * s));
     this.drawMattePill(recX, barY, recW, pillH, pillH / 2, 'rgba(13, 22, 38, 0.88)', 'rgba(148, 163, 184, 0.28)');
     this.hitRects.push({ id: 'open_honors', x: recX - 2 * s, y: barY - 4 * s, w: recW + 4 * s, h: pillH + 8 * s });
     const dSz = 4.2 * s;
@@ -863,23 +975,6 @@ export class CanvasUiRenderer {
     ctx.fillText(coinText, coinX + 26 * s, barY + pillH * 0.66, coinW - 32 * s);
     this.hitRects.push({ id: 'open_upgrades', x: coinX, y: barY - 4 * s, w: coinW, h: pillH + 8 * s });
 
-    const bounties = dailyBounties(save);
-    this.drawMattePill(bountyX, barY, bountyW, pillH, 10 * s, '#103741', '#45d4cb');
-    ctx.fillStyle = '#abfff4';
-    ctx.textAlign = 'center';
-    ctx.fillText('每日悬赏', bountyX + bountyW / 2, barY + pillH * 0.65);
-    this.hitRects.push({ id: 'open_bounties', x: bountyX, y: barY - 4 * s, w: bountyW, h: pillH + 8 * s });
-    if (BOUNTIES.some((_, i) => canClaim(bounties, i))) {
-      ctx.fillStyle = '#ff424e';
-      ctx.strokeStyle = '#ffe17d';
-      ctx.lineWidth = 1.6 * s;
-      ctx.beginPath(); ctx.arc(bountyX + bountyW - 3 * s, barY + 3 * s, 5 * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    }
-    if (showTrophy) {
-      this.drawMattePill(honX, barY, setSize, pillH, Math.round(10 * s), 'rgba(36, 26, 8, 0.92)', 'rgba(250, 204, 21, 0.58)');
-      this.drawTrophyIcon(honX + setSize / 2, barY + pillH / 2, 9.5 * s, '#facc15');
-      this.hitRects.push({ id: 'open_honors', x: honX - 4 * s, y: barY - 6 * s, w: setSize + 8 * s, h: pillH + 12 * s });
-    }
     ctx.restore();
 
     // ==================== 2. CLEAN BALANCED HERO TITLE LOGO ====================
@@ -945,14 +1040,52 @@ export class CanvasUiRenderer {
     ctx.beginPath(); ctx.arc(ribX + ribW - 10 * s, ribY + ribH / 2, 2.2 * s, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
 
+    const badgeY = logoCenterY - 20 * s;
+    const badgeW = 30 * s;
+    this.drawMattePill(ageX, badgeY, badgeW, badgeW, 9 * s, '#102e20', '#41895d');
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#79eca4';
+    ctx.font = `900 ${13 * s}px system-ui, sans-serif`;
+    ctx.fillText('8+', ageX + badgeW / 2, badgeY + badgeW * 0.66);
+    this.hitRects.push({ id: 'open_privacy', x: ageX - 4 * s, y: badgeY - 4 * s, w: badgeW + 8 * s, h: badgeW + 8 * s });
+
+    const bounties = dailyBounties(save);
+    const bx = leftSafe + 7 * s, bw = 52 * s, bh = 52 * s;
+    for (const honor of [false, true]) {
+      const by = this.stageTop + (honor ? 61 : 3) * s;
+      const color = honor ? '#ffd375' : '#64ede1';
+      const cx = bx + bw / 2;
+      this.drawMattePill(bx, by, bw, bh, 12 * s, honor ? 'rgba(38,27,15,.88)' : 'rgba(7,33,44,.9)', color + 'bb');
+      if (honor) this.drawTrophyIcon(cx, by + 17 * s, 10 * s, color);
+      else {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2 * s;
+        for (const r of [4, 9]) {
+          ctx.beginPath(); ctx.arc(cx, by + 17 * s, r * s, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.beginPath(); ctx.moveTo(cx, by + 17 * s); ctx.lineTo(cx + 10 * s, by + 7 * s); ctx.stroke();
+      }
+      ctx.fillStyle = color;
+      ctx.font = `900 ${10.8 * s}px system-ui, sans-serif`;
+      ctx.fillText(honor ? '荣誉殿堂' : '每日悬赏', cx, by + 43 * s, bw - 5 * s);
+      this.hitRects.push({ id: honor ? 'open_honors' : 'open_bounties', x: bx, y: by, w: bw, h: bh });
+      if (!honor && BOUNTIES.some((_, i) => canClaim(bounties, i))) {
+        ctx.fillStyle = '#ff3548';
+        ctx.strokeStyle = '#ffda83';
+        ctx.beginPath(); ctx.arc(bx + bw - 3 * s, by + 3 * s, 5 * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+    }
+    ctx.restore();
+
     // ==================== 3. BOTTOM DECK GEOMETRY ====================
     const footerH = Math.round(18 * s);
     const dockH = Math.round((portrait ? 72 : 70) * s);
-    const dockW = portrait ? w : Math.min(620, w - 32);
+    const dockW = portrait ? w : Math.min(620 * s, w - 32);
     const dockX = (w - dockW) / 2;
     const dockY = h - botSafe - footerH - dockH;
 
-    const rowW = portrait ? Math.min(w - Math.round(32 * s) - leftSafe - rightSafe, Math.round(356 * s)) : 450;
+    const rowW = portrait ? Math.min(w - Math.round(32 * s) - leftSafe - rightSafe, Math.round(356 * s)) : 450 * s;
     const rowX = (w - rowW) / 2;
     const ctaH = Math.round((portrait ? 54 : 54) * s);
     const ctaDepth = Math.round(5 * s);
@@ -983,10 +1116,13 @@ export class CanvasUiRenderer {
     const activeSector = engine.armory.selectedStartDistrict;
     const sm = sectorMeta[activeSector];
     const isHighDiff = activeSector >= 7;
-    const themeProfile = THEME_PROFILES[engine.themeId];
+    const themeProfile = THEME_PROFILES[engine.displayTheme];
     const biomeName = themeProfile.name.slice(0, 4);
-    const themeAccent = engine.themeId === 'cyber' ? '#38bdf8' : engine.themeId === 'alien' ? '#4ade80' : '#fb923c';
-    const canStepTheme = engine.unlockedThemes.length > 1;
+    const themeAccent = engine.displayTheme === 'cyber' ? '#38bdf8' : engine.displayTheme === 'alien' ? '#4ade80' : '#fb923c';
+    const mapLocked = !engine.unlockedThemes.includes(engine.displayTheme);
+    const skinLocked = !engine.isSerpentUnlocked(engine.displaySerpent);
+    const lockInfo = (profile: { unlockCoins: number; unlockAdsRequired: number }, n: number) =>
+      (this.adsAvailable ? `广告 ${n}/${profile.unlockAdsRequired} 或 ` : '') + `${profile.unlockCoins.toLocaleString('en-US')} 金币`;
     const activeRun = save.activeRun;
     if (!activeRun && this.titlePrepMode) this.titlePrepMode = false;
     const inResumeMode = Boolean(activeRun) && !this.titlePrepMode;
@@ -1202,7 +1338,7 @@ export class CanvasUiRenderer {
       const mArrowHitW = Math.max(46, Math.round(42 * s));
       const mArrowHitPadY = Math.max(6, Math.round((46 - ctrlH) / 2));
       for (const [dir, cx] of [[-1, mapX + Math.round(15 * s)], [1, mapX + mapW - Math.round(15 * s)]] as const) {
-        ctx.strokeStyle = canStepTheme ? '#e2e8f0' : '#475569';
+        ctx.strokeStyle = '#e2e8f0';
         ctx.lineWidth = 2.1 * s;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
@@ -1213,7 +1349,7 @@ export class CanvasUiRenderer {
         ctx.lineTo(cx + dir * -2.2 * s, cy + 4.5 * s);
         ctx.stroke();
       }
-      const mapLabel = themeProfile.name;
+      const mapLabel = (mapLocked ? '🔒 ' : '') + themeProfile.name;
       ctx.font = `900 ${Math.round((portrait ? 12 : 12.8) * s)}px system-ui, sans-serif`;
       const mapLabelW = Math.min(mapW - mStepW * 2 - 22 * s, ctx.measureText(mapLabel).width);
       const swSz = Math.round(9 * s);
@@ -1223,14 +1359,22 @@ export class CanvasUiRenderer {
       this.fillRounded(mapStart, ctrlY + (ctrlH - swSz) / 2, swSz, swSz, 3 * s);
       ctx.textAlign = 'left';
       ctx.fillStyle = '#f8fafc';
-      ctx.fillText(mapLabel, mapStart + swSz + Math.round(7 * s), ctrlY + ctrlH * 0.65, mapW - mStepW * 2 - 22 * s);
+      ctx.fillText(mapLabel, mapStart + swSz + Math.round(7 * s), ctrlY + ctrlH * (mapLocked ? 0.41 : 0.65), mapW - mStepW * 2 - 22 * s);
       ctx.restore();
 
+      if (mapLocked) {
+        ctx.save();
+        ctx.fillStyle = '#ffdc8a';
+        ctx.textAlign = 'center';
+        ctx.font = `800 ${10.5 * s}px system-ui, sans-serif`;
+        ctx.fillText(lockInfo(themeProfile, engine.themeAdProgress[engine.displayTheme]), mapX + mapW / 2, ctrlY + ctrlH * 0.86, mapW - 70 * s);
+        ctx.restore();
+      }
       this.hitRects.push({ id: 'theme_step:-1', x: mapX - 4, y: ctrlY - mArrowHitPadY, w: mArrowHitW, h: ctrlH + mArrowHitPadY * 2 });
       this.hitRects.push({ id: 'theme_step:1', x: mapX + mapW - mArrowHitW + 4, y: ctrlY - mArrowHitPadY, w: mArrowHitW, h: ctrlH + mArrowHitPadY * 2 });
       const centerOpenW = Math.max(0, mapW - mArrowHitW * 2);
       if (centerOpenW > 12) {
-        this.hitRects.push({ id: 'open_themes', x: mapX + mArrowHitW, y: ctrlY - 3 * s, w: centerOpenW, h: ctrlH + 6 * s });
+        this.hitRects.push({ id: mapLocked ? 'armory:exit_preview' : 'open_themes', x: mapX + mArrowHitW, y: ctrlY - 3 * s, w: centerOpenW, h: ctrlH + 6 * s });
       }
 
       // 4C. Right Pill: Compact Subordinate Difficulty Picker (`● 简单 ▾` / `⚠ 困难 ▾` — opens modal, zero blind misclick!)
@@ -1241,14 +1385,14 @@ export class CanvasUiRenderer {
         isHighDiff ? sm.accent : sm.accent + '55',
       );
       const diffIcon = activeSector >= 10 ? '☠' : activeSector >= 7 ? '⚠' : '●';
-      const diffTxt = `${diffIcon} ${sm.short} ▾`;
+      const diffTxt = mapLocked ? (this.adsAvailable ? '▶ 广告试玩' : '免费试玩') : `${diffIcon} ${sm.short} ▾`;
       ctx.font = `900 ${Math.round((portrait ? 11.8 : 12.2) * s)}px system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillStyle = isHighDiff ? sm.accent : '#e2e8f0';
       ctx.fillText(diffTxt, diffX + diffW / 2, ctrlY + ctrlH * 0.65, diffW - 10 * s);
       ctx.restore();
 
-      this.hitRects.push({ id: 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
+      this.hitRects.push({ id: mapLocked ? `trial_theme:${engine.displayTheme}` : 'open_difficulty', x: diffX - 2 * s, y: ctrlY - 3 * s, w: diffW + 4 * s, h: ctrlH + 6 * s });
 
       // ==================== 5. PROMINENT HERO MONSTER SELECTOR CARD (LOWER COMMAND DECK) ====================
       const serpentBadge = {
@@ -1276,7 +1420,7 @@ export class CanvasUiRenderer {
             { col: '#38bdf8', label: '棘刺孢盾' },
           ],
         },
-      }[engine.activeSerpent];
+      }[engine.displaySerpent];
 
       ctx.save();
       this.drawMattePill(serpX, serpY, serpW, serpH, Math.round(16 * s), 'rgba(13, 22, 40, 0.95)', serpentBadge.accent + '88');
@@ -1328,7 +1472,7 @@ export class CanvasUiRenderer {
       ctx.lineWidth = Math.max(1.2, s);
       this.strokeRounded(headCx - headBoxSz / 2, headCy - headBoxSz / 2, headBoxSz, headBoxSz, Math.round(11 * s));
 
-      const activeHeadSp = spriteRegistry.get(`hd_head_${engine.activeSerpent}`);
+      const activeHeadSp = spriteRegistry.get(`hd_head_${engine.displaySerpent}`);
       if (activeHeadSp) {
         ctx.save();
         ctx.translate(headCx, headCy);
@@ -1343,7 +1487,7 @@ export class CanvasUiRenderer {
       const txtMaxW = Math.max(80, innerRight - txtLeft);
 
       // Row 1: Serpent Name + Role Badge
-      const sName = SERPENTS[engine.activeSerpent].name;
+      const sName = (skinLocked ? '🔒 ' : '') + SERPENTS[engine.displaySerpent].name;
       const nameFontPx = Math.round((portrait ? 16 : 17.5) * s);
       const roleFontPx = Math.round(10.5 * s);
       ctx.textAlign = 'left';
@@ -1371,7 +1515,12 @@ export class CanvasUiRenderer {
       ctx.font = `700 ${tagFontPx}px system-ui, sans-serif`;
       let curTx = txtLeft;
       const dotY = serpY + serpH * 0.69;
-      for (const tag of serpentBadge.tags) {
+      if (skinLocked) {
+        ctx.fillStyle = '#ffe09a';
+        ctx.textAlign = 'left';
+        ctx.font = `800 ${12 * s}px system-ui, sans-serif`;
+        ctx.fillText(lockInfo(SERPENTS[engine.displaySerpent], engine.serpentAdProgress[engine.displaySerpent]), txtLeft, dotY, txtMaxW);
+      } else for (const tag of serpentBadge.tags) {
         const tw = ctx.measureText(tag.label).width;
         if (curTx + tw + 10 * s > innerRight + 4) break;
         ctx.fillStyle = tag.col;
@@ -1394,7 +1543,7 @@ export class CanvasUiRenderer {
       const segY = serpY + serpH - Math.round(7.5 * s);
       serpentOrder.forEach((id, idx) => {
         const sx = segStartX + idx * (segW + segGap);
-        ctx.fillStyle = engine.activeSerpent === id ? serpentBadge.accent : 'rgba(148, 163, 184, 0.34)';
+        ctx.fillStyle = engine.displaySerpent === id ? serpentBadge.accent : 'rgba(148, 163, 184, 0.34)';
         this.fillRounded(sx, segY, segW, segH, segH / 2);
       });
       ctx.restore();
@@ -1402,63 +1551,77 @@ export class CanvasUiRenderer {
       const stepHitW = stepBtn + stepPad + Math.round(14 * s);
       this.hitRects.push({ id: 'armory:serpent_step:-1', x: serpX, y: serpY, w: stepHitW, h: serpH });
       this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + serpW - stepHitW, y: serpY, w: stepHitW, h: serpH });
-      this.hitRects.push({ id: 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
+      this.hitRects.push({ id: skinLocked ? 'armory:exit_preview' : 'armory:serpent_step:1', x: serpX + stepHitW, y: serpY, w: serpW - stepHitW * 2, h: serpH });
 
       // ==================== 6. CLEAN MODERN PRIMARY CTA ROW (PLAY + OPTIONAL VANGUARD) ====================
-      const ready = hasVanguardReady(save);
-      const showVanguard = this.adsAvailable || ready;
-      const boostW = showVanguard ? (portrait ? Math.round(rowW * 0.38) : 158) : 0;
-      const rowGap = showVanguard ? Math.round(10 * s) : 0;
-      const playW = rowW - boostW - rowGap;
-
-      const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
-      const playCx = rowX + playW / 2;
-      const playCy = ctaY + ctaH / 2;
-      const sheenPhase = (nowSec * 0.38) % 2.1;
-      ctx.save();
-      ctx.translate(playCx, playCy);
-      ctx.scale(breathe, breathe);
-      const ctaTop = activeSector >= 10 ? '#f43f5e' : activeSector >= 7 ? '#a855f7' : '#fbbf24';
-      const ctaBot = activeSector >= 10 ? '#be123c' : activeSector >= 7 ? '#7e22ce' : '#ea580c';
-      const ctaLip = activeSector >= 10 ? '#881337' : activeSector >= 7 ? '#581c87' : '#9a3412';
-      const ctaRim = activeSector >= 10 ? 'rgba(254, 205, 211, 0.80)' : activeSector >= 7 ? 'rgba(243, 232, 255, 0.80)' : 'rgba(254, 240, 138, 0.78)';
-      this.drawModernButton(
-        -playW / 2, -ctaH / 2, playW, ctaH, Math.round(14 * s), ctaDepth,
-        ctaTop, ctaBot, ctaLip, ctaRim,
-        sheenPhase,
-      );
-      ctx.textAlign = 'center';
-      const ctaText = activeSector >= 10 ? '☠  挑战地狱' : activeSector >= 7 ? '⚠  挑战困难' : '▶  开始作战';
-      ctx.font = `900 ${Math.round(21.5 * s)}px system-ui, sans-serif`;
-      ctx.strokeStyle = ctaLip;
-      ctx.lineWidth = 3.8 * s;
-      ctx.lineJoin = 'round';
-      ctx.strokeText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
-      ctx.restore();
-      this.hitRects.push({ id: 'start', x: rowX, y: ctaY, w: playW, h: ctaH + ctaDepth });
-
-      if (showVanguard) {
-        const boostX = rowX + playW + rowGap;
-        this.drawModernButton(
-          boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
-          ready ? '#10b981' : '#7c3aed',
-          ready ? '#047857' : '#5b21b6',
-          ready ? '#064e3b' : '#3b0764',
-          ready ? '#fde68a' : 'rgba(221, 214, 254, 0.62)',
-          ready ? sheenPhase : -1,
-        );
+      if (mapLocked || skinLocked) {
+        this.drawUnlock(engine, skinLocked ? engine.displaySerpent : null, rowX, ctaY, rowW, ctaH + ctaDepth, s);
+        const backW = 98 * s, backH = 32 * s;
+        const backX = w - rightSafe - backW - 10 * s, backY = this.stageTop;
+        this.drawMattePill(backX, backY, backW, backH, 11 * s, '#12243c', '#6799be');
         ctx.save();
+        ctx.fillStyle = '#d0efff';
         ctx.textAlign = 'center';
-        ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(ready ? '✓ 先锋增援已就绪' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
-        ctx.font = `800 ${Math.round(11 * s)}px system-ui, sans-serif`;
-        ctx.fillStyle = ready ? '#fef08a' : '#fde047';
-        ctx.fillText(ready ? '下局生效 · 2★2+过载+20%金' : '看广告 · 2★2+过载+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 10 * s);
+        ctx.font = `800 ${12 * s}px system-ui, sans-serif`;
+        ctx.fillText('× 退出预览', backX + backW / 2, backY + backH * 0.65);
         ctx.restore();
-        this.hitRects.push({ id: 'armory:vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
+        this.hitRects.push({ id: 'armory:exit_preview', x: backX, y: backY, w: backW, h: backH });
+      } else {
+        const ready = hasVanguardReady(save);
+        const showVanguard = this.adsAvailable || ready;
+        const boostW = showVanguard ? (portrait ? Math.round(rowW * 0.38) : 158 * s) : 0;
+        const rowGap = showVanguard ? Math.round(10 * s) : 0;
+        const playW = rowW - boostW - rowGap;
+
+        const breathe = 1 + 0.011 * Math.sin(nowSec * 3.0);
+        const playCx = rowX + playW / 2;
+        const playCy = ctaY + ctaH / 2;
+        const sheenPhase = (nowSec * 0.38) % 2.1;
+        ctx.save();
+        ctx.translate(playCx, playCy);
+        ctx.scale(breathe, breathe);
+        const ctaTop = activeSector >= 10 ? '#f43f5e' : activeSector >= 7 ? '#a855f7' : '#fbbf24';
+        const ctaBot = activeSector >= 10 ? '#be123c' : activeSector >= 7 ? '#7e22ce' : '#ea580c';
+        const ctaLip = activeSector >= 10 ? '#881337' : activeSector >= 7 ? '#581c87' : '#9a3412';
+        const ctaRim = activeSector >= 10 ? 'rgba(254, 205, 211, 0.80)' : activeSector >= 7 ? 'rgba(243, 232, 255, 0.80)' : 'rgba(254, 240, 138, 0.78)';
+        this.drawModernButton(
+          -playW / 2, -ctaH / 2, playW, ctaH, Math.round(14 * s), ctaDepth,
+          ctaTop, ctaBot, ctaLip, ctaRim,
+          sheenPhase,
+        );
+        ctx.textAlign = 'center';
+        const ctaText = activeSector >= 10 ? '☠  挑战地狱' : activeSector >= 7 ? '⚠  挑战困难' : '▶  开始作战';
+        ctx.font = `900 ${Math.round(21.5 * s)}px system-ui, sans-serif`;
+        ctx.strokeStyle = ctaLip;
+        ctx.lineWidth = 3.8 * s;
+        ctx.lineJoin = 'round';
+        ctx.strokeText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(ctaText, 0, Math.round(8 * s), playW - 20 * s);
+        ctx.restore();
+        this.hitRects.push({ id: 'start', x: rowX, y: ctaY, w: playW, h: ctaH + ctaDepth });
+
+        if (showVanguard) {
+          const boostX = rowX + playW + rowGap;
+          this.drawModernButton(
+            boostX, ctaY, boostW, ctaH, Math.round(14 * s), ctaDepth,
+            ready ? '#10b981' : '#7c3aed',
+            ready ? '#047857' : '#5b21b6',
+            ready ? '#064e3b' : '#3b0764',
+            ready ? '#fde68a' : 'rgba(221, 214, 254, 0.62)',
+            ready ? sheenPhase : -1,
+          );
+          ctx.save();
+          ctx.textAlign = 'center';
+          ctx.font = `900 ${Math.round(13 * s)}px system-ui, sans-serif`;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(ready ? '✓ 先锋增援已就绪' : '▶ 先锋增援', boostX + boostW / 2, ctaY + ctaH * 0.44, boostW - 10 * s);
+          ctx.font = `800 ${Math.round(10.5 * s)}px system-ui, sans-serif`;
+          ctx.fillStyle = ready ? '#fef08a' : '#fde047';
+          ctx.fillText(ready ? '下局生效 · 2★2+过载+20%金' : '看广告 · 2★2+过载+20%金', boostX + boostW / 2, ctaY + ctaH * 0.76, boostW - 16 * s);
+          ctx.restore();
+          this.hitRects.push({ id: 'armory:vanguard', x: boostX, y: ctaY, w: boostW, h: ctaH + ctaDepth });
+        }
       }
     }
 
@@ -4834,7 +4997,7 @@ export class CanvasUiRenderer {
       : modal !== 'none'
         ? Math.round(h * 0.34 - cardH / 2)
         : phase === 'title'
-          ? Math.round(h * 0.46 - cardH / 2)
+          ? Math.round(Math.max(this.safeArea.top, Math.min(this.stageTop + 10 * s, (this.stageTop + this.stageBottom) / 2 - 125 * s) - cardH / 2))
           : Math.round(h * (hasStrategicBanner ? 0.48 : 0.24) - cardH / 2);
 
     // Bold drop shadow + glowing outer ring so it jumps straight off any busy background!

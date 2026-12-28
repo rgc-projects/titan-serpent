@@ -54,7 +54,8 @@ export class SerpentRenderer {
   render(engine: GameEngine, nowSec: number): void {
     const serpent = engine.serpent;
     this.bounds = engine.visibleWorldRect;
-    const themeId = this.skin = engine.activeSerpent;
+    if (engine.phase === 'title') this.bounds.left = -Infinity;
+    const themeId = this.skin = engine.displaySerpent;
     const theme = getThemeProfile(themeId);
     const segs = serpent.segments;
     this.breakAnim.update(engine, nowSec);

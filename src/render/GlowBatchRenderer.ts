@@ -263,7 +263,7 @@ export class GlowBatchRenderer {
     this.brightness = visuals.dense ? 0.46 : engine.phase === 'title' ? 0.7 : 1;
     // Head opening-jaw furnace glow & staggered volumetric flame bloom (never washes out the head face!)
     const sp = engine.serpent;
-    const theme = engine.activeSerpent;
+    const theme = engine.displaySerpent;
     const breathTint: Tint = theme === 'cyber' ? 'blue' : theme === 'alien' ? 'green' : 'orange';
     if (sp.headBreathCharge > 0 || sp.headBreathActive > 0) {
       const mx = sp.headX + Math.cos(sp.headAngle) * (sp.headRadius * 1.18);

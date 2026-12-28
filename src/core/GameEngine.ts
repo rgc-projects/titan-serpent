@@ -52,7 +52,6 @@ import type {
 } from './types';
 import { WORLD_HEIGHT, WORLD_WIDTH } from './types';
 
-const SHOWCASE: CoreColor[] = ['shield', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'red', 'orange', 'blue'];
 export interface RunOptions {
   startDistrict?: StartSector;
   difficultyTier?: DifficultyTierId;
@@ -80,6 +79,35 @@ export class GameEngine {
   }
   themeId: ThemeId = 'industrial';
   trialThemeId: ThemeId | null = null;
+  private trialReturnTheme: ThemeId | null = null;
+  private preview: { kind: 'skin' | 'theme'; id: ThemeId } | null = null;
+
+  get displaySerpent(): ThemeId {
+    return this.phase === 'title' && this.preview?.kind === 'skin' ? this.preview.id : this.activeSerpent;
+  }
+
+  get displayTheme(): ThemeId {
+    return this.phase === 'title' && this.preview?.kind === 'theme' ? this.preview.id : this.trialThemeId ?? this.themeId;
+  }
+
+  previewTitle(kind?: 'skin' | 'theme', id?: ThemeId): void {
+    if (this.phase !== 'title') return;
+    const prior = this.displayTheme;
+    this.preview = kind && id ? { kind, id } : null;
+    if (prior !== this.displayTheme) this.combat.reset(1, {}, 1337, this.displayTheme);
+    this.refreshTitleFormation();
+  }
+
+  refreshTitleFormation(): void {
+    if (this.phase !== 'title') return;
+    this.serpent.reset(normalizeArmory(this.armory.state).slots);
+    for (const seg of this.serpent.segments) {
+      if (seg.color === 'shield') activateDome(seg, this.displaySerpent);
+    }
+    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
+    this.updateTitle(0);
+  }
+
   unlockedThemes: ThemeId[] = ['industrial'];
   themeAdProgress: Record<ThemeId, number> = { industrial: 0, cyber: 0, alien: 0 };
   unlockedSerpents: SerpentId[] = ['industrial'];
@@ -191,6 +219,7 @@ export class GameEngine {
   setActiveSerpent(id: SerpentId): boolean {
     if (!this.isSerpentUnlocked(id)) return false;
     this.activeSerpent = id;
+    this.previewTitle();
     return true;
   }
 
@@ -216,7 +245,7 @@ export class GameEngine {
     const unlocked = this.serpentAdProgress[id] >= required;
     if (unlocked) {
       if (!this.unlockedSerpents.includes(id)) this.unlockedSerpents.push(id);
-      this.activeSerpent = id;
+      this.setActiveSerpent(id);
     }
     return { progress: this.serpentAdProgress[id], required, unlocked };
   }
@@ -496,11 +525,11 @@ export class GameEngine {
     this.rewardDrops.reset();
     this.screenShake = this.cameraTrauma = this.kickX = this.kickY = 0;
     this.timeScale = 1;
-    this.serpent.reset(SHOWCASE.map(color => ({ color, tier: 2 })));
-    activateDome(this.serpent.segments[0], this.activeSerpent);
-    this.serpent.headCoreHp = this.serpent.headCoreMaxHp;
-    this.combat.reset(1, {}, 1337, this.trialThemeId ?? this.themeId);
-    this.updateTitle(0);
+    this.preview = null;
+    if (this.trialReturnTheme) this.themeId = this.trialReturnTheme;
+    this.trialReturnTheme = this.trialThemeId = null;
+    this.combat.reset(1, {}, 1337, this.themeId);
+    this.refreshTitleFormation();
   }
 
   updateTitle(dt: number): void {
@@ -546,6 +575,8 @@ export class GameEngine {
     this.serpentCollapseTimer = 0;
     this.collapseNextPopAt = 0;
     this.phase = 'playing';
+    this.preview = null;
+    if (this.trialThemeId) this.trialReturnTheme = this.themeId;
     this.themeId = this.trialThemeId ?? this.themeId;
     this.trialThemeId = null;
     this.destruction = 0;
@@ -1040,7 +1071,8 @@ export class GameEngine {
   setActiveTheme(theme: ThemeId): boolean {
     if (!this.unlockedThemes.includes(theme)) return false;
     this.themeId = theme;
-    this.trialThemeId = null;
+    this.preview = this.trialReturnTheme = this.trialThemeId = null;
+    this.refreshTitleFormation();
     if (this.phase === 'title') {
       this.combat.reset(1, {}, 1337, theme);
     }
@@ -1220,6 +1252,7 @@ export class GameEngine {
       if (save.activeRun.doubleCoinsClaimed) this.doubleCoinsClaimed = true;
     }
     this.loadPermanentProgress(save);
+    this.refreshTitleFormation();
     this.refreshWeaponDamage();
     this.tutorialCompleted = this.tutorialCompleted || save.tutorialCompleted === true;
   }
@@ -1244,6 +1277,7 @@ export class GameEngine {
     this.cameraZoomPreset = save.settings.cameraZoomPreset ?? 'standard';
     this.autoZoom = save.settings.autoZoom;
     this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
+    this.preview = this.trialReturnTheme = null;
     this.themeId = save.activeTheme;
     this.trialThemeId = null;
     this.activeSerpent = save.activeSerpent && this.isSerpentUnlocked(save.activeSerpent) ? save.activeSerpent : 'industrial';
@@ -1251,6 +1285,7 @@ export class GameEngine {
     this.tutorialCompleted = save.tutorialCompleted === true;
     if (this.phase === 'title') {
       this.combat.reset(1, {}, 1337, this.themeId);
+      this.refreshTitleFormation();
     }
   }
 
@@ -1322,6 +1357,8 @@ export class GameEngine {
     this.setDifficultyTier(snapshot.difficultyTier);
     const tier = this.difficultyTier;
     this.district = Math.max(1, Math.floor(snapshot.district));
+    this.preview = null;
+    this.trialReturnTheme = this.unlockedThemes.includes(snapshot.themeId) ? null : this.themeId;
     this.themeId = snapshot.themeId;
     this.trialThemeId = null;
     this.activeSerpent = this.isSerpentUnlocked(snapshot.activeSerpent) ? snapshot.activeSerpent : 'industrial';
@@ -1457,7 +1494,7 @@ export class GameEngine {
   applyToSave(save: GameSaveV2, bankRunCoins = false, reason: 'gameover' | 'exit' | 'checkpoint' = 'gameover'): GameSaveV2 {
     save.shieldMigrated = true;
     save.serpentDecoupled = true;
-    save.activeTheme = this.themeId;
+    save.activeTheme = this.trialReturnTheme ?? this.themeId;
     save.activeSerpent = this.activeSerpent;
     save.unlockedThemes = [...this.unlockedThemes];
     save.themeAdProgress = { ...this.themeAdProgress };

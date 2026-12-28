@@ -57,11 +57,11 @@ export class CanvasRenderer {
     this.ctx.setTransform(canvas.width / Math.max(1, logicalWidth), 0, 0, canvas.height / Math.max(1, logicalHeight), 0, 0);
   }
 
-  render(engine: GameEngine, nowSec: number): void {
+  render(engine: GameEngine, nowSec: number, stage?: { x: number; y: number; scale: number }): void {
     const ctx = this.ctx;
     const w = engine.viewWidth;
     const h = engine.viewHeight;
-    const themeId = engine.trialThemeId ?? engine.themeId;
+    const themeId = engine.displayTheme;
     const theme = getThemeProfile(themeId);
     const pal = theme.palette;
     this.faction = BIOME_FACTIONS[themeId];
@@ -116,7 +116,7 @@ export class CanvasRenderer {
     }
 
     this.vfxRenderer.renderWreckage(engine, camLeft, camRight, camTop, camBottom);
-    this.serpentRenderer.render(engine, nowSec);
+    if (!stage) this.serpentRenderer.render(engine, nowSec);
 
     this.atmosphere.renderActiveHazards(engine.combat.dangerZones, nowSec);
     this.atmosphere.renderOrbitalBeams(engine.combat.orbitalStrikes, nowSec);
@@ -177,7 +177,14 @@ export class CanvasRenderer {
 
     this.vfxRenderer.renderRituals(engine, nowSec);
 
+    if (stage) {
+      ctx.save();
+      ctx.translate(stage.x, stage.y);
+      ctx.scale(stage.scale, stage.scale);
+      this.serpentRenderer.render(engine, nowSec);
+    }
     this.glow.render(engine, nowSec, visuals);
+    if (stage) ctx.restore();
     // Above-battle tactical orbital reticle boundaries, exact countdowns & live 3-state head defense badge!
     if (engine.combat.orbitalStrikes.length > 0) {
       this.atmosphere.renderOrbitalReticlesOverlay(
