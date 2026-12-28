@@ -1,7 +1,7 @@
 import { activateDome } from './systems/ShieldDomes';
 import { FixedStepAccumulator, SeededRng, TypedEventBus } from '@rgc/game-kit/core';
 import { normalizeArmory, type StartSector } from './data/armory';
-import { bossCoreShower, canDropShield, countAdjacentShieldPairs, poiRewards, primaryCore, shieldLimit, type RewardCore, type ShieldReserver } from './data/coreRewards';
+import { bossCoreShower, canDropShield, countAdjacentShieldPairs, poiRewards, primaryCore, rareCore, shieldLimit, type RewardCore, type ShieldReserver } from './data/coreRewards';
 import { ArmorySystem } from './systems/ArmorySystem';
 import { MAX_AMBIENT_DROPS, RewardDropSystem } from './systems/RewardDropSystem';
 import { getBossTierSpec } from './data/bossTiers';
@@ -22,7 +22,7 @@ import { BURST_PROTECTION, gutsMultiplier, tickTimer } from './data/survival';
 import { getThemeProfile } from './data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from './data/waves';
 import { getWeaponSpec } from './data/weapons';
-import { migrateGameSave, type ActiveRunSnapshot, type GameSaveV2 } from './save';
+import { CAMERA_ZOOMS, type CameraZoomPreset, migrateGameSave, type ActiveRunSnapshot, type GameSaveV2 } from './save';
 import { CombatSystem } from './systems/CombatSystem';
 import { DifficultyDirector } from './systems/DifficultyDirector';
 import { RunEconomy } from './systems/RunEconomy';
@@ -102,6 +102,9 @@ export class GameEngine {
   kickY = 0;
   bossEntrance: BossEntranceState | null = null;
   cameraZoom = 1;
+  cameraZoomPreset: CameraZoomPreset = 'standard';
+  // Unconfigured legacy saves retain the original long-chain camera curve.
+  autoZoom?: boolean;
   cameraX = WORLD_WIDTH * 0.5;
   cameraY = WORLD_HEIGHT * 0.54;
   viewWidth = 1280;
@@ -116,6 +119,8 @@ export class GameEngine {
   runBossesDefeated = 0;
   runMerges = 0;
   runMaxChain = 0;
+  runEndReason: 'defeat' | 'extracted' = 'defeat';
+  private tacticalAirdropSectors = new Set<number>();
   reviveUsed = false;
   private lastRunTopUpCoins = 0;
   doubleCoinsClaimed = false;
@@ -541,6 +546,8 @@ export class GameEngine {
     this.sinceLastDrop = MIN_DROP_COOLDOWN;
     this.recentDropColors = [];
     this.ambientShieldPity = 0;
+    this.runEndReason = 'defeat';
+    this.tacticalAirdropSectors.clear();
     this.reviveUsed = false;
     this.lastRunTopUpCoins = 0;
     this.doubleCoinsClaimed = false;
@@ -577,7 +584,7 @@ export class GameEngine {
     this.combat.difficultyTier = tier;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
-    this.cameraZoom = 1;
+    this.cameraZoom = this.targetZoom;
     this.cameraX = this.serpent.headX;
     this.cameraY = this.serpent.headY;
     this.clampCamera();
@@ -1087,8 +1094,42 @@ export class GameEngine {
     return this.getBestReviveChain().length;
   }
 
+  get canExtract(): boolean {
+    return (this.phase === 'playing' || this.phase === 'paused') && !this.serpentCollapseTimer && this.serpent.headCoreHp > 0;
+  }
+
+  get canTacticalAirdrop(): boolean {
+    return this.phase === 'paused' && this.canExtract
+      && !this.tacticalAirdropSectors.has(Math.floor((this.district - 1) / 3));
+  }
+
+  claimTacticalAirdrop(): boolean {
+    if (!this.canTacticalAirdrop) return false;
+    const sector = Math.floor((this.district - 1) / 3);
+    this.tacticalAirdropSectors.add(sector);
+    this.phase = 'playing';
+    this.rewardDrops.addTactical(rareCore(this.lootRng).color, sector);
+    return true;
+  }
+
+  extractRun(): boolean {
+    if (!this.canExtract) return false;
+    // A previous defeat may have already paid a guarantee before an ad revive.
+    // Carry forward only the credited battle earnings, without debiting the wallet.
+    this.lastRunCoins = this.economy.settlement.creditedCoins;
+    this.lastRunTopUpCoins = 0;
+    this.runEndReason = 'extracted';
+    this.setGameOver();
+    return true;
+  }
+
+  get lastRunBattleCoins(): number {
+    if (this.doubleCoinsClaimed) return this.economy.settlement.creditedCoins;
+    return Math.max(0, this.lastRunCoins - this.lastRunTopUpCoins);
+  }
+
   reviveWithAd(): boolean {
-    if (this.phase !== 'gameover' || this.reviveUsed) return false;
+    if (this.phase !== 'gameover' || this.runEndReason === 'extracted' || this.reviveUsed) return false;
     this.reviveUsed = true;
     this.phase = 'playing';
     this.serpentCollapseTimer = 0;
@@ -1113,7 +1154,7 @@ export class GameEngine {
   claimDoubleCoinsWithAd(save: GameSaveV2): number {
     if (this.phase !== 'gameover' || this.doubleCoinsClaimed) return 0;
     // Strictly double ONLY genuine battle coins — never double the first-5-runs starter guarantee top-up!
-    const bonus = Math.max(0, this.lastRunCoins - this.lastRunTopUpCoins);
+    const bonus = this.lastRunBattleCoins;
     if (bonus <= 0) return 0;
     this.doubleCoinsClaimed = true;
     save.coins += bonus;
@@ -1136,6 +1177,10 @@ export class GameEngine {
 
   /** Safely syncs cloud-merged permanent meta state into engine mid-battle without interrupting active combat! */
   syncMetaFromSave(save: GameSaveV2): void {
+    if (save.activeRun?.runSeed === this.runSeed) {
+      for (const sector of save.activeRun.tacticalAirdropSectors ?? []) this.tacticalAirdropSectors.add(sector);
+      if (save.activeRun.doubleCoinsClaimed) this.doubleCoinsClaimed = true;
+    }
     this.armory.hydrate(save);
     this.upgrades = { ...save.upgrades };
     this.tech = { ...save.tech };
@@ -1154,6 +1199,8 @@ export class GameEngine {
   hydrateFromSave(save: GameSaveV2): void {
     if (!save.shieldMigrated) Object.assign(save, migrateGameSave(save));
     this.armory.hydrate(save);
+    this.cameraZoomPreset = save.settings.cameraZoomPreset ?? 'standard';
+    this.autoZoom = save.settings.autoZoom;
     this.quickDockPolicy = save.settings.quickDockPolicy ?? 'expand';
     this.upgrades = { ...save.upgrades };
     this.tech = { ...save.tech };
@@ -1220,6 +1267,11 @@ export class GameEngine {
       runMaxChain: this.runMaxChain,
       totalBuildingsDestroyed: this.totalBuildingsDestroyed,
       reviveUsed: this.reviveUsed,
+      doubleCoinsClaimed: this.doubleCoinsClaimed,
+      tacticalAirdropSectors: [...this.tacticalAirdropSectors],
+      tacticalDrops: this.airdrops.filter(d => d.tacticalSector !== undefined).map(d => ({
+        color: d.color, ttl: d.ttl, sector: d.tacticalSector!,
+      })),
       ambientShieldPity: this.ambientShieldPity,
       economy: this.economy.captureSnapshot(),
     };
@@ -1261,10 +1313,12 @@ export class GameEngine {
     this.sinceLastDrop = MIN_DROP_COOLDOWN;
     this.recentDropColors = [];
     this.ambientShieldPity = Math.max(0, Math.min(12, Math.floor(snapshot.ambientShieldPity ?? 0)));
+    this.runEndReason = 'defeat';
+    this.tacticalAirdropSectors = new Set(snapshot.tacticalAirdropSectors);
     this.reviveUsed = snapshot.reviveUsed;
     // Separate any prior starter top-up from genuine battle-credited coins on resume
     this.lastRunTopUpCoins = Math.max(0, Math.floor(snapshot.lastRunCoins) - Math.max(0, Math.floor(snapshot.economy.settlement.creditedCoins)));
-    this.doubleCoinsClaimed = false;
+    this.doubleCoinsClaimed = snapshot.doubleCoinsClaimed === true;
     this.tutorialStep = 3;
     this.tutorialCompleted = true;
     this.tutorialStepTimer = 0;
@@ -1321,7 +1375,7 @@ export class GameEngine {
     this.combat.difficultyTier = tier;
     this.combat.setWeaponDamageMultiplier(meta.weaponDamageMult);
     this.combat.setHunterTechEnabled(this.tech.hunter);
-    this.cameraZoom = 1;
+    this.cameraZoom = this.targetZoom;
     this.cameraX = this.serpent.headX;
     this.cameraY = this.serpent.headY;
     this.clampCamera();
@@ -1342,6 +1396,7 @@ export class GameEngine {
     ];
     this.rewardDrops.reset();
     this.drag = null;
+    for (const d of snapshot.tacticalDrops ?? []) this.rewardDrops.addTactical(d.color, d.sector, d.ttl);
     this.bannerText = `✓ 已恢复战局 · 第 ${this.district} 区 · ${this.serpent.segments.length} 节（2秒无敌保护）`;
     this.bannerTimer = 2.6;
     this.events.emit('run:started', { seed: this.runSeed });
@@ -1365,13 +1420,17 @@ export class GameEngine {
     this.armory.bestDistrict = save.bestDistrict;
     this.armory.applyToSave(save);
     save.settings.quickDockPolicy = this.quickDockPolicy;
+    if (this.autoZoom !== undefined || this.cameraZoomPreset !== 'standard') {
+      save.settings.cameraZoomPreset = this.cameraZoomPreset;
+      save.settings.autoZoom = this.autoZoom === true;
+    }
     // CRITICAL: settle wallet BEFORE capturing activeRun snapshot so creditedCoins is persisted idempotently!
     if (bankRunCoins) {
       const settled = this.economy.settleIntoWallet({
         walletBefore: save.coins,
         completedRunsBefore: save.totalRuns,
         upgrades: this.upgrades,
-        reason,
+        reason: reason === 'gameover' && this.runEndReason === 'extracted' ? 'extracted' : reason,
       });
       if (settled.deltaCoins > 0) {
         save.coins += settled.deltaCoins;
@@ -1683,14 +1742,31 @@ export class GameEngine {
     }
   }
 
+  cycleCameraZoom(): void {
+    this.cameraZoomPreset = ({ standard: 'wide', wide: 'panoramic', panoramic: 'standard' } as const)[this.cameraZoomPreset];
+    this.autoZoom = false;
+  }
+
+  toggleAutoZoom(): void {
+    this.autoZoom = !this.autoZoom;
+    this.cameraZoomPreset = 'standard';
+  }
+
+  get targetZoom(): number {
+    if (this.cameraZoomPreset !== 'standard' || this.autoZoom === false) return CAMERA_ZOOMS[this.cameraZoomPreset];
+    const length = this.serpent.segments.length;
+    const t = Math.min(1, Math.max(0, this.autoZoom ? (length - 20) / 50 : (length - 12) / 108));
+    return 1 - (this.autoZoom ? 0.26 : 0.25) * t * t * (3 - 2 * t);
+  }
+
   private updateCamera(dt: number): void {
     if (this.phase === 'title') { this.updateTitle(0); return; }
     const { headX, headY, headAngle, segments } = this.serpent;
     const t = Math.min(1, Math.max(0, (segments.length - 12) / 108));
     const smooth = t * t * (3 - 2 * t);
     if (!this.drag?.active) {
-      const targetZoom = 1 - 0.25 * smooth;
-      this.cameraZoom += (targetZoom - this.cameraZoom) * (1 - Math.exp(-dt / 1.2));
+      const tau = this.autoZoom === false ? 0.16 : 1.2;
+      this.cameraZoom += (this.targetZoom - this.cameraZoom) * (1 - Math.exp(-dt / tau));
     }
     const n = Math.min(8, segments.length);
     let dx = 0, dy = 0;
@@ -2007,6 +2083,9 @@ export class GameEngine {
     this.events.emit('district:cleared', { district: clearedDistrict, score: this.score });
     if (clearedCfg.stageInSector === 2) {
       this.bannerText = `战区 ${clearedCfg.sector} 制霸 · 全蛇微修 +${clearedCfg.clearRepairHp} HP`;
+      if (this.difficultyTier === 'easy' || this.difficultyTier === 'normal') {
+        this.bannerText += ' · 暂停可凯旋撤离结算';
+      }
       this.bannerTimer = 3.2;
     }
   }

@@ -19,6 +19,9 @@ export interface ArmorySave {
   slots: SegmentSeed[];
   pendingCore?: SegmentSeed | null;
   dailyAdDate: string;
+  dailyAdRollsDate: string;
+  dailyAdRollsUsed: number;
+  adRollReadyAt: number;
   presets?: (SegmentSeed[] | null)[];
   adDiscountSlot?: number;
   adDiscountPack?: boolean;
@@ -128,6 +131,11 @@ export function validateArmorySlots(
   return offense >= 1 && !hasAutoMergeConflict(slots);
 }
 
+export function localDay(now = Date.now()): string {
+  const d = new Date(now);
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, '0')).join('-');
+}
+
 export function isAdDate(date: unknown): date is string {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const [year, month, day] = date.split('-').map(Number);
@@ -146,6 +154,9 @@ export function normalizeArmory(raw?: unknown): ArmorySave {
     purpleUnlocked: a.purpleUnlocked === true,
     reinforcedSlots: a.reinforcedSlots === 1 || a.reinforcedSlots === 2 ? a.reinforcedSlots : 0,
     dailyAdDate: isAdDate(a.dailyAdDate) ? a.dailyAdDate : '',
+    dailyAdRollsDate: isAdDate(a.dailyAdRollsDate) ? a.dailyAdRollsDate : '',
+    dailyAdRollsUsed: Number.isInteger(a.dailyAdRollsUsed) ? Math.max(0, Math.min(3, a.dailyAdRollsUsed!)) : 0,
+    adRollReadyAt: Number.isSafeInteger(a.adRollReadyAt) ? Math.max(0, a.adRollReadyAt!) : 0,
     slots: [],
     shieldPity: Number.isInteger(a.shieldPity) ? Math.max(0, Math.min(10, a.shieldPity!)) : 0,
     pendingCore: isValidSegmentSeed(a.pendingCore) ? { color: a.pendingCore.color, tier: a.pendingCore.tier } : null,

@@ -4,6 +4,7 @@ import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
 import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createBattleActions } from '../battleActions';
 import { createArmoryActions } from '../armoryActions';
 import { createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
@@ -288,6 +289,8 @@ async function bootstrap(): Promise<void> {
     try { return (await sdk.ads.showRewarded(placement)).rewarded; } finally { adBusy = false; }
   };
 
+  const battleAction = createBattleActions(engine, ui, () => save, persist, checkpointPersist,
+    next => { modal = next; }, showToast, () => sound.playUpgrade());
   const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
@@ -299,9 +302,11 @@ async function bootstrap(): Promise<void> {
     else sound.playCoreHover('insert');
   };
   const handleAction = async (action: UiActionId): Promise<void> => {
-    if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll') {
+    if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
+    const battleResult = battleAction(action, modal);
+    if (battleResult !== false) return battleResult;
     if (action === 'open_armory') { ui.conflicts = []; ui.armoryPreviewSkin = null; modal = 'armory'; return; }
     if (action === 'open_difficulty') { modal = 'difficulty'; return; }
     if (action === 'theme_step:-1' || action === 'theme_step:1') {
@@ -497,18 +502,6 @@ async function bootstrap(): Promise<void> {
       return;
     }
     if (action === 'toggle_mute') { showToast(sound.toggleMute() ? '已静音' : '已恢复音效'); return; }
-    if (action === 'revive_ad') { if (await rewarded('revive') && engine.reviveWithAd()) checkpointPersist(true); return; }
-    if (action === 'double_coins_ad') {
-      if (await rewarded('double_coins')) {
-        const bonus = engine.claimDoubleCoinsWithAd(save);
-        if (bonus > 0) {
-          persist(false);
-          sound.playUpgrade();
-          showToast(`双倍赏金已到账！额外 +${bonus} 金币`);
-        }
-      }
-      return;
-    }
     if (action.startsWith('select_theme:')) { const id = action.slice(13) as ThemeId; if (engine.setActiveTheme(id)) { persist(); showToast(`已切换战场：${getThemeProfile(id).name}`); } return; }
     if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; if ((!ui.adsAvailable || await rewarded(`trial_${id}`)) && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } return; }
     if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; if (await rewarded(`unlock_${id}`)) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(); services.syncAll(save); } return; }

@@ -143,6 +143,7 @@ export class SoundEngine {
   private readonly lastPlayedAt = new Map<SfxKey, number>();
   private readonly voices = new VoiceBudget();
   private readonly pauseReasons = new Set<'ad' | 'hidden' | 'host'>();
+  private pendingReward: (() => void) | null = null;
   private samplesLoading = false;
   private bgmLoading = false;
   private sampleRetryCount = 0;
@@ -900,8 +901,16 @@ export class SoundEngine {
     this.playSfx('ui_click', 0.52, 1.0, 0.03);
   }
 
+  // The SDK closes an ad synchronously, but AudioContext.resume() completes later.
+  // Hold at most one reward cue. Never queue combat SFX while the app is hidden.
+  private rewardCue(play: () => void): void {
+    if (!this.audio || this.muted || this.sfxVolumeScale <= 0.001) return;
+    if (this.audio.state === 'running' && !this.isExplicitlyPaused) play();
+    else this.pendingReward = play;
+  }
+
   playUpgrade(): void {
-    this.playSfx('ui_upgrade', 0.72, 1.0, 0.02);
+    this.rewardCue(() => this.playSfx('ui_upgrade', 0.72, 1.0, 0.02));
   }
 
   playCorePickup(): void {
@@ -927,7 +936,7 @@ export class SoundEngine {
   }
 
   playRollCore(isRare = false): void {
-    this.playSfx(isRare ? 'ui_upgrade' : 'core_pickup', isRare ? 0.74 : 0.62, isRare ? 1.08 : 1.12, 0.02);
+    this.rewardCue(() => this.playSfx(isRare ? 'ui_upgrade' : 'core_pickup', isRare ? 0.74 : 0.62, isRare ? 1.08 : 1.12, 0.02));
   }
 
   playCoinRefund(): void {
@@ -941,6 +950,7 @@ export class SoundEngine {
   }
 
   dispose(): void {
+    this.pendingReward = null;
     this.muted = true;
     this.stopOrbitalAudio();
     this.stopBgm(0);
@@ -959,6 +969,11 @@ export class SoundEngine {
   }
 
   updateBgm(engine: GameEngine): void {
+    if (this.pendingReward && this.audio?.state === 'running' && !this.isExplicitlyPaused) {
+      const play = this.pendingReward;
+      this.pendingReward = null;
+      play();
+    }
     if (engine.serpent.isBoosting && !this.boostWasActive && engine.phase === 'playing') {
       this.playSfx('boost_ignite', 0.68, 1.0, 0.03);
     }

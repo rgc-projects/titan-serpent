@@ -1,7 +1,7 @@
 import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
-  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST,
+  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, getCoreSellValue, localDay,
   type StartSector,
 } from '../core/data/armory';
 import { getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
@@ -33,11 +33,6 @@ function formatSynthesisToast(skin: ThemeId, steps: readonly MergeStep[]): strin
     return `✓ 升星成功！合成 ${name} ★${last.tier}`;
   }
   return `✓ 融合成功！${spec.recipeText} → ${name} ★${last.tier}`;
-}
-
-function localDay(): string {
-  const now = new Date();
-  return [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(v => String(v).padStart(2, '0')).join('-');
 }
 
 export function createArmoryActions(
@@ -204,17 +199,31 @@ export function createArmoryActions(
     }
 
     // ==================== 2. BLIND-BOX CORE DRAW (ROLL / RE-ROLL) ====================
-    if (kind === 'roll') {
-      const cost = armory.rollCost;
-      const pendingRefund = a.pendingCore
-        ? (a.pendingCore.tier === 3 ? 880 : a.pendingCore.tier === 2 ? 320 : (a.pendingCore.color === 'red' || a.pendingCore.color === 'yellow' || a.pendingCore.color === 'blue') ? 90 : 140)
-        : 0;
-      if (save.coins + pendingRefund < cost) {
-        return toast(`金币不足！抽取星核需要 ${CORE_ROLL_COST} 金币（还差 ${cost - save.coins - pendingRefund}）`);
+    if (kind === 'roll' || kind === 'ad_roll') {
+      const ad = kind === 'ad_roll';
+      if (ad) {
+        if (ui.adsAvailable === false) return;
+        const { remaining, cooldown } = armory.adRollStatus();
+        if (!remaining) return toast('今日免费广告抽核已用完');
+        if (cooldown) return toast(`还需等待 ${cooldown} 秒`);
+        pending = true;
+        try {
+          if (!(await sdk.ads.showRewarded('armory_ad_roll')).rewarded) return toast('完整观看广告后可免费抽核');
+        } catch {
+          return toast('广告暂不可用，请稍后再试');
+        } finally {
+          pending = false;
+        }
+        if (engine.phase !== 'title') return;
       }
-      const res = armory.rollCore(save.coins);
-      if (!res.ok || !res.core) return toast('当前无法抽取星核');
-      save.coins = res.coins;
+      const wallet = getSave();
+      const res = ad ? armory.claimAdRoll(wallet.coins) : armory.rollCore(wallet.coins);
+      if (!res?.ok || !res.core) {
+        if (ad) return toast('当前无法免费抽核');
+        const refund = a.pendingCore ? getCoreSellValue(a.pendingCore.color, a.pendingCore.tier) : 0;
+        return toast(`金币不足！抽取星核需要 ${CORE_ROLL_COST} 金币（还差 ${armory.rollCost - wallet.coins - refund}）`);
+      }
+      wallet.coins = res.coins;
       const isRare = res.core.tier >= 2 || res.core.color === 'orange' || res.core.color === 'green' || res.core.color === 'purple';
       sound?.playRollCore(isRare);
       ui.triggerArmoryRitual?.('roll', -1, res.core.color, res.core.tier);

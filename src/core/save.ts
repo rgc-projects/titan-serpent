@@ -55,6 +55,9 @@ export interface ActiveRunSnapshot {
   runMaxChain: number;
   totalBuildingsDestroyed: number;
   reviveUsed: boolean;
+  doubleCoinsClaimed?: boolean;
+  tacticalAirdropSectors?: number[];
+  tacticalDrops?: { sector: number; color: CoreColor; ttl: number }[];
   ambientShieldPity?: number;
   economy: RunEconomySnapshot;
 }
@@ -72,7 +75,12 @@ export interface GameSaveV1 extends VersionedSave {
   controlMode: ControlMode;
 }
 
+export const CAMERA_ZOOMS = { standard: 1, wide: 0.82, panoramic: 0.68 } as const;
+export type CameraZoomPreset = keyof typeof CAMERA_ZOOMS;
+
 export interface UserSettings {
+  cameraZoomPreset?: CameraZoomPreset;
+  autoZoom?: boolean;
   quickDockPolicy?: QuickDockPolicy;
   bgmVolume: number;
   sfxVolume: number;
@@ -132,7 +140,7 @@ export function createDefaultSave(): GameSaveV2 {
     unlockedThemes: ['industrial'],
     themeAdProgress: { industrial: 0, cyber: 0, alien: 0 },
     controlMode: 'auto_cruise',
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand' },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
     tutorialCompleted: false,
     achievements: createDefaultAchievementState(),
     revision: 0,
@@ -204,6 +212,16 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
   const rawStats = rawEco.currentStats && typeof rawEco.currentStats === 'object' ? rawEco.currentStats as Record<string, unknown> : {};
   const rawSettle = rawEco.settlement && typeof rawEco.settlement === 'object' ? rawEco.settlement as Record<string, unknown> : {};
   const district = finiteInt(r.district, 1, 1, 999);
+  const sectors = new Set<number>(Array.isArray(r.tacticalAirdropSectors)
+    ? r.tacticalAirdropSectors.filter(i => Number.isInteger(i) && i >= 0 && i <= 332) : []);
+  const tacticalDrops: NonNullable<ActiveRunSnapshot['tacticalDrops']> = [];
+  if (Array.isArray(r.tacticalDrops)) {
+    for (const d of r.tacticalDrops) {
+      if (!sectors.has(d?.sector) || tacticalDrops.some(t => t.sector === d.sector)) continue;
+      if (!['green', 'orange', 'purple'].includes(d.color) || !Number.isFinite(d.ttl) || d.ttl <= 0) continue;
+      tacticalDrops.push({ sector: d.sector, color: d.color, ttl: d.ttl });
+    }
+  }
   const difficultyTier: DifficultyTierId = VALID_TIERS.has(r.difficultyTier as DifficultyTierId) ? r.difficultyTier as DifficultyTierId : 'easy';
   const coinMult = typeof rawEco.difficultyCoinMult === 'number' && Number.isFinite(rawEco.difficultyCoinMult)
     ? Math.max(1, Math.min(5, rawEco.difficultyCoinMult))
@@ -233,6 +251,9 @@ function sanitizeActiveRun(raw: unknown, legacy: boolean): ActiveRunSnapshot | n
     runMaxChain: finiteInt(r.runMaxChain, 0, 0),
     totalBuildingsDestroyed: finiteInt(r.totalBuildingsDestroyed, 0, 0),
     reviveUsed: r.reviveUsed === true,
+    doubleCoinsClaimed: r.doubleCoinsClaimed === true,
+    tacticalAirdropSectors: [...sectors],
+    tacticalDrops,
     ambientShieldPity: finiteInt(r.ambientShieldPity, 0, 0, 12),
     economy: {
       committedDistrictBaseCoins: finiteInt(rawEco.committedDistrictBaseCoins, 0, 0),
@@ -329,7 +350,7 @@ function upgradeV1ToV2(raw: Record<string, unknown>): Record<string, unknown> {
     coins: Math.min(Number.MAX_SAFE_INTEGER, old.coins + refund),
     upgrades: { ...old.upgrades, overclock: 0 },
     tech: { starter: false, forge: false, repair: false, hunter: false },
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand' },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
     tutorialCompleted: old.totalRuns > 0,
     revision: 0,
   };
@@ -389,6 +410,11 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
         bgmVolume: finiteRatio(rawSettings.bgmVolume, defaults.settings.bgmVolume),
         sfxVolume: finiteRatio(rawSettings.sfxVolume, defaults.settings.sfxVolume),
         vibration: rawSettings.vibration !== false,
+        ...(rawSettings.cameraZoomPreset === undefined && rawSettings.autoZoom === undefined ? {} : {
+          cameraZoomPreset: rawSettings.cameraZoomPreset === 'wide' || rawSettings.cameraZoomPreset === 'panoramic'
+            ? rawSettings.cameraZoomPreset : 'standard',
+          autoZoom: rawSettings.autoZoom === true,
+        }),
         // Legacy V2 settings keep their original shape until the next engine save.
         ...(policy === undefined ? {} : { quickDockPolicy: policy === 'merge' || policy === 'free_mix' ? policy : 'expand' }),
       },
@@ -447,22 +473,36 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
   const primArm = normalizeArmory(primary.armory);
   // Consumable balances (coins, freeRolls, adDiscountPack, pendingCore, slots) strictly follow `primary`
   // so an older cloud snapshot can NEVER refund already-spent coins/rolls/vouchers!
+  const recentRolls = aArm.dailyAdRollsDate >= bArm.dailyAdRollsDate ? aArm : bArm;
   const mergedArmory = normalizeArmory({
     ...primArm,
     unlockedSlots: Math.max(aArm.unlockedSlots, bArm.unlockedSlots),
     purpleUnlocked: aArm.purpleUnlocked || bArm.purpleUnlocked,
     reinforcedSlots: Math.max(aArm.reinforcedSlots, bArm.reinforcedSlots) as 0 | 1 | 2,
+    dailyAdRollsDate: recentRolls.dailyAdRollsDate,
+    dailyAdRollsUsed: aArm.dailyAdRollsDate === bArm.dailyAdRollsDate
+      ? Math.max(aArm.dailyAdRollsUsed, bArm.dailyAdRollsUsed)
+      : recentRolls.dailyAdRollsUsed,
+    adRollReadyAt: Math.max(aArm.adRollReadyAt, bArm.adRollReadyAt),
     dailyAdDate: aArm.dailyAdDate >= bArm.dailyAdDate ? aArm.dailyAdDate : bArm.dailyAdDate,
   });
 
   // Never resurrect a finished run from an older snapshot!
   const primaryFinishedNewer = primary.activeRun == null
     && (primary.totalRuns > secondary.totalRuns || primary.revision > secondary.revision);
-  const mergedActiveRun = primaryFinishedNewer
+  let mergedActiveRun = primaryFinishedNewer
     ? null
     : primary.activeRun && secondary.activeRun
       ? (primary.activeRun.savedAt >= secondary.activeRun.savedAt ? primary.activeRun : secondary.activeRun)
       : (primary.activeRun ?? secondary.activeRun ?? null);
+
+  if (mergedActiveRun && a.activeRun && b.activeRun && a.activeRun.runSeed === b.activeRun.runSeed) {
+    mergedActiveRun = { ...mergedActiveRun };
+    mergedActiveRun.tacticalAirdropSectors = [...new Set([
+      ...(a.activeRun.tacticalAirdropSectors ?? []), ...(b.activeRun.tacticalAirdropSectors ?? []),
+    ])].sort((x, y) => x - y);
+    mergedActiveRun.doubleCoinsClaimed = a.activeRun.doubleCoinsClaimed || b.activeRun.doubleCoinsClaimed;
+  }
 
   const baseRevision = Math.max(a.revision, b.revision, secondary.revision);
   const hasAch = a.achievements !== undefined || b.achievements !== undefined
@@ -511,7 +551,10 @@ export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV
     } : {}),
     ...(hasActiveRunField ? { activeRun: mergedActiveRun } : {}),
     // Keep local user preferences (audio/vibration/control mode) on the current device
-    settings: a.settings,
+    settings: {
+      cameraZoomPreset: b.settings.cameraZoomPreset, autoZoom: b.settings.autoZoom,
+      ...a.settings,
+    },
     controlMode: a.controlMode,
     tutorialCompleted: a.tutorialCompleted || b.tutorialCompleted,
     revision: baseRevision,

@@ -164,7 +164,7 @@ export class RunEconomy {
     walletBefore: number;
     completedRunsBefore: number;
     upgrades: MetaLevels;
-    reason: 'gameover' | 'exit' | 'checkpoint';
+    reason: 'gameover' | 'extracted' | 'exit' | 'checkpoint';
   }): { deltaCoins: number; topUp: number; incrementRunCount: boolean } {
     const totalEligible = this.getTotalEarnedCoins(params.upgrades.bounty);
     const baseDelta = Math.max(0, totalEligible - this.settlement.creditedCoins);

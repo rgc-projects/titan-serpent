@@ -11,7 +11,7 @@ import { THEME_PROFILES } from '../core/data/themes';
 import { getUpgradeCost, UPGRADE_CONFIGS } from '../core/data/waves';
 import { getColorRecipeHint, getWeaponSpec, MIX_RECIPES } from '../core/data/weapons';
 import type { GameEngine } from '../core/GameEngine';
-import type { GameSaveV2 } from '../core/save';
+import { CAMERA_ZOOMS, type GameSaveV2, type CameraZoomPreset } from '../core/save';
 import { findNextMerge } from '../core/systems/MergeResolver';
 import { MAX_SEGMENTS } from '../core/systems/SerpentSystem';
 import type { BossEntranceState, CoreColor, CoreTier, PrimaryColor, TechKey, ThemeId, UpgradeKey } from '../core/types';
@@ -20,7 +20,11 @@ import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpri
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
 
-export type UiModal = 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
+function zoomLabel(preset: CameraZoomPreset): string {
+  return (preset === 'standard' ? '1.0' : CAMERA_ZOOMS[preset]) + '×';
+}
+
+export type UiModal = 'confirm_extract' | 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -45,7 +49,7 @@ export type UiActionId =
   | 'armory:reset' | 'armory:toggle_presets' | `armory:scroll:${number}` | `armory:page:${number}`
   | `armory:serpent:${ThemeId}` | `armory:serpent_step:${number}` | `armory:sector_step:${number}`
   | `armory:skin:${ThemeId}` | `armory:ad_unlock_skin:${ThemeId}`
-  | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
+  | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
   | `armory:save:${number}` | `armory:load:${number}`
   | 'open_armory' | 'quick_dock' | 'cycle_dock'
   | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:assist' | 'armory:toggle_vanguard' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
@@ -64,6 +68,8 @@ export type UiActionId =
   | 'open_native_ach'
   | 'cloud_sync_now'
   | 'close_modal'
+  | 'cycle_zoom' | 'toggle_auto_zoom'
+  | 'request_extract' | 'confirm_extract_now' | 'tactical_airdrop'
   | 'pause'
   | 'resume'
   | 'revive_ad'
@@ -267,7 +273,7 @@ export class CanvasUiRenderer {
     if (modal === 'themes') this.drawThemeModal(engine, save, w, h);
     if (modal === 'difficulty') this.drawDifficultyModal(engine, w, h);
     if (modal === 'confirm_high_diff') this.drawHighDiffConfirmModal(engine, w, h);
-    if (modal === 'confirm_restart') this.drawConfirmRestartModal(engine, w, h);
+    if (modal === 'confirm_restart' || modal === 'confirm_extract') this.drawRunConfirmModal(engine, w, h, modal === 'confirm_extract');
     if (modal === 'confirm_overwrite_run') this.drawConfirmOverwriteRunModal(save, w, h);
     if (modal === 'upgrades') this.drawUpgradeModal(engine, save, w, h);
     if (modal === 'recipes') this.drawRecipeModal(w, h, engine.activeSerpent);
@@ -1526,9 +1532,10 @@ export class CanvasUiRenderer {
     const pillH = compact ? 44 : 38;
     const pillGap = compact ? 8 : 6;
     const pauseSize = compact ? 50 : 46;
-    const controlsWidth = pillW * 3 + pillGap * 3 + pauseSize + (compact ? 16 : 18) + rightOff;
+    const zoomW = compact ? 126 : 102;
+    const controlsWidth = pillW * 3 + zoomW + pillGap * 4 + pauseSize + (compact ? 16 : 18) + rightOff;
     const controls = w - controlsWidth;
-    const energyWidth = compact ? Math.max(180, controls - x - 20) : 252;
+    const energyWidth = compact ? Math.max(1, controls - x - 20) : 252;
     const barX = x + 60;
     const barW = compact ? Math.max(220, w - barX - 18 - rightOff) : Math.max(160, controls - energyWidth - barX - 36);
     const barY = 15 + topOff;
@@ -1596,7 +1603,7 @@ export class CanvasUiRenderer {
     ctx.fillText(pctLabel, barX + barW - 6, barY + barH - 4);
 
     // Row 2 on Portrait (clean breathing room below larger district/segment row!) vs Row 1 right on Desktop
-    const ctrlY = (compact ? 98 : 15) + topOff;
+    const ctrlY = (compact ? 103 : 15) + topOff;
     if (compact) {
       ctx.textAlign = 'left';
       ctx.font = 'italic 900 38px Arial, system-ui';
@@ -1617,19 +1624,22 @@ export class CanvasUiRenderer {
     }
 
     const auto = engine.controlMode === 'auto_cruise';
-    const pill = (id: UiActionId, px: number, label: string, active: boolean, gold = false) => {
+    const pill = (id: UiActionId, px: number, label: string, active: boolean, gold = false, width = pillW) => {
       ctx.fillStyle = gold ? '#5b3908ee' : active ? '#164f69ed' : '#101c2dde';
-      this.fillRounded(px, ctrlY, pillW, pillH, 17);
+      this.fillRounded(px, ctrlY, width, pillH, 17);
       ctx.strokeStyle = gold ? '#fde047' : active ? '#76f5ff' : '#e8f4ffbb';
-      ctx.lineWidth = 2; this.strokeRounded(px, ctrlY, pillW, pillH, 17);
+      ctx.lineWidth = 2; this.strokeRounded(px, ctrlY, width, pillH, 17);
       ctx.font = `900 ${compact ? 21 : 17}px system-ui`; ctx.textAlign = 'center';
-      ctx.fillStyle = gold ? '#fef08a' : '#fff'; ctx.fillText(label, px + pillW / 2, ctrlY + pillH * 0.66);
-      this.hitRects.push({ id, x: px - 3, y: ctrlY - 6, w: pillW + 6, h: pillH + 14 });
+      ctx.fillStyle = gold ? '#fef08a' : '#fff'; ctx.fillText(label, px + width / 2, ctrlY + pillH * 0.66, width - 10);
+      this.hitRects.push({ id, x: px - 3, y: ctrlY - 6, w: width + 6, h: pillH + 14 });
     };
     pill('open_recipes', controls, '配方', false, true);
     pill('toggle_control', controls + pillW + pillGap, auto ? '自动' : '手动', auto);
     pill('toggle_mute', controls + (pillW + pillGap) * 2, isMuted ? '静音' : '音效', false);
-    const pauseX = controls + (pillW + pillGap) * 3 + 2;
+    const zoomX = controls + (pillW + pillGap) * 3;
+    const zoom = engine.autoZoom ? engine.cameraZoom.toFixed(2) + '×' : zoomLabel(engine.cameraZoomPreset);
+    pill('cycle_zoom', zoomX, '视野 ' + zoom, true, false, zoomW);
+    const pauseX = zoomX + zoomW + pillGap + 2;
     const pauseY = ctrlY - 3;
     ctx.fillStyle = '#121b2deb'; this.fillRounded(pauseX, pauseY, pauseSize, pauseSize, 10);
     ctx.strokeStyle = '#e8f4ffbb'; ctx.lineWidth = 2; this.strokeRounded(pauseX, pauseY, pauseSize, pauseSize, 10);
@@ -1679,7 +1689,7 @@ export class CanvasUiRenderer {
     const narrow = w < 640;
     const top = this.safeArea.top;
     const bottom = this.safeArea.bottom;
-    const ctrlY = top + (portrait ? 92 : 15);
+    const ctrlY = top + (portrait ? 103 : 15);
     const pillH = portrait ? 44 : 38;
     const pauseSize = portrait ? 50 : 46;
     const hudBottomY = Math.max(ctrlY + pillH + 8, ctrlY - 3 + pauseSize + 6, top + (portrait ? 74 : 68));
@@ -2473,7 +2483,7 @@ export class CanvasUiRenderer {
     // into the right thumb's natural resting arc, well clear of full-screen rounded corners & gesture bar!
     const boostR = portrait ? 36 : 27;
     const x = portrait ? w - 72 - this.safeArea.right : w - 52 - this.safeArea.right;
-    const y = portrait ? h - 134 - this.safeArea.bottom : h - 54 - this.safeArea.bottom;
+    const y = portrait ? h - 145 - this.safeArea.bottom : h - 54 - this.safeArea.bottom;
     const hpY = portrait ? h - 62 - this.safeArea.bottom : y;
 
     const triggerElapsed = nowSec - this.boostTriggerAt;
@@ -2614,7 +2624,7 @@ export class CanvasUiRenderer {
     if (portrait) {
       ctx.textAlign = 'center';
       ctx.font = '900 14px system-ui';
-      ctx.strokeStyle = INK; ctx.lineWidth = 3.8;
+      ctx.strokeStyle = INK; ctx.lineJoin = 'round'; ctx.lineWidth = 5.5;
       const lbl = active ? '冲刺中!' : cooling ? '充能中' : '冲刺加速';
       ctx.strokeText(lbl, 0, boostR + 21);
       ctx.fillStyle = active ? '#67e8f9' : cooling ? '#94a3b8' : '#fef08a';
@@ -2628,7 +2638,11 @@ export class CanvasUiRenderer {
     const left = 22 + this.safeArea.left;
     const color = headBarColor(engine);
     const barW = 236;
+    const hpScale = portrait ? 1.17 : 1;
     ctx.save();
+    ctx.translate(left, hpY);
+    ctx.scale(hpScale, hpScale);
+    ctx.translate(-left, -hpY);
     ctx.fillStyle = '#101c2ded'; this.fillRounded(left, hpY - 30, barW, 60, 12);
     ctx.fillStyle = color;
     ctx.textAlign = 'left'; ctx.font = '900 18px system-ui';
@@ -2697,7 +2711,7 @@ export class CanvasUiRenderer {
     }
     if (s.overdriveTimer > 0) {
       // Dynamically center Overdrive pill cleanly clear of Head HP bar and Boost orb
-      const leftBound = left + barW + 10;
+      const leftBound = left + barW * hpScale + 10;
       const rightBound = portrait ? w - 26 - this.safeArea.right : x - 44;
       const availW = Math.max(136, rightBound - leftBound);
       const odW = Math.min(220, availW);
@@ -3430,8 +3444,8 @@ export class CanvasUiRenderer {
     ctx.restore();
   }
 
-  /** Mandatory 2-step anti-misclick confirmation before restarting a live run (Cancel on dominant right side!) */
-  private drawConfirmRestartModal(engine: GameEngine, w: number, h: number): void {
+  /** Restart and extraction both require a second tap, with cancel on the right. */
+  private drawRunConfirmModal(engine: GameEngine, w: number, h: number, extract: boolean): void {
     this.drawBackdrop(w, h);
     const portrait = h > w;
     const s = portrait ? Math.max(1, Math.min(1.6, w / 390)) : 1;
@@ -3443,21 +3457,23 @@ export class CanvasUiRenderer {
     const ctx = this.ctx;
 
     ctx.save();
-    this.drawMattePill(x, y, mw, mh, Math.round(18 * s), 'rgba(20, 12, 20, 0.98)', '#fb7185');
-    ctx.fillStyle = '#fb7185';
+    const accent = extract ? '#5eead4' : '#fb7185';
+    this.drawMattePill(x, y, mw, mh, Math.round(18 * s), extract ? '#082c36' : 'rgba(20, 12, 20, 0.98)', accent);
+    ctx.fillStyle = accent;
     this.fillRounded(x + mw * 0.32, y + 2, mw * 0.36, Math.max(3.5, 3.5 * s), 2 * s);
 
     ctx.textAlign = 'center';
     ctx.fillStyle = '#ffffff';
     ctx.font = `900 ${Math.round(19 * s)}px system-ui, sans-serif`;
-    ctx.fillText('确认重新开始？', x + mw / 2, y + Math.round(52 * s));
+    ctx.fillText(extract ? '确认凯旋撤离？' : '确认重新开始？', x + mw / 2, y + Math.round(52 * s));
 
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `700 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText(`当前第 ${engine.district} 区（${engine.serpent.segments.length} 节）进度将重置`, x + mw / 2, y + Math.round(84 * s), mw - pad * 2);
+    ctx.fillText(extract ? `本局预计带回 ${engine.runCoins} 金币 · 撤离后本局结束` : `当前第 ${engine.district} 区（${engine.serpent.segments.length} 节）进度将重置`, x + mw / 2, y + Math.round(84 * s), mw - pad * 2);
     ctx.fillStyle = '#a7f3d0';
     ctx.font = `700 ${Math.round(11.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('本局已赚取的金币会自动保留', x + mw / 2, y + Math.round(106 * s), mw - pad * 2);
+    ctx.fillText(extract ? (this.adsAvailable && engine.runCoins > 0 && !engine.doubleCoinsClaimed
+      ? '撤离后可看广告领取双倍赏金' : '撤离后无法继续本局') : '本局已赚取的金币会自动保留', x + mw / 2, y + Math.round(106 * s), mw - pad * 2);
 
     const btnGap = Math.round(10 * s);
     const btnW = (mw - pad * 2 - btnGap) / 2;
@@ -3465,15 +3481,15 @@ export class CanvasUiRenderer {
     const btnDepth = Math.round(4 * s);
     const btnY = y + mh - pad - btnH - btnDepth;
 
-    // Left (non-dominant): Muted crimson destructive confirm
+    // Keep confirmation on the non-dominant side.
     this.drawModernButton(
       x + pad, btnY, btnW, btnH, Math.round(11 * s), btnDepth,
-      '#be123c', '#881337', '#4c0519', 'rgba(254, 205, 211, 0.50)',
+      extract ? '#0e7490' : '#be123c', extract ? '#155e75' : '#881337', extract ? '#083344' : '#4c0519', 'rgba(254, 205, 211, 0.50)',
     );
     ctx.fillStyle = '#ffe4e6';
     ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
-    ctx.fillText('确认重开', x + pad + btnW / 2, btnY + btnH * 0.65);
-    this.hitRects.push({ id: 'confirm_restart_now', x: x + pad, y: btnY, w: btnW, h: btnH + btnDepth });
+    ctx.fillText(extract ? '确认撤离' : '确认重开', x + pad + btnW / 2, btnY + btnH * 0.65);
+    this.hitRects.push({ id: extract ? 'confirm_extract_now' : 'confirm_restart_now', x: x + pad, y: btnY, w: btnW, h: btnH + btnDepth });
 
     // Right (dominant thumb): Safe Emerald Cancel -> return to Pause!
     const rBtnX = x + pad + btnW + btnGap;
@@ -3759,25 +3775,31 @@ export class CanvasUiRenderer {
     this.drawBackdrop(w, h);
     const compact = h > w;
     const isPaused = engine.phase === 'paused';
-    const canDouble = !isPaused && !engine.doubleCoinsClaimed && engine.lastRunCoins > 0;
+    const extracted = !isPaused && engine.runEndReason === 'extracted';
+    const canDouble = this.adsAvailable && !isPaused && !engine.doubleCoinsClaimed && engine.lastRunBattleCoins > 0;
+    const canRevive = this.adsAvailable && !extracted && !engine.reviveUsed;
+    const offerExtract = isPaused && engine.canExtract;
+    const offerDrop = this.adsAvailable && engine.canTacticalAirdrop;
+    const extraRow = compact ? 72 : 52;
     const mw = isPaused
       ? (compact ? w - 40 : Math.min(410, w - 32))
       : (compact ? w - 34 : Math.min(480, w - 30));
     const mh = isPaused
-      ? (compact ? 452 : 386)
-      : (compact ? (canDouble ? 592 : 528) : (canDouble ? 496 : 444));
+      ? (compact ? 514 : 386) + (Number(offerDrop) + Number(offerExtract)) * extraRow
+      : (compact ? 438 : 348) + (Number(canDouble) + Number(canRevive)) * (compact ? 72 : 50);
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
     ctx.fillStyle = isPaused ? 'rgba(11, 19, 34, 0.97)' : INK;
     this.fillRounded(x, y, mw, mh, 16);
-    ctx.strokeStyle = engine.phase === 'gameover' ? '#ef4444' : 'rgba(56, 189, 248, 0.58)';
+    ctx.strokeStyle = extracted ? '#5eead4' : engine.phase === 'gameover' ? '#ef4444' : 'rgba(56, 189, 248, 0.58)';
     ctx.lineWidth = isPaused ? 2.2 : 3;
     this.strokeRounded(x, y, mw, mh, 16);
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#fff';
-    ctx.font = `900 ${compact ? 26 : 22}px system-ui`;
-    ctx.fillText(engine.phase === 'gameover' ? '作战结算战报' : '战斗暂停', w / 2, y + (compact ? 46 : 40));
+    ctx.fillStyle = extracted ? '#fde68a' : '#fff';
+    ctx.font = `900 ${compact ? 30 : 22}px system-ui`;
+    ctx.fillText(extracted ? '✦ 凯旋撤离 · 战利品已安全带回' : isPaused ? '战斗暂停' : '作战结算战报',
+      w / 2, y + (compact ? 46 : 40), mw - 36);
 
     if (isPaused) {
       // Compact 3-chip Battle Telemetry Bar (clean roguelite style — no text-wall formula clutter!)
@@ -3801,23 +3823,23 @@ export class CanvasUiRenderer {
         this.strokeRounded(cx, chipY, chipW, chipH, 10);
         ctx.textAlign = 'center';
         ctx.fillStyle = '#94a3b8';
-        ctx.font = `700 ${compact ? 11.5 : 10.5}px system-ui`;
+        ctx.font = `700 ${compact ? 15 : 10.5}px system-ui`;
         ctx.fillText(lbl, cx + chipW / 2, chipY + (compact ? 18 : 16));
         ctx.fillStyle = col;
-        ctx.font = `900 ${compact ? 15 : 13.5}px system-ui`;
+        ctx.font = `900 ${compact ? 20 : 13.5}px system-ui`;
         ctx.fillText(val, cx + chipW / 2, chipY + (compact ? 40 : 35), chipW - 10);
       });
 
       // Subtle auto-save reassurance line
       ctx.textAlign = 'center';
       ctx.fillStyle = '#6ee7b7';
-      ctx.font = `700 ${compact ? 12 : 11}px system-ui`;
+      ctx.font = `700 ${compact ? 16 : 11}px system-ui`;
       ctx.fillText(`✓ 战局已自动保存 · 累计金币 ${save.coins.toLocaleString('en-US')}`, w / 2, chipY + chipH + (compact ? 22 : 19));
 
       // 1. Dominant Hero CTA: Resume (large emerald button, impossible to miss!)
       const resumeY = chipY + chipH + (compact ? 36 : 30);
-      const resumeH = compact ? 54 : 46;
-      const fs = compact ? 18 : 15;
+      const resumeH = compact ? 66 : 46;
+      const fs = compact ? 23 : 15;
       this.drawModernButton(
         x + pad, resumeY, mw - pad * 2, resumeH, 12, 4,
         '#10b981', '#047857', '#064e3b', 'rgba(167, 243, 208, 0.78)',
@@ -3827,9 +3849,19 @@ export class CanvasUiRenderer {
       ctx.fillText('▶  继续作战', w / 2, resumeY + resumeH * 0.64);
       this.hitRects.push({ id: 'resume', x: x + pad, y: resumeY, w: mw - pad * 2, h: resumeH + 4 });
 
-      // 2. Secondary Utility Row: Recipes + Settings (clean neutral buttons)
-      const utilY = resumeY + resumeH + (compact ? 18 : 14);
-      const utilH = compact ? 44 : 38;
+      // Keep the optional ad and extraction separate from save-and-return.
+      let utilY = resumeY + resumeH + (compact ? 18 : 14);
+      if (offerDrop) {
+        this.addButton('tactical_airdrop', x + pad, utilY, mw - pad * 2, extraRow - 12,
+          '▶ 看广告 · 战术空投 · 必得 ★2 核心（本星区 1/1）', '#7c3aed', '#4c1d95', '#fef08a', fs);
+        utilY += extraRow;
+      }
+      if (offerExtract) {
+        this.addButton('request_extract', x + pad, utilY, mw - pad * 2, extraRow - 12,
+          '✦ 凯旋撤离 · 立即结算', '#0e7490', '#115e59', '#fde68a', fs + 1);
+        utilY += extraRow;
+      }
+      const utilH = compact ? 58 : 38;
       const halfW = (mw - pad * 2 - 10) / 2;
       this.drawMattePill(x + pad, utilY, halfW, utilH, 10, 'rgba(30, 41, 59, 0.94)', 'rgba(250, 204, 21, 0.45)');
       ctx.fillStyle = '#fef08a';
@@ -3846,7 +3878,7 @@ export class CanvasUiRenderer {
 
       // 3. Safe Suspend-Quit Row: Save & Return Home (preserves mid-run resume card!)
       const homeY = utilY + utilH + (compact ? 14 : 11);
-      const homeH = compact ? 44 : 38;
+      const homeH = compact ? 58 : 38;
       this.drawMattePill(x + pad, homeY, mw - pad * 2, homeH, 10, 'rgba(22, 36, 58, 0.96)', 'rgba(125, 211, 252, 0.45)');
       ctx.fillStyle = '#bae6fd';
       ctx.font = `800 ${fs - 0.5}px system-ui`;
@@ -3854,7 +3886,7 @@ export class CanvasUiRenderer {
       this.hitRects.push({ id: 'home', x: x + pad, y: homeY, w: mw - pad * 2, h: homeH });
 
       // 4. Isolated Low-Contrast Destructive Footer (separated by hairline + triggers 2-step confirmation!)
-      const divY = homeY + homeH + (compact ? 18 : 15);
+      const divY = homeY + homeH + (compact ? 23 : 15);
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -3862,13 +3894,13 @@ export class CanvasUiRenderer {
       ctx.lineTo(x + mw - pad - 12, divY);
       ctx.stroke();
 
-      const rstW = compact ? 156 : 138;
-      const rstH = compact ? 34 : 30;
+      const rstW = compact ? 220 : 138;
+      const rstH = compact ? 48 : 30;
       const rstX = (w - rstW) / 2;
       const rstY = divY + (compact ? 14 : 11);
       this.drawMattePill(rstX, rstY, rstW, rstH, 8, 'rgba(30, 18, 24, 0.72)', 'rgba(251, 113, 133, 0.34)');
       ctx.fillStyle = '#fda4af';
-      ctx.font = `700 ${compact ? 13 : 12}px system-ui`;
+      ctx.font = `700 ${compact ? 18 : 12}px system-ui`;
       ctx.fillText('放弃并重新开始', w / 2, rstY + rstH * 0.66);
       this.hitRects.push({ id: 'request_restart', x: rstX, y: rstY, w: rstW, h: rstH });
     } else {
@@ -3880,11 +3912,11 @@ export class CanvasUiRenderer {
       const cellH = compact ? 56 : 46;
       const stats: ReadonlyArray<[string, string, string]> = [
         ['本局能量分', `⚡ ${engine.score.toLocaleString('en-US')}`, '#fef08a'],
-        ['抵达战区', `第 ${engine.district} 战区`, '#7dd3fc'],
+        [extracted ? '本局最高区' : '抵达战区', `第 ${engine.district} 战区`, '#7dd3fc'],
         ['击破 Boss', `${engine.runBossesDefeated} 座`, '#fb923c'],
         ['拆毁建筑', `${engine.totalBuildingsDestroyed} 栋`, '#e2e8f0'],
         ['核心合成 / 连合', engine.runMerges > 0 ? `${engine.runMerges} 次 · 最高${Math.max(1, engine.runMaxChain)}连` : '0 次', '#c084fc'],
-        ['本局赏金', `+${engine.lastRunCoins} 金币 (累计 ${save.coins})`, '#4ade80'],
+        [extracted ? '带回金币' : '本局赏金', `+${engine.lastRunCoins} 金币 (累计 ${save.coins})`, '#4ade80'],
       ];
       stats.forEach(([label, val, col], idx) => {
         const colIdx = idx % 2;
@@ -3898,18 +3930,18 @@ export class CanvasUiRenderer {
         this.strokeRounded(cx, cy, cellW, cellH, 9);
         ctx.textAlign = 'left';
         ctx.fillStyle = '#94a3b8';
-        ctx.font = `700 ${compact ? 12.5 : 11}px system-ui`;
+        ctx.font = `700 ${compact ? 16 : 11}px system-ui`;
         ctx.fillText(label, cx + 10, cy + (compact ? 20 : 16));
         ctx.fillStyle = col;
-        ctx.font = `900 ${compact ? 16 : 13.5}px system-ui`;
+        ctx.font = `900 ${compact ? 21 : 13.5}px system-ui`;
         ctx.fillText(val, cx + 10, cy + (compact ? 44 : 36), cellW - 20);
       });
 
       let btnY = gridY + 3 * (cellH + cellGap) + 12;
-      const bh = compact ? 50 : 42;
-      const step = compact ? 60 : 50;
-      const fs = compact ? 18 : 14.5;
-      if (this.adsAvailable && !engine.reviveUsed) {
+      const bh = compact ? 60 : 42;
+      const step = compact ? 72 : 50;
+      const fs = compact ? 23 : 14.5;
+      if (canRevive) {
         const previewCnt = engine.revivePreviewSegmentCount;
         const curCnt = engine.serpent.segments.length;
         const reviveLabel = previewCnt > curCnt
@@ -3918,8 +3950,8 @@ export class CanvasUiRenderer {
         this.addButton('revive_ad', x + 32, btnY, mw - 64, bh, reviveLabel, '#fb923c', '#ea580c', '#ffffff', fs);
         btnY += step;
       }
-      if (this.adsAvailable && canDouble) {
-        this.addButton('double_coins_ad', x + 32, btnY, mw - 64, bh, `▶ 看广告本局金币 ×2（+${engine.lastRunCoins}）`, '#fde047', '#ca8a04', INK, fs);
+      if (canDouble) {
+        this.addButton('double_coins_ad', x + 32, btnY, mw - 64, bh, `▶ 看广告领双倍赏金（+${engine.lastRunBattleCoins} 金币）`, '#fde047', '#ca8a04', INK, fs);
         btnY += step;
       }
       const halfW = (mw - 74) / 2;
@@ -3934,7 +3966,7 @@ export class CanvasUiRenderer {
     this.drawBackdrop(w, h);
     const compact = h > w;
     const mw = compact ? w - 28 : Math.min(520, w - 32);
-    const mh = compact ? 592 : 498;
+    const mh = compact ? 604 : 534;
     const x = (w - mw) / 2;
     const y = (h - mh) / 2;
     const ctx = this.ctx;
@@ -4003,6 +4035,15 @@ export class CanvasUiRenderer {
       compact ? 16 : 13.5,
     );
     this.addButton('replay_tutorial', x + 28 + halfW, cy, halfW, btnH, '重看新手引导', '#8b5cf6', '#6d28d9', '#ffffff', compact ? 16 : 13.5);
+    cy += btnH + 14;
+
+    const preset = save.settings.cameraZoomPreset ?? 'standard';
+    const name = { standard: '标准', wide: '广角', panoramic: '全景' }[preset];
+    this.addButton('cycle_zoom', x + 18, cy, halfW, btnH, `视野 · ${name} ${zoomLabel(preset)}`,
+      '#0e7490', '#164e63', '#fff', compact ? 19 : 14);
+    this.addButton('toggle_auto_zoom', x + 28 + halfW, cy, halfW, btnH,
+      '自动微缩放 · ' + (save.settings.autoZoom === undefined ? '经典' : save.settings.autoZoom ? '开' : '关'),
+      save.settings.autoZoom ? '#059669' : '#475569', '#1e293b', '#fff', compact ? 19 : 14);
     cy += btnH + 14;
 
     // Cloud Sync + Offline Save Code (RGC1) Cross-Device Backup Section

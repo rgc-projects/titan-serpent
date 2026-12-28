@@ -894,9 +894,10 @@ export class ArmoryHangarRenderer {
     const pedW = Math.min(consoleMaxW, Math.round((portrait ? 356 : 520) * s));
     const pedX = (w - pedW) / 2;
     this.recycleZone = { x: pedX - 24 * s, y: pedY - 12 * s, w: pedW + 48 * s, h: pedH + holoCardH + 24 * s };
-    const hcGapPre = Math.round((portrait ? 6 : 14) * s);
-    const hcWPre = (consoleMaxW - hcGapPre * 3) / 4;
-    this.rollCardCenter = { x: cx0 + hcWPre / 2, y: holoCardY + holoCardH * 0.45 };
+    const cardCount = host.adsAvailable ? 5 : 4;
+    const hcGap = Math.round((portrait ? 6 : 14) * s);
+    const hcW = (consoleMaxW - hcGap * (cardCount - 1)) / cardCount;
+    this.rollCardCenter = { x: cx0 + hcW / 2, y: holoCardY + holoCardH * 0.45 };
 
     const stageTop = skinBarY + skinBarH + Math.round(8 * s);
     const stageBot = pedY - Math.round(8 * s);
@@ -1386,7 +1387,7 @@ export class ArmoryHangarRenderer {
       ctx.restore();
     }
 
-    // ==================== 7. 4 CHAMFERED HOLO-CARDS ====================
+    // ==================== 7. CHAMFERED HOLO-CARDS ====================
     const fullCap = a.unlockedSlots >= ARMORY_MAX_SLOTS;
     const expandCost = armory.nextExpandPackCost;
     const sellRefund = selected ? getCoreSellValue(selected.color, selected.tier) : 0;
@@ -1443,8 +1444,15 @@ export class ArmoryHangarRenderer {
       card4,
     ];
 
-    const hcGap = Math.round((portrait ? 6 : 14) * s);
-    const hcW = (consoleMaxW - hcGap * 3) / 4;
+    if (host.adsAvailable) {
+      const { remaining, cooldown } = armory.adRollStatus();
+      const ready = remaining && !cooldown;
+      holoCards.splice(1, 0, {
+        id: 'armory:ad_roll', title: '免费广告抽核', glyph: 'ad',
+        price: !remaining ? '今日 0/3' : (cooldown ? cooldown + 's · ' : '▶ 剩余 ') + remaining + '/3',
+        accent: ready ? '#2dd4bf' : '#64748b', priceCol: ready ? '#fde047' : '#cbd5e1',
+      });
+    }
     const cut = Math.round(11 * s);
     holoCards.forEach((card, i) => {
       const x = cx0 + i * (hcW + hcGap);

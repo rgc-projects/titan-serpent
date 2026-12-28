@@ -78,6 +78,22 @@ export class RewardDropSystem {
 
   get nextDropId(): number { return this.nextId; }
 
+  // Tactical supplies have their own slot. They must not displace or truncate queued loot.
+  private get activeRewards(): number {
+    let count = 0;
+    for (const d of this.field) if (d.source !== 'ambient' && d.source !== 'tactical') count++;
+    return count;
+  }
+
+  addTactical(color: RewardCore['color'], sector: number, ttl = REWARD_LIFETIME): void {
+    const { x, y } = escortPosition(this.view, this.field, 0, 1);
+    const drop = this.spawn({ color, tier: 2, source: 'tactical', rewardBatchId: 'tactical:' + sector },
+      x, y, this.view.serpent.headAngle);
+    drop.tacticalSector = sector;
+    drop.ttl = Math.min(ttl, REWARD_LIFETIME);
+    this.notifySpawned(drop);
+  }
+
   addAmbient(core: RewardCore, x: number, y: number, angle: number, held?: number): AirdropCore {
     if (this.ambientCount >= MAX_AMBIENT_DROPS) {
       const index = this.field.findIndex(d => d.source === 'ambient' && d.id !== held);
@@ -111,7 +127,7 @@ export class RewardDropSystem {
   /** Reserve a batch atomically. A rejected batch can be retried without duplicating cores. */
   commit(batch: RewardBatch): boolean {
     if (batch.committed || this.committed.has(batch.id)) return false;
-    const active = this.field.length - this.ambientCount;
+    const active = this.activeRewards;
     if (active + this.rewardQueue.length + batch.cores.length > MAX_REWARD_DROPS + MAX_REWARD_QUEUE) return false;
     batch.committed = true;
     this.committed.add(batch.id);
@@ -121,11 +137,11 @@ export class RewardDropSystem {
   }
 
   refill(): void {
-    if (this.rewardQueue.length && this.field.length - this.ambientCount < MAX_REWARD_DROPS) this.distribute([]);
+    if (this.rewardQueue.length && this.activeRewards < MAX_REWARD_DROPS) this.distribute([]);
   }
 
   private distribute(incoming: Pending[]): void {
-    const active = this.field.length - this.ambientCount;
+    const active = this.activeRewards;
     const pending = this.rewardQueue.splice(0).concat(incoming);
     const count = Math.min(MAX_REWARD_DROPS, active + pending.length);
     const spawned: AirdropCore[] = [];

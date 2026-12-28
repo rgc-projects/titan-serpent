@@ -1,7 +1,7 @@
 import {
   ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, PURPLE_COST, REINFORCEMENTS,
   computeArmoryMaxCapacity, computeArmoryUsedCapacity, generateArmoryTemplate, getArmoryExpandPackCost,
-  getCoreSellValue, isAdDate, isStartSectorUnlocked, isSupport, normalizeArmory, validateArmorySlots,
+  getCoreSellValue, isAdDate, localDay, isStartSectorUnlocked, isSupport, normalizeArmory, validateArmorySlots,
   type ArmoryTemplate, type StartSector,
 } from '../data/armory';
 import type { GameSaveV2 } from '../save';
@@ -79,6 +79,24 @@ export class ArmorySystem {
     return Math.max(0, this.state.unlockedSlots - this.state.slots.length);
   }
 
+  adRollStatus(now = Date.now()) {
+    const date = localDay(now);
+    const a = this.state;
+    const used = date > a.dailyAdRollsDate ? 0 : date === a.dailyAdRollsDate ? a.dailyAdRollsUsed : 3;
+    return { date, used, remaining: 3 - used, cooldown: Math.max(0, Math.ceil((a.adRollReadyAt - now) / 1000)) };
+  }
+
+  claimAdRoll(coins: number, now = Date.now(), rng = Math.random): CoreRollResult | null {
+    const { date, used, remaining, cooldown } = this.adRollStatus(now);
+    if (!remaining || cooldown) return null;
+    const result = this.drawCore(coins, rng, true);
+    if (!result.ok) return null;
+    this.state.dailyAdRollsDate = date;
+    this.state.dailyAdRollsUsed = used + 1;
+    this.state.adRollReadyAt = now + 120_000;
+    return result;
+  }
+
   get rollCost(): number {
     return (this.state.freeRolls ?? 0) > 0 ? 0 : CORE_ROLL_COST;
   }
@@ -143,7 +161,11 @@ export class ArmorySystem {
    * - Safely refunds the previous pending core's recycle value if the player re-rolls before docking.
    */
   rollCore(coins: number, rng: () => number = Math.random): CoreRollResult {
-    const hasFree = (this.state.freeRolls ?? 0) > 0;
+    return this.drawCore(coins, rng, false);
+  }
+
+  private drawCore(coins: number, rng: () => number, ad: boolean): CoreRollResult {
+    const hasFree = ad || (this.state.freeRolls ?? 0) > 0;
     const cost = hasFree ? 0 : CORE_ROLL_COST;
     const replacedPendingRefund = this.state.pendingCore
       ? getCoreSellValue(this.state.pendingCore.color, this.state.pendingCore.tier)
@@ -191,7 +213,7 @@ export class ArmorySystem {
     const core: SegmentSeed = { color, tier };
     this.state.shieldPity = color === 'shield' ? 0 : misses + 1;
     this.state.pendingCore = core;
-    if (hasFree) this.state.freeRolls = Math.max(0, (this.state.freeRolls ?? 1) - 1);
+    if (hasFree && !ad) this.state.freeRolls = Math.max(0, (this.state.freeRolls ?? 1) - 1);
     return {
       ok: true,
       coins: coins + replacedPendingRefund - cost,

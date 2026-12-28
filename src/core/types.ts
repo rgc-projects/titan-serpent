@@ -186,12 +186,13 @@ export interface TraySlot {
 }
 
 export type QuickDockPolicy = 'expand' | 'merge' | 'free_mix';
-export type DropSource = 'ambient' | 'starter' | 'elite' | 'vault' | 'spire' | 'boss' | 'rescue' | 'vanguard';
+export type DropSource = 'ambient' | 'starter' | 'elite' | 'vault' | 'spire' | 'boss' | 'rescue' | 'vanguard' | 'tactical';
 export interface AirdropCore {
   id: number;
   color: CoreColor;
   source: DropSource;
   rewardBatchId?: string;
+  tacticalSector?: number;
   escortAngle?: number;
   escortRadius?: number;
   tier: 1 | 2;
