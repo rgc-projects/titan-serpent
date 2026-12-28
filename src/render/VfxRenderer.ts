@@ -524,90 +524,101 @@ export class VfxRenderer {
             ctx.fill();
           }
         } else if (fx.kind === 'heal' && skin === 'cyber') {
-          // Cyber Nano Matrix: bright converging emerald-cyan brackets + crisp outlined '+' emblem
-          const cr = fx.radius * (1.12 - p * 0.52);
+          // Cyber Nano-Grid Reassembly: translucent cyan-mint converging brackets + rising micro-sparks + luminous vector cross
+          const cr = fx.radius * (0.98 - p * 0.44);
+          const rot = p * 0.55;
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
-          const hg = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, fx.radius * 0.95);
-          hg.addColorStop(0, 'rgba(45, 212, 191, 0.36)');
-          hg.addColorStop(1, 'rgba(45, 212, 191, 0)');
-          ctx.fillStyle = hg;
-          ctx.beginPath();
-          ctx.arc(fx.x, fx.y, fx.radius * 0.95, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
+          ctx.lineCap = 'round';
           ctx.strokeStyle = '#5eead4';
-          ctx.lineWidth = 3.2;
+          ctx.lineWidth = 1.8;
+          ctx.globalAlpha = fade * 0.82;
           for (let k = 0; k < 4; k += 1) {
-            const a = (k * Math.PI) / 2 + Math.PI / 4;
+            const a = rot + (k * Math.PI) / 2 + Math.PI / 4;
             ctx.beginPath();
-            ctx.arc(fx.x, fx.y, cr, a - 0.38, a + 0.38);
+            ctx.arc(fx.x, fx.y, cr, a - 0.30, a + 0.30);
             ctx.stroke();
           }
-          ctx.font = '900 22px system-ui';
-          ctx.textAlign = 'center';
-          ctx.strokeStyle = '#042f2e';
-          ctx.lineWidth = 4.2;
-          ctx.strokeText('+', fx.x, fx.y - 8 - p * 28);
-          ctx.fillStyle = '#5eead4';
-          ctx.fillText('+', fx.x, fx.y - 8 - p * 28);
+          ctx.fillStyle = '#ccfbf1';
+          ctx.globalAlpha = fade * 0.9;
+          for (let k = 0; k < 3 && this.particles > 0; k += 1, this.particles -= 1) {
+            const sx = fx.x + (k - 1) * fx.radius * 0.34;
+            const sy = fx.y + 5 - p * (16 + k * 5);
+            ctx.fillRect(sx - 1.2, sy - 1.2, 2.4, 2.4);
+          }
+          this.drawVectorHealCross(ctx, fx.x, fx.y - 6 - p * 20, 5.2, '#2dd4bf', '#f0fdfa', fade);
+          ctx.restore();
         } else if (fx.kind === 'heal' && skin === 'alien') {
-          // Alien Symbiont: luminous emerald life-aura + inward motes + crisp outlined '+'
+          // Alien Symbiont Regeneration: delicate cellular shimmer + inward bio-spores + luminous vector cross
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
-          const ag = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, fx.radius * 0.95);
-          ag.addColorStop(0, 'rgba(74, 222, 128, 0.38)');
-          ag.addColorStop(1, 'rgba(74, 222, 128, 0)');
-          ctx.fillStyle = ag;
-          ctx.beginPath();
-          ctx.arc(fx.x, fx.y, fx.radius * 0.95, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-          ctx.beginPath();
-          ctx.arc(fx.x, fx.y, fx.radius * (1.02 - p * 0.42), 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(134, 239, 172, 0.82)';
-          ctx.lineWidth = 2.8;
-          ctx.stroke();
-          ctx.fillStyle = '#bef264';
-          for (let k = 0; k < 5 && this.particles > 0; k += 1, this.particles -= 1) {
-            const a = (k / 5) * Math.PI * 2 + p * 2.4;
-            const dist = fx.radius * (1 - p * 0.72);
+          ctx.lineCap = 'round';
+          const ar = fx.radius * (0.94 - p * 0.38);
+          ctx.strokeStyle = '#86efac';
+          ctx.lineWidth = 1.5;
+          ctx.globalAlpha = fade * 0.52;
+          for (let k = 0; k < 2; k += 1) {
+            const a = p * 1.4 + k * Math.PI;
             ctx.beginPath();
-            ctx.arc(fx.x + Math.cos(a) * dist, fx.y + Math.sin(a) * dist, 3.8 * fade + 1.5, 0, Math.PI * 2);
+            ctx.arc(fx.x, fx.y, ar, a, a + 1.15);
+            ctx.stroke();
+          }
+          for (let k = 0; k < 5 && this.particles > 0; k += 1, this.particles -= 1) {
+            const a = (k / 5) * Math.PI * 2 + p * 2.5;
+            const dist = fx.radius * (0.92 - p * 0.68);
+            const mx = fx.x + Math.cos(a) * dist;
+            const my = fx.y + Math.sin(a) * dist;
+            ctx.globalAlpha = fade * 0.85;
+            ctx.fillStyle = '#bef264';
+            ctx.beginPath();
+            ctx.arc(mx, my, 2.3 * fade + 1.0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#f7fee7';
+            ctx.beginPath();
+            ctx.arc(mx, my, 1.0, 0, Math.PI * 2);
             ctx.fill();
           }
-          ctx.font = '900 22px system-ui';
-          ctx.textAlign = 'center';
-          ctx.strokeStyle = '#052e16';
-          ctx.lineWidth = 4.2;
-          ctx.strokeText('+', fx.x, fx.y - 8 - p * 28);
-          ctx.fillStyle = '#86efac';
-          ctx.fillText('+', fx.x, fx.y - 8 - p * 28);
+          this.drawVectorHealCross(ctx, fx.x, fx.y - 6 - p * 20, 5.0, '#4ade80', '#f0fdf4', fade);
+          ctx.restore();
         } else {
           if (fx.kind === 'heal') {
+            // Industrial Nano-Weld Repair: segmented glass-like calibration arcs + weld-spark motes + luminous vector cross
+            const ir = fx.radius * (0.96 - p * 0.40);
+            const rot = -p * 0.85;
             ctx.save();
             ctx.globalCompositeOperation = 'lighter';
-            const ig = ctx.createRadialGradient(fx.x, fx.y, 2, fx.x, fx.y, rad * 1.05);
-            ig.addColorStop(0, 'rgba(74, 222, 128, 0.40)');
-            ig.addColorStop(0.65, 'rgba(34, 197, 94, 0.22)');
-            ig.addColorStop(1, 'rgba(34, 197, 94, 0)');
-            ctx.fillStyle = ig;
-            ctx.beginPath();
-            ctx.arc(fx.x, fx.y, rad * 1.05, 0, Math.PI * 2);
-            ctx.fill();
+            ctx.lineCap = 'round';
+            ctx.strokeStyle = '#6ee7b7';
+            ctx.lineWidth = 1.7;
+            ctx.globalAlpha = fade * 0.76;
+            for (let k = 0; k < 3; k += 1) {
+              const a = rot + (k * Math.PI * 2) / 3;
+              ctx.beginPath();
+              ctx.arc(fx.x, fx.y, ir, a, a + 0.72);
+              ctx.stroke();
+              // Bright specular leading tip matching the blue shield's translucent glass highlight language
+              const tx = fx.x + Math.cos(a + 0.72) * ir;
+              const ty = fx.y + Math.sin(a + 0.72) * ir;
+              ctx.fillStyle = '#ecfdf5';
+              ctx.globalAlpha = fade * 0.92;
+              ctx.beginPath();
+              ctx.arc(tx, ty, 1.6, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.globalAlpha = fade * 0.76;
+            }
+            for (let k = 0; k < 3 && this.particles > 0; k += 1, this.particles -= 1) {
+              const a = (k * Math.PI * 2) / 3 + 0.5 + p * 1.1;
+              const dist = fx.radius * (0.78 - p * 0.46);
+              const mx = fx.x + Math.cos(a) * dist;
+              const my = fx.y + Math.sin(a) * dist - p * 10;
+              ctx.fillStyle = '#a7f3d0';
+              ctx.globalAlpha = fade * 0.84;
+              ctx.beginPath();
+              ctx.arc(mx, my, 1.8 * fade + 0.7, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            this.drawVectorHealCross(ctx, fx.x, fx.y - 6 - p * 20, 5.2, '#34d399', '#ecfdf5', fade);
             ctx.restore();
-            ctx.beginPath();
-            ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
-            ctx.strokeStyle = '#4ade80';
-            ctx.lineWidth = 3.8 * fade + 1.4;
-            ctx.stroke();
-            ctx.font = '900 23px system-ui';
-            ctx.textAlign = 'center';
-            ctx.strokeStyle = '#052e16';
-            ctx.lineWidth = 4.5;
-            ctx.strokeText('+', fx.x, fx.y - 8 - p * 30);
-            ctx.fillStyle = '#86efac';
-            ctx.fillText('+', fx.x, fx.y - 8 - p * 30);
           } else {
             ctx.beginPath();
             ctx.arc(fx.x, fx.y, rad, 0, Math.PI * 2);
@@ -1114,6 +1125,32 @@ export class VfxRenderer {
     ctx.fillStyle = textGrad;
     ctx.fillText(`★ ${tier}`, 0, 6.5);
     ctx.restore();
+  }
+
+  private drawVectorHealCross(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    arm: number,
+    glowColor: string,
+    coreColor: string,
+    fade: number,
+  ): void {
+    // Crisp luminous two-pass vector cross (outer soft glow + white-mint core), zero heavy cartoon font outlines
+    ctx.beginPath();
+    ctx.moveTo(x - arm, y);
+    ctx.lineTo(x + arm, y);
+    ctx.moveTo(x, y - arm);
+    ctx.lineTo(x, y + arm);
+    ctx.strokeStyle = glowColor;
+    ctx.lineWidth = 4.0;
+    ctx.globalAlpha = fade * 0.42;
+    ctx.stroke();
+
+    ctx.strokeStyle = coreColor;
+    ctx.lineWidth = 1.8;
+    ctx.globalAlpha = fade * 0.92;
+    ctx.stroke();
   }
 
   private drawRitualPod(x: number, y: number, size: number, color: CoreColor, rot: number, scaleX = 1, scaleY = 1, skin: ThemeId = 'industrial'): void {

@@ -737,7 +737,7 @@ describe('V2.6 Endless Scaling, Multi-Boss Fleet, Orbital Carryover & Severance'
     engine.update(1 / 60);
     const healFx = engine.combat.vfx.filter((v) => v.kind === 'heal');
     expect(healFx.length).toBeGreaterThanOrEqual(2);
-    expect(healFx.some((v) => v.radius >= 38 && v.maxTtl >= 0.5)).toBe(true);
+    expect(healFx.some((v) => v.radius >= 28 && v.maxTtl >= 0.42)).toBe(true);
 
     // Render portrait HUD with simulated TapTap capsule top safeArea and full-screen bottom safeArea
     const drawnTexts: string[] = [];

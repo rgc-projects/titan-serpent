@@ -1909,12 +1909,12 @@ export class CombatSystem {
         for (const f of this.vfx) if (f.kind === 'heal') activeHealVfx += 1;
         const maxHealVfx = serpent.segments.length >= 40 ? 8 : 14;
         if (activeHealVfx < maxHealVfx) {
-          this.pushVfx('heal', seg.x, seg.y, 32, '#4ade80', 0.40);
+          this.pushVfx('heal', seg.x, seg.y, 26, '#6ee7b7', 0.36);
           activeHealVfx += 1;
         }
         for (const t of healed) {
           if (t.healedHp <= 0 || activeHealVfx >= maxHealVfx) continue;
-          this.pushVfx('heal', t.x, t.y, 40, '#35cb7e', 0.55);
+          this.pushVfx('heal', t.x, t.y, 31, '#34d399', 0.46);
           activeHealVfx += 1;
         }
         seg.fireCooldown = spec.cooldown;

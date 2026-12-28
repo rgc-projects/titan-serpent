@@ -462,6 +462,10 @@ export class GlowBatchRenderer {
         this.stamp(tone, f.x, f.y, f.radius * 1.25, a);
         this.stamp('white', f.x, f.y, f.radius * a * 1.23, a * a * 2);
         this.stamp('white', f.x, f.y, f.radius * 1.63, a ** 4, f.radius * 0.22);
+      } else if (f.kind === 'heal') {
+        const tone: Tint = engine.activeSerpent === 'cyber' ? 'cyan' : 'green';
+        this.stamp(tone, f.x, f.y, f.radius * (0.86 + (1 - a) * 0.16), a * 0.30);
+        this.stamp('white', f.x, f.y, f.radius * 0.30, a * a * 0.24);
       } else if (f.kind === 'floating_text' && f.text?.startsWith('+')) {
         this.stamp('orange', f.x, f.y - (1 - a) * 60, 72, a * 0.42, 26);
       }
