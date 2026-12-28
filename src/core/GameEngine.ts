@@ -117,6 +117,7 @@ export class GameEngine {
   runMerges = 0;
   runMaxChain = 0;
   reviveUsed = false;
+  private lastRunTopUpCoins = 0;
   doubleCoinsClaimed = false;
   tutorialCompleted = false;
   /** Interactive first-run tutorial stage: 0=drag airdrop, 1=merge/mix, 2=focus/boost, 3=done */
@@ -541,6 +542,7 @@ export class GameEngine {
     this.recentDropColors = [];
     this.ambientShieldPity = 0;
     this.reviveUsed = false;
+    this.lastRunTopUpCoins = 0;
     this.doubleCoinsClaimed = false;
     this.tutorialStep = this.tutorialCompleted || (import.meta.env.DEV && this.devRules) ? 3 : 0;
     this.tutorialStepTimer = 0;
@@ -1110,7 +1112,8 @@ export class GameEngine {
 
   claimDoubleCoinsWithAd(save: GameSaveV2): number {
     if (this.phase !== 'gameover' || this.doubleCoinsClaimed) return 0;
-    const bonus = Math.max(0, this.lastRunCoins);
+    // Strictly double ONLY genuine battle coins — never double the first-5-runs starter guarantee top-up!
+    const bonus = Math.max(0, this.lastRunCoins - this.lastRunTopUpCoins);
     if (bonus <= 0) return 0;
     this.doubleCoinsClaimed = true;
     save.coins += bonus;
@@ -1129,6 +1132,23 @@ export class GameEngine {
       this.tutorialStep = 0;
       this.tutorialStepTimer = 0;
     }
+  }
+
+  /** Safely syncs cloud-merged permanent meta state into engine mid-battle without interrupting active combat! */
+  syncMetaFromSave(save: GameSaveV2): void {
+    this.armory.hydrate(save);
+    this.upgrades = { ...save.upgrades };
+    this.tech = { ...save.tech };
+    this.unlockedThemes = [...save.unlockedThemes];
+    this.themeAdProgress = { ...save.themeAdProgress };
+    const serpSet = new Set<SerpentId>(['industrial', ...this.unlockedThemes, ...(save.unlockedSerpents ?? [])]);
+    this.unlockedSerpents = Array.from(serpSet);
+    this.serpentAdProgress = {
+      industrial: 0,
+      cyber: save.serpentAdProgress?.cyber ?? 0,
+      alien: save.serpentAdProgress?.alien ?? 0,
+    };
+    this.tutorialCompleted = this.tutorialCompleted || save.tutorialCompleted === true;
   }
 
   hydrateFromSave(save: GameSaveV2): void {
@@ -1242,6 +1262,8 @@ export class GameEngine {
     this.recentDropColors = [];
     this.ambientShieldPity = Math.max(0, Math.min(12, Math.floor(snapshot.ambientShieldPity ?? 0)));
     this.reviveUsed = snapshot.reviveUsed;
+    // Separate any prior starter top-up from genuine battle-credited coins on resume
+    this.lastRunTopUpCoins = Math.max(0, Math.floor(snapshot.lastRunCoins) - Math.max(0, Math.floor(snapshot.economy.settlement.creditedCoins)));
     this.doubleCoinsClaimed = false;
     this.tutorialStep = 3;
     this.tutorialCompleted = true;
@@ -1343,11 +1365,7 @@ export class GameEngine {
     this.armory.bestDistrict = save.bestDistrict;
     this.armory.applyToSave(save);
     save.settings.quickDockPolicy = this.quickDockPolicy;
-    if (reason === 'checkpoint') {
-      save.activeRun = this.captureRunSnapshot();
-    } else if (bankRunCoins) {
-      save.activeRun = null;
-    }
+    // CRITICAL: settle wallet BEFORE capturing activeRun snapshot so creditedCoins is persisted idempotently!
     if (bankRunCoins) {
       const settled = this.economy.settleIntoWallet({
         walletBefore: save.coins,
@@ -1358,12 +1376,19 @@ export class GameEngine {
       if (settled.deltaCoins > 0) {
         save.coins += settled.deltaCoins;
         this.lastRunCoins += settled.deltaCoins;
+        this.lastRunTopUpCoins += Math.max(0, settled.topUp);
       }
       if (settled.incrementRunCount) {
         save.totalRuns += 1;
       }
       this.runCoins = this.economy.getTotalEarnedCoins(this.upgrades.bounty);
     }
+    if (reason === 'checkpoint') {
+      save.activeRun = this.captureRunSnapshot();
+    } else if (bankRunCoins) {
+      save.activeRun = null;
+    }
+    save.revision = (save.revision ?? 0) + 1;
     return save;
   }
 
@@ -1753,7 +1778,7 @@ export class GameEngine {
       }
       d.phase = d.dropHeight > 0 ? 'descending' : d.ttl <= 3.0 ? 'expiring' : 'landed';
 
-      // 1. Colossatron-style Twin-Thruster Flanking Escort: hover comfortably beside the serpent!
+      // 1. Twin-Thruster Flanking Escort: hover comfortably beside the serpent!
       const age = d.maxTtl - d.ttl;
       const flankAng = d.escortAngle === undefined
         ? (d.id * 2.399) + Math.sin(age * 0.45 + d.id) * 0.35

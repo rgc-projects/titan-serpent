@@ -2,8 +2,9 @@ import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
-import { createDefaultSave, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createArmoryActions } from '../armoryActions';
+import { createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -83,18 +84,29 @@ async function bootstrapMiniGame(): Promise<void> {
     right: insets.right * sx,
   });
 
+  let services: ReturnType<typeof createPlatformServices> | null = null;
   const cloudSync = sdk.storage.createCloudSync({
     schemaVersion: 2,
     readLocal: () => save,
+    merge: mergeGameSaves,
     writeLocal: (next) => {
       save = next;
       localStore.save(next);
-      engine.hydrateFromSave(save);
-      applyAudioSettings();
+      if (engine.phase === 'title' || engine.phase === 'gameover') {
+        engine.hydrateFromSave(save);
+        applyAudioSettings();
+      } else {
+        engine.syncMetaFromSave(save);
+      }
+      services?.syncAll(save);
+      services?.submitScores(save);
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
-      && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0,
-    scoreProgress: (value) => value.bestScore + value.bestDistrict * 500 + value.coins + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory),
+      && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
+      && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
+    scoreProgress: (value) => value.bestScore + value.bestDistrict * 1000 + value.coins
+      + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory)
+      + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
   void cloudSync.pullAndMerge();
 
@@ -127,22 +139,60 @@ async function bootstrapMiniGame(): Promise<void> {
   const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
     if (save.settings.vibration) sdk.platform.vibrate(level);
   };
+  services = createPlatformServices({
+    sdk,
+    persist,
+    onUnlockToast: (def) => {
+      sound.playUpgrade();
+      showToast(`🏆 成就解锁：${def.title}`);
+    },
+    onNotice: showToast,
+    getCloudSnapshot: () => cloudSync.getSnapshot(),
+  });
+  ui.honorsState = services.honors;
+  cloudSync.subscribe((snap) => services?.updateCloudSnapshot(snap));
+  services.syncAll(save);
+  services.submitScores(save);
+  const maxSegTier = (): number => engine.serpent.segments.reduce((m, seg) => Math.max(m, seg.tier), 1);
   engine.events.on('run:started', () => {
     checkpointPersist(true);
+    services.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
   });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
+    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services.submitScores(save);
+    services.track('run_gameover', { district: engine.district, score: engine.score });
   });
   engine.events.on('district:cleared', () => {
     checkpointPersist(true);
+    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services.submitScores(save);
+    services.track('district_clear', { district: engine.district, score: engine.score });
     void cloudSync.push();
   });
   engine.events.on('core:merged', () => {
     triggerVibrate('medium');
     checkpointPersist(false);
+    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
   });
-  engine.events.on('core:mixed', () => checkpointPersist(false));
-  engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
+  engine.events.on('core:mixed', () => {
+    checkpointPersist(false);
+    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
+  });
+  engine.events.on('boss:dying', () => {
+    services.syncAll(save, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
+    services.track('boss_defeat', { district: engine.district });
+  });
+  engine.events.on('orbital:impact', () => {
+    if (engine.phase === 'playing' && engine.serpent.headCoreHp > 0) {
+      services.syncAll(save, { orbitalSurvivedDelta: 1 });
+    }
+  });
+  engine.events.on('building:destroyed', () => {
+    triggerVibrate('heavy');
+    services.syncAll(save, { buildingsDelta: 1 });
+  });
 
   const resetTouchInput = (): void => {
     ui.cancelArmoryDrag();
@@ -161,6 +211,7 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.phase = 'paused';
     }
     checkpointPersist(true);
+    services?.flushPendingSteps();
   };
   const handleShow = (): void => {
     sound.resume();
@@ -175,7 +226,7 @@ async function bootstrapMiniGame(): Promise<void> {
     y: (t.clientY / Math.max(1, sys.windowHeight)) * engine.viewHeight,
   });
 
-  const armoryAction = createArmoryActions(engine, ui, () => save, persist, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
     else if (ev === 'hover_sell') sound.playCoreHover('sell');
@@ -279,6 +330,14 @@ async function bootstrapMiniGame(): Promise<void> {
     else if (action === 'open_upgrades') modal = 'upgrades';
     else if (action === 'open_settings') modal = 'settings';
     else if (action === 'open_privacy') modal = 'privacy';
+    else if (action === 'open_honors') { modal = 'honors'; services.syncAll(save); void services.refreshLeaderboard(); }
+    else if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); }
+    else if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); }
+    else if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); }
+    else if (action === 'honors_board_sector') { void services.refreshLeaderboard('bestDistrict'); }
+    else if (action === 'open_native_board') { void services.openNativeBoard(); }
+    else if (action === 'open_native_ach') { void services.openNativeAchievements(); }
+    else if (action === 'cloud_sync_now') { void services.syncCloudNow(() => cloudSync.pullAndMerge({ manual: true })); }
     else if (action === 'upgrade_tab:core') ui.setUpgradeTab('core');
     else if (action === 'upgrade_tab:tech') ui.setUpgradeTab('tech');
     else if (action === 'open_recipes') {
@@ -295,7 +354,7 @@ async function bootstrapMiniGame(): Promise<void> {
         engine.phase = 'playing';
       }
     }
-    else if (action === 'boost') engine.activateBoost();
+    else if (action === 'boost') { if (engine.activateBoost()) triggerVibrate('medium'); }
     else if (action === 'skip_tutorial') { engine.completeTutorial(); persist(false); showToast('引导已完成'); }
     else if (action === 'replay_tutorial') { engine.resetTutorial(); save.tutorialCompleted = false; persist(false); modal = 'none'; showToast('下次开局将重播引导'); }
     else if (action === 'bgm_down') { save.settings.bgmVolume = Math.max(0, Math.round((save.settings.bgmVolume - 0.2) * 10) / 10); applyAudioSettings(); persist(false); }
@@ -342,8 +401,8 @@ async function bootstrapMiniGame(): Promise<void> {
     }
     else if (action.startsWith('select_theme:')) { engine.setActiveTheme(action.slice(13) as ThemeId); persist(false); }
     else if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; const ok = !ui.adsAvailable || (await sdk.ads.showRewarded(`trial_${id}`)).rewarded; if (ok && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } }
-    else if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; const res = await sdk.ads.showRewarded(`unlock_${id}`); if (res.rewarded) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(false); } }
-    else if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const p = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= p.unlockCoins; engine.setActiveTheme(id); persist(false); } }
+    else if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; const res = await sdk.ads.showRewarded(`unlock_${id}`); if (res.rewarded) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(false); services.syncAll(save); } }
+    else if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const p = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= p.unlockCoins; engine.setActiveTheme(id); persist(false); services.syncAll(save); } }
     else if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const rem = engine.purchaseMetaUpgrade(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
     else if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const rem = engine.purchaseTacticalTech(key, save.coins); if (rem !== save.coins) { save.coins = rem; sound.playUpgrade(); persist(false); } }
   };

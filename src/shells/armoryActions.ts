@@ -1,8 +1,8 @@
 import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
-  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST, START_CHAIN,
-  type ArmoryTemplate, type StartSector,
+  ARMORY_EXPAND_STEP, ARMORY_MAX_SLOTS, ARMORY_MIN_SLOTS, CORE_ROLL_COST,
+  type StartSector,
 } from '../core/data/armory';
 import { getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
 import { getWeaponSpec } from '../core/data/weapons';
@@ -206,8 +206,11 @@ export function createArmoryActions(
     // ==================== 2. BLIND-BOX CORE DRAW (ROLL / RE-ROLL) ====================
     if (kind === 'roll') {
       const cost = armory.rollCost;
-      if (save.coins < cost) {
-        return toast(`金币不足！抽取星核需要 ${CORE_ROLL_COST} 金币（还差 ${cost - save.coins}）`);
+      const pendingRefund = a.pendingCore
+        ? (a.pendingCore.tier === 3 ? 880 : a.pendingCore.tier === 2 ? 320 : (a.pendingCore.color === 'red' || a.pendingCore.color === 'yellow' || a.pendingCore.color === 'blue') ? 90 : 140)
+        : 0;
+      if (save.coins + pendingRefund < cost) {
+        return toast(`金币不足！抽取星核需要 ${CORE_ROLL_COST} 金币（还差 ${cost - save.coins - pendingRefund}）`);
       }
       const res = armory.rollCore(save.coins);
       if (!res.ok || !res.core) return toast('当前无法抽取星核');
@@ -218,7 +221,8 @@ export function createArmoryActions(
       persist();
       const name = getSerpentWeaponName(displaySkin, res.core.color);
       const rareTag = res.core.color === 'shield' ? '独立盾核 · ' : res.core.tier >= 2 ? '✦ 稀有金核！' : isRare ? '✦ 进阶混色！' : '';
-      return toast(`✓ ${rareTag}抽中 ${name} ★${res.core.tier}，拖上蛇身缝隙即可装配`);
+      const refundNote = (res.replacedPendingRefund ?? 0) > 0 ? `已回收旧待装核 +${res.replacedPendingRefund} 金币 · ` : '';
+      return toast(`✓ ${refundNote}${rareTag}抽中 ${name} ★${res.core.tier}，拖上蛇身缝隙即可装配`);
     }
 
     // Quick-tap on the pending core pedestal: auto-pick the best merge gap (or append to tail if open)!
@@ -381,19 +385,9 @@ export function createArmoryActions(
       return;
     }
 
-    if (kind === 'reset') {
-      armory.setSlots(START_CHAIN);
-      a.pendingCore = null;
-      ui.armorySlot = 0;
-      persist();
-      return toast('✓ 已恢复基础 5 节编队');
-    }
-
+    // Legacy unexposed reset/template actions are intentionally disabled to prevent sell-and-reset infinite-gold loops.
     if (kind === 'sector') {
       if (!armory.selectSector(Number(value) as StartSector)) return toast('先到达对应战区');
-      persist();
-    } else if (kind === 'template') {
-      armory.applyTemplate(value as ArmoryTemplate);
       persist();
     }
   };

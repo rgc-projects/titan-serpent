@@ -21,6 +21,7 @@ export interface CoreRollResult {
   coins: number;
   core: SegmentSeed | null;
   usedFreeRoll: boolean;
+  replacedPendingRefund?: number;
 }
 
 export interface CoreSellResult {
@@ -134,17 +135,21 @@ export class ArmorySystem {
   }
 
   /**
-   * Colossatron-style Blind-Box Core Draw (180 gold or 1 free roll):
+   * Blind-Box Core Draw (180 gold or 1 free roll):
    * - 75% Primary (with gentle +18% pity bias toward any pair waiting for a 3-of-a-kind!)
    * - 7% ★1 shield, guaranteed after 10 misses (11th draw)
    * - 14% Hybrid (orange / green / purple)
    * - 4% Rare ★2 Gold Core (all 7 colors including ★2 shield!)
+   * - Safely refunds the previous pending core's recycle value if the player re-rolls before docking.
    */
   rollCore(coins: number, rng: () => number = Math.random): CoreRollResult {
     const hasFree = (this.state.freeRolls ?? 0) > 0;
     const cost = hasFree ? 0 : CORE_ROLL_COST;
-    if (!Number.isFinite(coins) || coins < cost) {
-      return { ok: false, coins, core: this.state.pendingCore ?? null, usedFreeRoll: false };
+    const replacedPendingRefund = this.state.pendingCore
+      ? getCoreSellValue(this.state.pendingCore.color, this.state.pendingCore.tier)
+      : 0;
+    if (!Number.isFinite(coins) || coins + replacedPendingRefund < cost) {
+      return { ok: false, coins, core: this.state.pendingCore ?? null, usedFreeRoll: false, replacedPendingRefund: 0 };
     }
     const rRarity = rng();
     const primaries: PrimaryColor[] = ['red', 'yellow', 'blue'];
@@ -187,7 +192,13 @@ export class ArmorySystem {
     this.state.shieldPity = color === 'shield' ? 0 : misses + 1;
     this.state.pendingCore = core;
     if (hasFree) this.state.freeRolls = Math.max(0, (this.state.freeRolls ?? 1) - 1);
-    return { ok: true, coins: coins - cost, core, usedFreeRoll: hasFree };
+    return {
+      ok: true,
+      coins: coins + replacedPendingRefund - cost,
+      core,
+      usedFreeRoll: hasFree,
+      replacedPendingRefund,
+    };
   }
 
   /** Evaluates inserting `core` at gap `0..slots.length` (optionally moving an existing segment `excludeIndex`). */
@@ -307,10 +318,10 @@ export class ArmorySystem {
     a.dailyAdDate = date;
     if (a.unlockedSlots < ARMORY_MAX_SLOTS) {
       a.adDiscountPack = true;
-      a.freeRolls = (a.freeRolls ?? 0) + 1;
+      a.freeRolls = Math.min(20, (a.freeRolls ?? 0) + 1);
       return 'pack_and_roll';
     }
-    a.freeRolls = (a.freeRolls ?? 0) + 2;
+    a.freeRolls = Math.min(20, (a.freeRolls ?? 0) + 2);
     return 'free_rolls';
   }
 

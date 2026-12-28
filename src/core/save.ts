@@ -1,4 +1,9 @@
 import { createMigrationPipeline, type VersionedSave } from '@rgc/game-kit/core';
+import {
+  createDefaultAchievementState,
+  sanitizeAchievementState,
+  type AchievementSaveState,
+} from './data/achievements';
 import { isStartSectorUnlocked, normalizeArmory, type ArmorySave, type StartSector } from './data/armory';
 import type { SerpentId } from './data/serpents';
 import { META_COSTS } from './data/metaTech';
@@ -88,6 +93,7 @@ export interface GameSaveV2 extends Omit<GameSaveV1, 'schemaVersion' | 'upgrades
   settings: UserSettings;
   tutorialCompleted: boolean;
   activeRun?: ActiveRunSnapshot | null;
+  achievements?: AchievementSaveState;
   revision: number;
 }
 
@@ -128,6 +134,7 @@ export function createDefaultSave(): GameSaveV2 {
     controlMode: 'auto_cruise',
     settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand' },
     tutorialCompleted: false,
+    achievements: createDefaultAchievementState(),
     revision: 0,
   };
 }
@@ -387,6 +394,7 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
       },
       tutorialCompleted: typeof raw.tutorialCompleted === 'boolean' ? raw.tutorialCompleted : totalRuns > 0,
       ...(raw.activeRun === undefined ? {} : { activeRun: sanitizeActiveRun(raw.activeRun, legacy) }),
+      ...(raw.achievements === undefined ? {} : { achievements: sanitizeAchievementState(raw.achievements) }),
       ...themeState,
       activeSerpent,
       unlockedSerpents,
@@ -396,3 +404,109 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
     };
   },
 });
+
+/**
+ * Lossless cross-device domain merge for `SyncCoordinator`:
+ * - Permanent unlocks (themes, serpents, achievements, tactical tech, purpleEverCrafted) are strict unions.
+ * - Monotonic records (bestScore, bestDistrict, totalRuns, upgrade levels, lifetime counters, ad progress) take max.
+ * - Wallet coins, armory formation, and activeRun come from the higher-progress profile so neither device
+ *   ever loses earned achievements, skins, or upgrades during async startup cloud sync!
+ */
+export function mergeGameSaves(local: GameSaveV2, remote: GameSaveV2): GameSaveV2 {
+  const a = migrateGameSave(local);
+  const b = migrateGameSave(remote);
+  const scoreOf = (s: GameSaveV2): number => {
+    const achCount = Object.keys(s.achievements?.unlocked ?? {}).length;
+    const unlockCount = s.unlockedThemes.length + (s.unlockedSerpents?.length ?? 1);
+    const metaUp = s.upgrades.armor + s.upgrades.overclock + s.upgrades.supply + s.upgrades.bounty;
+    return s.bestScore + s.bestDistrict * 1000 + s.coins + metaUp * 500 + unlockCount * 800 + achCount * 600 + (s.armory?.unlockedSlots ?? 10) * 300;
+  };
+  // Prefer higher revision when one profile is clearly newer; fall back to progression score for fresh cross-device merges
+  const primary = b.revision !== a.revision
+    ? (b.revision > a.revision ? b : a)
+    : (scoreOf(b) > scoreOf(a) ? b : a);
+  const secondary = primary === a ? b : a;
+
+  const unlockedThemes = Array.from(new Set<ThemeId>(['industrial', ...a.unlockedThemes, ...b.unlockedThemes]));
+  const unlockedSerpents = Array.from(new Set<SerpentId>([
+    'industrial',
+    ...unlockedThemes,
+    ...(a.unlockedSerpents ?? []),
+    ...(b.unlockedSerpents ?? []),
+  ]));
+
+  const aAch = sanitizeAchievementState(a.achievements);
+  const bAch = sanitizeAchievementState(b.achievements);
+  const mergedUnlocked: Record<string, number> = { ...bAch.unlocked };
+  for (const [id, ts] of Object.entries(aAch.unlocked)) {
+    mergedUnlocked[id] = mergedUnlocked[id] ? Math.min(mergedUnlocked[id], ts) : ts;
+  }
+
+  const aArm = normalizeArmory(a.armory);
+  const bArm = normalizeArmory(b.armory);
+  const primArm = normalizeArmory(primary.armory);
+  // Consumable balances (coins, freeRolls, adDiscountPack, pendingCore, slots) strictly follow `primary`
+  // so an older cloud snapshot can NEVER refund already-spent coins/rolls/vouchers!
+  const mergedArmory = normalizeArmory({
+    ...primArm,
+    unlockedSlots: Math.max(aArm.unlockedSlots, bArm.unlockedSlots),
+    purpleUnlocked: aArm.purpleUnlocked || bArm.purpleUnlocked,
+    reinforcedSlots: Math.max(aArm.reinforcedSlots, bArm.reinforcedSlots) as 0 | 1 | 2,
+    dailyAdDate: aArm.dailyAdDate >= bArm.dailyAdDate ? aArm.dailyAdDate : bArm.dailyAdDate,
+  });
+
+  // Never resurrect a finished run from an older snapshot!
+  const primaryFinishedNewer = primary.activeRun == null
+    && (primary.totalRuns > secondary.totalRuns || primary.revision > secondary.revision);
+  const mergedActiveRun = primaryFinishedNewer
+    ? null
+    : primary.activeRun && secondary.activeRun
+      ? (primary.activeRun.savedAt >= secondary.activeRun.savedAt ? primary.activeRun : secondary.activeRun)
+      : (primary.activeRun ?? secondary.activeRun ?? null);
+
+  return migrateGameSave({
+    ...primary,
+    bestScore: Math.max(a.bestScore, b.bestScore),
+    bestDistrict: Math.max(a.bestDistrict, b.bestDistrict),
+    coins: primary.coins,
+    totalRuns: Math.max(a.totalRuns, b.totalRuns),
+    purpleEverCrafted: Boolean(a.purpleEverCrafted || b.purpleEverCrafted),
+    upgrades: {
+      armor: Math.max(a.upgrades.armor, b.upgrades.armor),
+      overclock: Math.max(a.upgrades.overclock, b.upgrades.overclock),
+      supply: Math.max(a.upgrades.supply, b.upgrades.supply),
+      bounty: Math.max(a.upgrades.bounty, b.upgrades.bounty),
+    },
+    tech: {
+      starter: a.tech.starter || b.tech.starter,
+      forge: a.tech.forge || b.tech.forge,
+      repair: a.tech.repair || b.tech.repair,
+      hunter: a.tech.hunter || b.tech.hunter,
+    },
+    unlockedThemes,
+    themeAdProgress: {
+      industrial: 0,
+      cyber: Math.max(a.themeAdProgress.cyber, b.themeAdProgress.cyber),
+      alien: Math.max(a.themeAdProgress.alien, b.themeAdProgress.alien),
+    },
+    unlockedSerpents,
+    serpentAdProgress: {
+      industrial: 0,
+      cyber: Math.max(a.serpentAdProgress?.cyber ?? 0, b.serpentAdProgress?.cyber ?? 0),
+      alien: Math.max(a.serpentAdProgress?.alien ?? 0, b.serpentAdProgress?.alien ?? 0),
+    },
+    armory: mergedArmory,
+    achievements: sanitizeAchievementState({
+      unlocked: mergedUnlocked,
+      buildingsDestroyed: Math.max(aAch.buildingsDestroyed, bAch.buildingsDestroyed),
+      bossesDefeated: Math.max(aAch.bossesDefeated, bAch.bossesDefeated),
+      orbitalSurvived: Math.max(aAch.orbitalSurvived, bAch.orbitalSurvived),
+    }),
+    activeRun: mergedActiveRun,
+    // Keep local user preferences (audio/vibration/control mode) on the current device
+    settings: a.settings,
+    controlMode: a.controlMode,
+    tutorialCompleted: a.tutorialCompleted || b.tutorialCompleted,
+    revision: Math.max(a.revision, b.revision, secondary.revision) + 1,
+  });
+}

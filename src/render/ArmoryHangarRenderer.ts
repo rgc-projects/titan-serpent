@@ -60,7 +60,7 @@ const STARS: ReadonlyArray<{ rx: number; ry: number; sz: number; phase: number; 
 });
 
 /**
- * Full-screen Colossatron-inspired Deep-Space Core Forge & Skin Hangar:
+ * Full-screen Deep-Space Core Forge & Skin Hangar:
  * - Blind-box Core Draw pedestal with 1:1 live-combat drag, hydraulic gap parting,
  *   curved flowing Tactical Tether, candidate brackets, chamfered telemetry preview,
  *   vertical forge lens-blade + welding sparks + popping ★2/★3 crest VFX,
@@ -1241,7 +1241,7 @@ export class ArmoryHangarRenderer {
         ctx.fillStyle = aura;
         ctx.beginPath(); ctx.arc(0, 0, auraR, 0, Math.PI * 2); ctx.fill();
 
-        // 2. Colossatron-style subtle 4-point plasma flare rays rotating slowly behind the core
+        // 2. Subtle 4-point plasma flare rays rotating slowly behind the core
         ctx.save();
         ctx.rotate(nowSec * 0.55);
         ctx.globalAlpha = 0.42 + 0.14 * Math.sin(nowSec * 5.2);
@@ -1386,7 +1386,7 @@ export class ArmoryHangarRenderer {
       ctx.restore();
     }
 
-    // ==================== 7. ICONIC COLOSSATRON 4 CHAMFERED HOLO-CARDS ====================
+    // ==================== 7. 4 CHAMFERED HOLO-CARDS ====================
     const fullCap = a.unlockedSlots >= ARMORY_MAX_SLOTS;
     const expandCost = armory.nextExpandPackCost;
     const sellRefund = selected ? getCoreSellValue(selected.color, selected.tier) : 0;

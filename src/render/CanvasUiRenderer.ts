@@ -1,4 +1,6 @@
 import { domeStats } from '../core/systems/ShieldDomes';
+import { ACHIEVEMENTS } from '../core/data/achievements';
+import type { HonorsViewState } from '../shells/platformServices';
 import { getSerpentShortLabel, getSerpentWeaponName, SERPENTS } from '../core/data/serpents';
 import { computeHeadBaseHp } from '../core/data/survival';
 import { getBossTierSpec } from '../core/data/bossTiers';
@@ -18,7 +20,7 @@ import { headBarColor, CORE_PALETTE, turretPivot, getPodSpriteKey, getTurretSpri
 import { spriteRegistry, type SpriteKey } from './SpriteRegistry';
 import { ArmoryHangarRenderer, type ArmoryRitualEffect } from './ArmoryHangarRenderer';
 
-export type UiModal = 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
+export type UiModal = 'armory' | 'none' | 'themes' | 'upgrades' | 'recipes' | 'settings' | 'privacy' | 'honors' | 'difficulty' | 'confirm_high_diff' | 'confirm_restart' | 'confirm_overwrite_run';
 export type UpgradeTab = 'core' | 'tech';
 export interface SafeAreaInsets {
   top: number;
@@ -53,6 +55,14 @@ export type UiActionId =
   | 'open_recipes'
   | 'open_settings'
   | 'open_privacy'
+  | 'open_honors'
+  | 'honors_tab_board'
+  | 'honors_tab_ach'
+  | 'honors_board_score'
+  | 'honors_board_sector'
+  | 'open_native_board'
+  | 'open_native_ach'
+  | 'cloud_sync_now'
   | 'close_modal'
   | 'pause'
   | 'resume'
@@ -105,12 +115,17 @@ const INK = '#121b2d';
 export class CanvasUiRenderer {
   private displayedScore = 0;
   private displayTime = 0;
+  private wasBoosting = false;
+  private wasBoostCooling = false;
+  private boostTriggerAt = -10;
+  private boostReadyAt = -10;
   armorySlot = 0;
   armoryPage = 0;
   armoryPresetsOpen = false;
   armoryPreviewSkin: ThemeId | null = null;
   armoryDrag: ArmoryDragState | null = null;
   adsAvailable = true;
+  honorsState: HonorsViewState | null = null;
   onArmorySfx?: (event: ArmorySfxEvent) => void;
   private armoryEngineRef: GameEngine | null = null;
   private readonly armoryHangar = new ArmoryHangarRenderer();
@@ -258,6 +273,7 @@ export class CanvasUiRenderer {
     if (modal === 'recipes') this.drawRecipeModal(w, h, engine.activeSerpent);
     if (modal === 'settings') this.drawSettingsModal(save, w, h);
     if (modal === 'privacy') this.drawPrivacyModal(w, h);
+    if (modal === 'honors') this.drawHonorsModal(save, w, h);
     if (toastText) {
       const hasStrategicBanner = Boolean(engine.bossEntrance) || engine.combat.orbitalStrikes.some((s) => s.phase !== 'firing' && s.elapsed >= 0);
       this.drawToast(toastText, w, h, modal, engine.phase, hasStrategicBanner);
@@ -730,12 +746,13 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'center';
     ctx.fillText('8+', ageX + ageW / 2, barY + pillH * 0.65);
 
-    // Clean Record capsule
+    // Clean Record capsule (clickable -> opens cross-platform Honors / Leaderboard & Achievements!)
     const recX = ageX + ageW + Math.round(8 * s);
     const recText = `第${save.bestDistrict}区 · ${this.formatCompactNum(save.bestScore)}`;
     ctx.font = `800 ${Math.round(12.5 * s)}px system-ui, sans-serif`;
-    const recW = Math.min(portrait ? w * 0.44 : 210, ctx.measureText(recText).width + Math.round(30 * s));
+    const recW = Math.min(portrait ? w * 0.37 : 210, ctx.measureText(recText).width + Math.round(30 * s));
     this.drawMattePill(recX, barY, recW, pillH, pillH / 2, 'rgba(13, 22, 38, 0.88)', 'rgba(148, 163, 184, 0.28)');
+    this.hitRects.push({ id: 'open_honors', x: recX - 2 * s, y: barY - 4 * s, w: recW + 4 * s, h: pillH + 8 * s });
     const dSz = 4.2 * s;
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
@@ -750,31 +767,39 @@ export class CanvasUiRenderer {
     ctx.fillText(recText, recX + 23 * s, barY + pillH * 0.65, recW - 30 * s);
     ctx.restore();
 
-    // Top-right: Clean circular Settings Gear button + Gold Coin capsule
+    // Top-right: Clean circular Settings Gear button + Gold Coin capsule + Honors Trophy button
     const setSize = pillH;
     const setX = w - setSize - Math.max(Math.round(12 * s), rightSafe);
     this.drawMattePill(setX, barY, setSize, pillH, Math.round(10 * s), 'rgba(15, 25, 45, 0.90)', 'rgba(148, 163, 184, 0.30)');
     this.drawGearIcon(setX + setSize / 2, barY + pillH / 2, 9.2 * s, '#cbd5e1');
-    this.hitRects.push({ id: 'open_settings', x: setX - 6 * s, y: barY - 6 * s, w: setSize + 12 * s, h: pillH + 12 * s });
+    this.hitRects.push({ id: 'open_settings', x: setX - 4 * s, y: barY - 6 * s, w: setSize + 10 * s, h: pillH + 12 * s });
 
     ctx.save();
     const coinText = this.formatCompactNum(save.coins);
     ctx.font = `900 ${Math.round(13.5 * s)}px system-ui, sans-serif`;
-    const coinW = Math.max(Math.round(82 * s), ctx.measureText(coinText).width + Math.round(36 * s));
-    const coinX = setX - coinW - Math.round(8 * s);
+    const coinW = Math.max(Math.round(74 * s), ctx.measureText(coinText).width + Math.round(34 * s));
+    const coinX = setX - coinW - Math.round(7 * s);
     this.drawMattePill(coinX, barY, coinW, pillH, pillH / 2, 'rgba(30, 23, 10, 0.90)', 'rgba(250, 204, 21, 0.45)');
-    const ccx = coinX + 16 * s;
+    const ccx = coinX + 15 * s;
     const ccy = barY + pillH / 2;
     ctx.fillStyle = '#facc15';
     ctx.strokeStyle = '#92400e';
     ctx.lineWidth = 1.5 * s;
-    ctx.beginPath(); ctx.arc(ccx, ccy, 7.2 * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(ccx, ccy, 7 * s, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     ctx.fillStyle = '#fef08a';
-    ctx.beginPath(); ctx.arc(ccx - 1.8 * s, ccy - 1.8 * s, 2.2 * s, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(ccx - 1.8 * s, ccy - 1.8 * s, 2.1 * s, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#fef08a';
     ctx.textAlign = 'left';
-    ctx.fillText(coinText, coinX + 28 * s, barY + pillH * 0.66, coinW - 34 * s);
+    ctx.fillText(coinText, coinX + 26 * s, barY + pillH * 0.66, coinW - 32 * s);
     this.hitRects.push({ id: 'open_upgrades', x: coinX, y: barY - 4 * s, w: coinW, h: pillH + 8 * s });
+
+    // Gold Trophy Honors Button (Leaderboard + 10 Achievements) right beside Coins
+    const honX = coinX - setSize - Math.round(7 * s);
+    if (honX > recX + recW + 6 * s) {
+      this.drawMattePill(honX, barY, setSize, pillH, Math.round(10 * s), 'rgba(36, 26, 8, 0.92)', 'rgba(250, 204, 21, 0.58)');
+      this.drawTrophyIcon(honX + setSize / 2, barY + pillH / 2, 9.5 * s, '#facc15');
+      this.hitRects.push({ id: 'open_honors', x: honX - 4 * s, y: barY - 6 * s, w: setSize + 8 * s, h: pillH + 12 * s });
+    }
     ctx.restore();
 
     // ==================== 2. CLEAN BALANCED HERO TITLE LOGO ====================
@@ -1525,32 +1550,32 @@ export class CanvasUiRenderer {
     const segCount = engine.serpent.segments.length;
     const nearCap = segCount >= MAX_SEGMENTS - 10;
     const lossFlash = engine.segmentLossFlashTimer > 0 ? Math.min(1, engine.segmentLossFlashTimer / 0.42) : 0;
-    // Always display current segment count from segment 1 upward (never hide when < 10!)
+    // Always display current segment count from segment 1 upward with legible mobile typography
     const showSegBadge = barW >= 160;
     let badgeWidth = 0;
     if (showSegBadge) {
       const full = segCount >= MAX_SEGMENTS;
       const capLabel = full ? `${segCount}/${MAX_SEGMENTS} 满编` : nearCap ? `节段 ${segCount}/${MAX_SEGMENTS}` : `节段 ${segCount}`;
-      ctx.font = `900 ${compact ? 15 : 13}px system-ui`;
-      badgeWidth = ctx.measureText(capLabel).width + 16;
+      ctx.font = `900 ${compact ? 20 : 16}px system-ui`;
+      badgeWidth = ctx.measureText(capLabel).width + (compact ? 24 : 18);
       const cxCap = barX + barW - badgeWidth;
       const cyCap = barY + barH + 5;
-      const badgeH = compact ? 24 : 20;
-      const pulseScale = lossFlash > 0 ? 1 + 0.12 * lossFlash : 1;
+      const badgeH = compact ? 32 : 26;
+      const pulseScale = lossFlash > 0 ? 1 + 0.14 * lossFlash : 1;
       ctx.save();
       if (pulseScale !== 1) {
         ctx.translate(cxCap + badgeWidth / 2, cyCap + badgeH / 2);
         ctx.scale(pulseScale, pulseScale);
         ctx.translate(-(cxCap + badgeWidth / 2), -(cyCap + badgeH / 2));
       }
-      ctx.fillStyle = lossFlash > 0 ? '#b91c1cf2' : full ? '#713f12ee' : '#101c2dde';
-      this.fillRounded(cxCap, cyCap, badgeWidth, badgeH, 8);
-      ctx.strokeStyle = lossFlash > 0 ? '#fca5a5' : full ? '#fde047' : '#7dd3fc';
-      ctx.lineWidth = lossFlash > 0 ? 2.4 : 1.6;
-      this.strokeRounded(cxCap, cyCap, badgeWidth, badgeH, 8);
+      ctx.fillStyle = lossFlash > 0 ? '#b91c1cf2' : full ? '#713f12f2' : '#0f1d33eb';
+      this.fillRounded(cxCap, cyCap, badgeWidth, badgeH, 10);
+      ctx.strokeStyle = lossFlash > 0 ? '#fca5a5' : full ? '#fde047' : '#38bdf8';
+      ctx.lineWidth = lossFlash > 0 ? 2.6 : 2.0;
+      this.strokeRounded(cxCap, cyCap, badgeWidth, badgeH, 10);
       ctx.textAlign = 'center';
-      ctx.fillStyle = lossFlash > 0 ? '#fff1f2' : full ? '#fef08a' : '#e0f2fe';
-      ctx.fillText(capLabel, cxCap + badgeWidth / 2, cyCap + (compact ? 17.5 : 14.5));
+      ctx.fillStyle = lossFlash > 0 ? '#fff1f2' : full ? '#fef08a' : '#f0f9ff';
+      ctx.fillText(capLabel, cxCap + badgeWidth / 2, cyCap + (compact ? 23 : 18.5));
       ctx.restore();
     }
 
@@ -1558,7 +1583,7 @@ export class CanvasUiRenderer {
     ctx.textAlign = 'left';
     ctx.font = `900 ${compact ? 24 : 21}px system-ui`;
     ctx.strokeStyle = INK; ctx.lineWidth = 5;
-    const titleY = barY + barH + (compact ? 24 : 21);
+    const titleY = barY + barH + (compact ? 28 : 23);
     ctx.strokeText(title, barX + 3, titleY, titleMaxW);
     ctx.fillStyle = boss || bossEta > 0 ? '#fde047' : '#fff';
     ctx.fillText(title, barX + 3, titleY, titleMaxW);
@@ -1570,8 +1595,8 @@ export class CanvasUiRenderer {
     ctx.fillStyle = '#fff';
     ctx.fillText(pctLabel, barX + barW - 6, barY + barH - 4);
 
-    // Row 2 on Portrait (clean +10px breathing room below district/segment row!) vs Row 1 right on Desktop
-    const ctrlY = (compact ? 92 : 15) + topOff;
+    // Row 2 on Portrait (clean breathing room below larger district/segment row!) vs Row 1 right on Desktop
+    const ctrlY = (compact ? 98 : 15) + topOff;
     if (compact) {
       ctx.textAlign = 'left';
       ctx.font = 'italic 900 38px Arial, system-ui';
@@ -2430,7 +2455,20 @@ export class CanvasUiRenderer {
     const ctx = this.ctx;
     const portrait = h > w;
     const s = engine.serpent;
-    const cooling = s.boostCooldown > 0 && !s.isBoosting;
+    const nowSec = engine.elapsedSec;
+    const active = s.isBoosting;
+    const cooling = s.boostCooldown > 0 && !active;
+
+    // Detect 0ms boost activation & cooldown-ready pop transitions for crisp thumb feedback
+    if (active && !this.wasBoosting) {
+      this.boostTriggerAt = nowSec;
+    }
+    if (!cooling && !active && this.wasBoostCooling) {
+      this.boostReadyAt = nowSec;
+    }
+    this.wasBoosting = active;
+    this.wasBoostCooling = cooling;
+
     // Portrait mobile ergonomics (Thumb Comfort Arc): lift Boost & Quick-Dock out of the cramped bottom-right corner
     // into the right thumb's natural resting arc, well clear of full-screen rounded corners & gesture bar!
     const boostR = portrait ? 36 : 27;
@@ -2438,25 +2476,132 @@ export class CanvasUiRenderer {
     const y = portrait ? h - 134 - this.safeArea.bottom : h - 54 - this.safeArea.bottom;
     const hpY = portrait ? h - 62 - this.safeArea.bottom : y;
 
+    const triggerElapsed = nowSec - this.boostTriggerAt;
+    const readyElapsed = nowSec - this.boostReadyAt;
+    let btnScale = 1;
+    if (triggerElapsed >= 0 && triggerElapsed < 0.24) {
+      // Snappy tactile press -> elastic rebound pop (0ms instant acknowledgement!)
+      const t = triggerElapsed / 0.24;
+      btnScale = t < 0.3 ? 0.86 + (t / 0.3) * 0.28 : 1.14 - ((t - 0.3) / 0.7) * 0.14;
+    } else if (active) {
+      btnScale = 1.03 + 0.035 * Math.sin(nowSec * 16);
+    } else if (readyElapsed >= 0 && readyElapsed < 0.28) {
+      const t = readyElapsed / 0.28;
+      btnScale = 1 + 0.14 * Math.sin(t * Math.PI);
+    }
+
     ctx.save();
     ctx.translate(x, y);
+
+    // Expanding shockwave ripple on instant boost trigger OR cooldown completion
+    if (triggerElapsed >= 0 && triggerElapsed < 0.42) {
+      const p = triggerElapsed / 0.42;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = `rgba(125, 211, 252, ${(1 - p) * 0.92})`;
+      ctx.lineWidth = (1 - p) * 7 + 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, boostR * (1 + p * 0.85), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    } else if (readyElapsed >= 0 && readyElapsed < 0.45) {
+      const p = readyElapsed / 0.45;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = `rgba(253, 224, 71, ${(1 - p) * 0.9})`;
+      ctx.lineWidth = (1 - p) * 6 + 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, boostR * (1 + p * 0.7), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active electric aura behind button during entire boost duration
+    if (active) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const aura = ctx.createRadialGradient(0, 0, boostR * 0.7, 0, 0, boostR * 1.48);
+      aura.addColorStop(0, 'rgba(56, 189, 248, 0.55)');
+      aura.addColorStop(0.65, 'rgba(34, 211, 238, 0.22)');
+      aura.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, boostR * 1.48, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.scale(btnScale, btnScale);
     const glass = ctx.createLinearGradient(0, -boostR, 0, boostR);
-    glass.addColorStop(0, cooling ? '#748197bd' : '#fff3a3ee');
-    glass.addColorStop(0.48, cooling ? '#334155da' : '#ffb000e8');
-    glass.addColorStop(1, cooling ? '#152037ed' : '#ed5202de');
+    if (active) {
+      glass.addColorStop(0, '#ecfefff5');
+      glass.addColorStop(0.45, '#38bdf8f2');
+      glass.addColorStop(1, '#0369a1f2');
+    } else if (cooling) {
+      glass.addColorStop(0, '#475569c4');
+      glass.addColorStop(0.5, '#1e293be0');
+      glass.addColorStop(1, '#0f172af0');
+    } else {
+      glass.addColorStop(0, '#fff3a3ee');
+      glass.addColorStop(0.48, '#ffb000e8');
+      glass.addColorStop(1, '#ed5202de');
+    }
     ctx.beginPath(); ctx.arc(0, 0, boostR, 0, Math.PI * 2);
     ctx.fillStyle = glass; ctx.fill();
-    ctx.strokeStyle = INK; ctx.lineWidth = portrait ? 6.5 : 6; ctx.stroke();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = portrait ? 3.2 : 3; ctx.stroke();
-    ctx.fillStyle = '#fff';
+
+    // Cooldown radial dark sweep mask + leading edge
     if (cooling) {
+      const remRatio = Math.max(0, Math.min(1, s.boostCooldown / Math.max(0.1, s.boostMaxCooldown)));
+      ctx.save();
       ctx.beginPath();
-      ctx.arc(0, 0, boostR + 1, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - s.boostCooldown / s.boostMaxCooldown));
-      ctx.strokeStyle = '#ffb21b'; ctx.lineWidth = portrait ? 5.5 : 5; ctx.stroke();
-      ctx.textAlign = 'center'; ctx.font = `900 ${portrait ? 24 : 20}px system-ui`;
-      ctx.fillText(Math.ceil(s.boostCooldown) + 's', 0, portrait ? 8 : 7);
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, boostR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remRatio);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.52)';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = INK; ctx.lineWidth = portrait ? 6.5 : 6; ctx.stroke();
+    ctx.strokeStyle = active ? '#e0f2fe' : cooling ? '#94a3b8' : '#fff';
+    ctx.lineWidth = portrait ? 3.2 : 3; ctx.stroke();
+
+    if (active) {
+      // Bright depleting active-duration ring around the orb so player sees remaining boost time at a glance!
+      const remFrac = Math.max(0, Math.min(1, s.boostTimer / Math.max(0.1, s.boostDuration)));
+      ctx.beginPath();
+      ctx.arc(0, 0, boostR + 2.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remFrac);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = portrait ? 6 : 5;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      // Bold live remaining boost countdown (e.g. "2.1s") + faint rushing chevrons behind
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${portrait ? 22 : 17}px system-ui`;
+      ctx.strokeStyle = '#082f49';
+      ctx.lineWidth = 4.5;
+      const remTxt = s.boostTimer >= 0.95 ? `${s.boostTimer.toFixed(1)}s` : `${s.boostTimer.toFixed(1)}`;
+      ctx.strokeText(remTxt, 0, portrait ? 8 : 6);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(remTxt, 0, portrait ? 8 : 6);
+    } else if (cooling) {
+      const readyFrac = Math.max(0, Math.min(1, 1 - s.boostCooldown / Math.max(0.1, s.boostMaxCooldown)));
+      ctx.beginPath();
+      ctx.arc(0, 0, boostR + 1.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * readyFrac);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = portrait ? 5.5 : 5;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.font = `900 ${portrait ? 23 : 19}px system-ui`;
+      ctx.fillStyle = '#e2e8f0';
+      const cdTxt = s.boostCooldown < 3 ? `${s.boostCooldown.toFixed(1)}s` : `${Math.ceil(s.boostCooldown)}s`;
+      ctx.fillText(cdTxt, 0, portrait ? 8 : 7);
     } else {
       const k = portrait ? 1.24 : 1;
+      ctx.fillStyle = '#fff';
       ctx.lineJoin = 'round'; ctx.strokeStyle = INK; ctx.lineWidth = 4 * k;
       for (const dx of [-14, 1]) {
         ctx.beginPath(); ctx.moveTo(dx * k, -12 * k); ctx.lineTo((dx + 8) * k, -12 * k); ctx.lineTo((dx + 17) * k, 0);
@@ -2464,14 +2609,16 @@ export class CanvasUiRenderer {
         ctx.stroke(); ctx.fill();
       }
     }
+    ctx.restore();
+
     if (portrait) {
       ctx.textAlign = 'center';
-      ctx.font = '900 13px system-ui';
-      ctx.strokeStyle = INK; ctx.lineWidth = 3.6;
-      const lbl = s.isBoosting ? '冲刺中' : cooling ? '充能' : '冲刺加速';
-      ctx.strokeText(lbl, 0, boostR + 19);
-      ctx.fillStyle = cooling ? '#cbd5e1' : '#fef08a';
-      ctx.fillText(lbl, 0, boostR + 19);
+      ctx.font = '900 14px system-ui';
+      ctx.strokeStyle = INK; ctx.lineWidth = 3.8;
+      const lbl = active ? '冲刺中!' : cooling ? '充能中' : '冲刺加速';
+      ctx.strokeText(lbl, 0, boostR + 21);
+      ctx.fillStyle = active ? '#67e8f9' : cooling ? '#94a3b8' : '#fef08a';
+      ctx.fillText(lbl, 0, boostR + 21);
     }
     ctx.restore();
     const hp = s.headCoreHp / s.headCoreMaxHp;
@@ -3858,26 +4005,279 @@ export class CanvasUiRenderer {
     this.addButton('replay_tutorial', x + 28 + halfW, cy, halfW, btnH, '重看新手引导', '#8b5cf6', '#6d28d9', '#ffffff', compact ? 16 : 13.5);
     cy += btnH + 14;
 
-    // Offline Save Code (RGC1) Cross-Device Backup Section + Auto-Save indicator
+    // Cloud Sync + Offline Save Code (RGC1) Cross-Device Backup Section
+    const cloudSnap = this.honorsState?.cloudStatus;
+    const cloudOn = Boolean(cloudSnap?.supported);
     const saveBoxH = compact ? 116 : 98;
     ctx.fillStyle = '#1e293b';
     this.fillRounded(x + 18, cy, mw - 36, saveBoxH, 10);
-    ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+    ctx.strokeStyle = cloudOn ? 'rgba(56, 189, 248, 0.65)' : 'rgba(250, 204, 21, 0.55)';
     ctx.lineWidth = 1.6;
     this.strokeRounded(x + 18, cy, mw - 36, saveBoxH, 10);
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#fde047';
-    ctx.font = `900 ${compact ? 15.5 : 13.5}px system-ui`;
-    ctx.fillText('实时自动存档已开启（刷新不丢战局与金币）· 离线存档码备份', x + 30, cy + 26, mw - 60);
+    ctx.fillStyle = cloudOn ? '#7dd3fc' : '#fde047';
+    ctx.font = `900 ${compact ? 15 : 13}px system-ui`;
+    const cloudLabel = cloudOn
+      ? `${this.honorsState?.platformName ?? '云端'}云存档已开启（${cloudSnap?.status === 'synced' ? '已同步' : cloudSnap?.status === 'syncing' ? '同步中' : '自动保护中'}）· 离线码备份`
+      : '实时自动存档已开启（刷新不丢战局与金币）· 离线存档码备份';
+    ctx.fillText(cloudLabel, x + 30, cy + 26, mw - 60);
     const codeBtnY = cy + (compact ? 48 : 42);
-    const codeBtnW = (mw - 70) / 2;
-    this.addButton('export_save_code', x + 30, codeBtnY, codeBtnW, btnH - 2, '导出存档码', '#fde047', '#ca8a04', INK, compact ? 16 : 13.5);
-    this.addButton('import_save_code', x + 40 + codeBtnW, codeBtnY, codeBtnW, btnH - 2, '导入存档码', '#38bdf8', '#1d4ed8', '#ffffff', compact ? 16 : 13.5);
+    if (cloudOn) {
+      const colW = (mw - 76) / 3;
+      this.addButton('cloud_sync_now', x + 30, codeBtnY, colW, btnH - 2, '云同步', '#22c55e', '#15803d', '#ffffff', compact ? 15 : 13);
+      this.addButton('export_save_code', x + 38 + colW, codeBtnY, colW, btnH - 2, '导出码', '#fde047', '#ca8a04', INK, compact ? 15 : 13);
+      this.addButton('import_save_code', x + 46 + colW * 2, codeBtnY, colW, btnH - 2, '导入码', '#38bdf8', '#1d4ed8', '#ffffff', compact ? 15 : 13);
+    } else {
+      const codeBtnW = (mw - 70) / 2;
+      this.addButton('export_save_code', x + 30, codeBtnY, codeBtnW, btnH - 2, '导出存档码', '#fde047', '#ca8a04', INK, compact ? 16 : 13.5);
+      this.addButton('import_save_code', x + 40 + codeBtnW, codeBtnY, codeBtnW, btnH - 2, '导入存档码', '#38bdf8', '#1d4ed8', '#ffffff', compact ? 16 : 13.5);
+    }
     cy += saveBoxH + 14;
 
     const policy = { expand: '扩张优先', merge: '合成优先', free_mix: '自由混色' }[save.settings.quickDockPolicy ?? 'expand'];
     this.addButton('cycle_dock', x + 18, cy, halfW, btnH - 2, '一键装配策略：' + policy, '#14b8a6', '#115e59', '#fff', compact ? 16 : 14);
     this.addButton('open_privacy', x + 28 + halfW, cy, halfW, btnH - 2, '隐私声明与健康忠告', '#334155', '#0f172a', '#cbd5e1', compact ? 15 : 13);
+  }
+
+  private drawTrophyIcon(cx: number, cy: number, r: number, color: string): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = Math.max(1.5, r * 0.18);
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 0.56, cy - r * 0.65);
+    ctx.lineTo(cx + r * 0.56, cy - r * 0.65);
+    ctx.lineTo(cx + r * 0.42, cy + r * 0.08);
+    ctx.quadraticCurveTo(cx, cy + r * 0.36, cx - r * 0.42, cy + r * 0.08);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx - r * 0.58, cy - r * 0.32, r * 0.24, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + r * 0.58, cy - r * 0.32, r * 0.24, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.stroke();
+    ctx.fillRect(cx - r * 0.12, cy + r * 0.18, r * 0.24, r * 0.38);
+    ctx.fillRect(cx - r * 0.45, cy + r * 0.54, r * 0.90, r * 0.20);
+    ctx.restore();
+  }
+
+  /** Cross-platform Honors Hall Modal: Leaderboards + 10 Achievements (Native TapTap hooks + built-in fallback) */
+  private drawHonorsModal(save: GameSaveV2, w: number, h: number): void {
+    this.drawBackdrop(w, h);
+    const compact = h > w;
+    const mw = compact ? w - 24 : Math.min(620, w - 32);
+    const mh = Math.min(h - 32, compact ? 736 : 586);
+    const x = (w - mw) / 2;
+    const y = (h - mh) / 2;
+    const ctx = this.ctx;
+    const honors = this.honorsState;
+    const tab = honors?.tab ?? 'board';
+    const boardKey = honors?.boardKey ?? 'bestScore';
+    const achState = save.achievements;
+    const unlockedMap = achState?.unlocked ?? {};
+    const unlockedCount = Object.keys(unlockedMap).length;
+
+    ctx.fillStyle = INK;
+    this.fillRounded(x, y, mw, mh, 16);
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 3;
+    this.strokeRounded(x, y, mw, mh, 16);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fde047';
+    ctx.font = `900 ${compact ? 22 : 20}px system-ui`;
+    ctx.fillText('荣誉殿堂 · 排行与成就', x + 20, y + 36);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `700 ${compact ? 12.5 : 12}px system-ui`;
+    const subTag = `${honors?.playerName ?? '本地访客'} · 成就 ${unlockedCount}/${ACHIEVEMENTS.length}`;
+    ctx.fillText(subTag, x + 20, y + 56, mw - 115);
+    this.addButton('close_modal', x + mw - (compact ? 84 : 74), y + 14, compact ? 68 : 58, compact ? 38 : 32, '关闭', '#475569', '#1e293b', '#ffffff', compact ? 15 : 13);
+
+    // 2 Primary Tabs
+    const tabY = y + 68;
+    const tabH = compact ? 40 : 36;
+    const tabW = (mw - 48) / 2;
+    this.addButton(
+      'honors_tab_board', x + 18, tabY, tabW, tabH, '全服排行榜',
+      tab === 'board' ? '#f59e0b' : '#1e293b', tab === 'board' ? '#b45309' : '#0f172a',
+      tab === 'board' ? '#0f172a' : '#cbd5e1', compact ? 15.5 : 14,
+    );
+    this.addButton(
+      'honors_tab_ach', x + 30 + tabW, tabY, tabW, tabH, `成就墙 (${unlockedCount}/${ACHIEVEMENTS.length})`,
+      tab === 'ach' ? '#38bdf8' : '#1e293b', tab === 'ach' ? '#0369a1' : '#0f172a',
+      tab === 'ach' ? '#0f172a' : '#cbd5e1', compact ? 15.5 : 14,
+    );
+
+    const bodyY = tabY + tabH + 12;
+    const footerBtnH = compact ? 44 : 38;
+    const showNativeBtn = tab === 'board' ? Boolean(honors?.nativeBoardSupported) : Boolean(honors?.nativeAchSupported);
+    const bodyH = mh - (bodyY - y) - (showNativeBtn ? footerBtnH + 26 : 18);
+
+    if (tab === 'board') {
+      // Sub-board switch: Best Score vs Best District
+      const subH = compact ? 34 : 30;
+      const subW = (mw - 48) / 2;
+      this.addButton(
+        'honors_board_score', x + 18, bodyY, subW, subH, '最高破坏总分',
+        boardKey === 'bestScore' ? '#334155' : '#0f172a', '#1e293b',
+        boardKey === 'bestScore' ? '#fde047' : '#94a3b8', compact ? 13.5 : 12.5,
+      );
+      this.addButton(
+        'honors_board_sector', x + 30 + subW, bodyY, subW, subH, '最高推进区域',
+        boardKey === 'bestDistrict' ? '#334155' : '#0f172a', '#1e293b',
+        boardKey === 'bestDistrict' ? '#7dd3fc' : '#94a3b8', compact ? 13.5 : 12.5,
+      );
+
+      // Personal Career Summary Card
+      const cardY = bodyY + subH + 10;
+      const cardH = compact ? 72 : 62;
+      ctx.fillStyle = '#17233a';
+      this.fillRounded(x + 18, cardY, mw - 36, cardH, 10);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.40)';
+      ctx.lineWidth = 1.5;
+      this.strokeRounded(x + 18, cardY, mw - 36, cardH, 10);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#fde68a';
+      ctx.font = `800 ${compact ? 13.5 : 12.5}px system-ui`;
+      ctx.fillText('我的最高战绩', x + 30, cardY + 22);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${compact ? 18 : 16}px system-ui`;
+      const myStat = boardKey === 'bestScore'
+        ? `${save.bestScore.toLocaleString()} 分`
+        : `第 ${save.bestDistrict} 区`;
+      ctx.fillText(myStat, x + 30, cardY + (compact ? 52 : 46));
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `700 ${compact ? 13 : 12}px system-ui`;
+      ctx.fillText(`出击 ${save.totalRuns} 局 · 摧毁建筑 ${achState?.buildingsDestroyed ?? 0}`, x + mw - 30, cardY + (compact ? 50 : 44));
+
+      // Entries List Box
+      const listY = cardY + cardH + 10;
+      const listH = Math.max(120, bodyH - (listY - bodyY));
+      ctx.fillStyle = '#0f172a';
+      this.fillRounded(x + 18, listY, mw - 36, listH, 10);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 1.2;
+      this.strokeRounded(x + 18, listY, mw - 36, listH, 10);
+
+      const entries = honors?.entries ?? [];
+      if (honors?.loading) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = `800 ${compact ? 15 : 14}px system-ui`;
+        ctx.fillText('正在同步全服榜单数据…', x + mw / 2, listY + listH / 2);
+      } else if (entries.length === 0) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = `800 ${compact ? 15.5 : 14}px system-ui`;
+        ctx.fillText(
+          honors?.nativeBoardSupported ? '暂未拉取到上榜记录，完成一局作战即可冲榜！' : '当前为单机/Web 环境，已记录本地荣誉战绩',
+          x + mw / 2,
+          listY + listH * 0.44,
+          mw - 68,
+        );
+        ctx.fillStyle = '#64748b';
+        ctx.font = `700 ${compact ? 13 : 12}px system-ui`;
+        ctx.fillText('在 TapTap / 微信端游玩时自动同步全服排行榜与云存档', x + mw / 2, listY + listH * 0.60, mw - 68);
+      } else {
+        const rowH = compact ? 38 : 34;
+        const maxRows = Math.min(entries.length, Math.floor((listH - 12) / rowH));
+        for (let i = 0; i < maxRows; i += 1) {
+          const item = entries[i]!;
+          const ry = listY + 6 + i * rowH;
+          if (i % 2 === 0) {
+            ctx.fillStyle = 'rgba(30, 41, 59, 0.55)';
+            this.fillRounded(x + 24, ry, mw - 48, rowH - 3, 6);
+          }
+          const rankCol = item.rank === 1 ? '#facc15' : item.rank === 2 ? '#e2e8f0' : item.rank === 3 ? '#fb923c' : '#94a3b8';
+          ctx.textAlign = 'left';
+          ctx.fillStyle = rankCol;
+          ctx.font = `900 ${compact ? 15 : 13.5}px system-ui`;
+          ctx.fillText(`#${item.rank}`, x + 34, ry + rowH * 0.63);
+          ctx.fillStyle = '#f8fafc';
+          ctx.font = `700 ${compact ? 14 : 13}px system-ui`;
+          ctx.fillText(item.nickname, x + 76, ry + rowH * 0.63, mw - 210);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = boardKey === 'bestScore' ? '#fde047' : '#7dd3fc';
+          ctx.font = `900 ${compact ? 14.5 : 13.5}px system-ui`;
+          const valStr = boardKey === 'bestScore' ? `${item.score.toLocaleString()} 分` : `第 ${item.score} 区`;
+          ctx.fillText(valStr, x + mw - 34, ry + rowH * 0.63);
+        }
+      }
+
+      if (showNativeBtn) {
+        this.addButton('open_native_board', x + 18, y + mh - footerBtnH - 14, mw - 36, footerBtnH, '打开 TapTap 官方全服排行榜', '#f59e0b', '#b45309', '#0f172a', compact ? 16 : 14);
+      }
+    } else {
+      // Achievements Grid (2 columns x 5 rows -> fits cleanly without scrolling on both portrait & landscape!)
+      const cols = 2;
+      const rows = Math.ceil(ACHIEVEMENTS.length / cols);
+      const gapX = 10;
+      const gapY = compact ? 9 : 8;
+      const cellW = (mw - 36 - gapX) / cols;
+      const cellH = Math.min(compact ? 94 : 74, (bodyH - gapY * (rows - 1)) / rows);
+
+      ACHIEVEMENTS.forEach((def, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const cx = x + 18 + col * (cellW + gapX);
+        const cy = bodyY + row * (cellH + gapY);
+        const unlocked = Boolean(unlockedMap[def.id]);
+
+        ctx.fillStyle = unlocked ? 'rgba(30, 41, 59, 0.96)' : 'rgba(15, 23, 42, 0.84)';
+        this.fillRounded(cx, cy, cellW, cellH, 10);
+        ctx.strokeStyle = unlocked ? def.accent : 'rgba(100, 116, 139, 0.30)';
+        ctx.lineWidth = unlocked ? 2 : 1.2;
+        this.strokeRounded(cx, cy, cellW, cellH, 10);
+
+        // Status dot & Title
+        ctx.fillStyle = unlocked ? def.accent : '#475569';
+        ctx.beginPath();
+        ctx.arc(cx + 15, cy + 20, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = unlocked ? '#ffffff' : '#94a3b8';
+        ctx.font = `900 ${compact ? 14 : 13}px system-ui`;
+        ctx.fillText(def.title, cx + 26, cy + 25, cellW - 72);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = unlocked ? '#4ade80' : '#64748b';
+        ctx.font = `800 ${compact ? 11.5 : 11}px system-ui`;
+        const tag = unlocked
+          ? '已达成'
+          : def.targetSteps > 1
+            ? `${Math.min(def.targetSteps, achState?.buildingsDestroyed ?? 0)}/${def.targetSteps}`
+            : '未解锁';
+        ctx.fillText(tag, cx + cellW - 10, cy + 24);
+
+        // Description
+        ctx.textAlign = 'left';
+        ctx.fillStyle = unlocked ? '#cbd5e1' : '#64748b';
+        ctx.font = `700 ${compact ? 11.5 : 11}px system-ui`;
+        ctx.fillText(def.desc, cx + 12, cy + (def.targetSteps > 1 ? 46 : 50), cellW - 24);
+
+        // Step progress bar for stepped achievement
+        if (def.targetSteps > 1) {
+          const pct = Math.min(1, (achState?.buildingsDestroyed ?? 0) / def.targetSteps);
+          const bx = cx + 12;
+          const by = cy + cellH - 16;
+          const bw = cellW - 24;
+          ctx.fillStyle = '#0f172a';
+          this.fillRounded(bx, by, bw, 7, 3.5);
+          if (pct > 0) {
+            ctx.fillStyle = unlocked ? '#4ade80' : def.accent;
+            this.fillRounded(bx, by, Math.max(6, bw * pct), 7, 3.5);
+          }
+        }
+      });
+
+      if (showNativeBtn) {
+        this.addButton('open_native_ach', x + 18, y + mh - footerBtnH - 14, mw - 36, footerBtnH, '打开 TapTap 官方成就墙', '#38bdf8', '#0369a1', '#0f172a', compact ? 16 : 14);
+      }
+    }
   }
 
   private drawPrivacyModal(w: number, h: number): void {
@@ -3905,9 +4305,9 @@ export class CanvasUiRenderer {
       '开发商：逐梦星空工作室（DreamStar Studio）',
       '游戏名称：泰坦巨蟒：星核狂潮（适龄提示：8+）',
       '1. 数据存储：本游戏优先在您的设备本地保存进度，',
-      '   在微信/TapTap 渠道按平台规范提供云存档同步。',
+      '   在 TapTap/微信端按平台规范同步云存档、排行与成就。',
       '2. 隐私保护：本游戏不收集通讯录、精准定位或相册，',
-      '   仅使用匿名进度存档与可选激励视频广告服务。',
+      '   仅使用匿名进度存档、平台荣誉服务与可选激励视频广告。',
       '3. 健康游戏忠告：抵制不良游戏，拒绝盗版游戏。',
       '   注意自我保护，谨防受骗上当。适度游戏益脑，',
       '   沉迷游戏伤身。合理安排时间，享受健康生活。',

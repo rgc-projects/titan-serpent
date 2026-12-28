@@ -20,9 +20,12 @@ export default defineRgcConfig({
     taptap: {
       shell: 'web',
       platform: 'taptap',
-      cloud: 'local',
+      cloud: 'taptap-cloud',
       appId: '1223582',
-      defaultRemoteConfig: { adsEnabled: false },
+      ads: {
+        rewardedDefault: '1065042',
+      },
+      defaultRemoteConfig: { adsEnabled: true },
       gate: { maxBundleMB: 5, requireRelativeBase: true, excludeDirs: ['official'] },
     },
     wechat: {

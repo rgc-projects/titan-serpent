@@ -2,8 +2,9 @@ import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
 import { GameEngine } from '../../core/GameEngine';
-import { createDefaultSave, migrateGameSave, type GameSaveV2 } from '../../core/save';
+import { createDefaultSave, mergeGameSaves, migrateGameSave, type GameSaveV2 } from '../../core/save';
 import { createArmoryActions } from '../armoryActions';
+import { createPlatformServices } from '../platformServices';
 import { battlefieldViewport } from '../viewport';
 import type { TechKey, ThemeId, UpgradeKey } from '../../core/types';
 import { CanvasRenderer } from '../../render/CanvasRenderer';
@@ -12,7 +13,7 @@ import { SoundEngine } from '../../render/SoundEngine';
 import { spriteRegistry } from '../../render/SpriteRegistry';
 
 async function bootstrap(): Promise<void> {
-  await sdk.init();
+  await sdk.init({ autoLogin: true });
   spriteRegistry.preloadAll();
 
   const localStore = sdk.storage.createLocalStore({ saveCodePrefix: 'RGC1', createDefault: createDefaultSave, migrate: migrateGameSave });
@@ -24,17 +25,30 @@ async function bootstrap(): Promise<void> {
   const cloudSync = sdk.storage.createCloudSync({
     schemaVersion: 2,
     readLocal: () => save,
+    merge: mergeGameSaves,
     writeLocal: (next) => {
       if (import.meta.env.DEV && sandbox) return;
       save = next;
       localStore.save(next);
-      engine.hydrateFromSave(save);
-      applyAudioSettings();
+      // Never interrupt an active mid-run battle when slow startup cloud pull completes,
+      // but ALWAYS sync merged permanent meta unlocks/upgrades so next applyToSave never clobbers cloud!
+      if (engine.phase === 'title' || engine.phase === 'gameover') {
+        engine.hydrateFromSave(save);
+        applyAudioSettings();
+      } else {
+        engine.syncMetaFromSave(save);
+      }
+      services?.syncAll(save);
+      services?.submitScores(save);
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
-      && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0,
-    scoreProgress: (value) => value.bestScore + value.bestDistrict * 500 + value.coins + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory),
+      && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
+      && Object.keys(value.achievements?.unlocked ?? {}).length === 0,
+    scoreProgress: (value) => value.bestScore + value.bestDistrict * 1000 + value.coins
+      + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory)
+      + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
+  let services: ReturnType<typeof createPlatformServices> | null = null;
   void cloudSync.pullAndMerge();
 
   const canvas = document.createElement('canvas');
@@ -70,22 +84,63 @@ async function bootstrap(): Promise<void> {
   const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
     if (save.settings.vibration) sdk.platform.vibrate(level);
   };
+  let toast = '';
+  let toastTimer = 0;
+  const showToast = (text: string): void => { toast = text; toastTimer = 2.8; };
+  services = createPlatformServices({
+    sdk,
+    persist,
+    onUnlockToast: (def) => {
+      sound.playUpgrade();
+      showToast(`🏆 成就解锁：${def.title}`);
+    },
+    onNotice: showToast,
+    getCloudSnapshot: () => cloudSync.getSnapshot(),
+  });
+  ui.honorsState = services.honors;
+  cloudSync.subscribe((snap) => services?.updateCloudSnapshot(snap));
+  services.syncAll(save);
+  services.submitScores(save);
+  const maxSegTier = (): number => engine.serpent.segments.reduce((m, seg) => Math.max(m, seg.tier), 1);
   engine.events.on('run:started', () => {
     checkpointPersist(true);
+    services.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
   });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
+    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services.submitScores(save);
+    services.track('run_gameover', { district: engine.district, score: engine.score });
   });
   engine.events.on('district:cleared', () => {
     checkpointPersist(true);
+    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services.submitScores(save);
+    services.track('district_clear', { district: engine.district, score: engine.score });
     void cloudSync.push();
   });
   engine.events.on('core:merged', () => {
     triggerVibrate('medium');
     checkpointPersist(false);
+    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
   });
-  engine.events.on('core:mixed', () => checkpointPersist(false));
-  engine.events.on('building:destroyed', () => triggerVibrate('heavy'));
+  engine.events.on('core:mixed', () => {
+    checkpointPersist(false);
+    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
+  });
+  engine.events.on('boss:dying', () => {
+    services.syncAll(save, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
+    services.track('boss_defeat', { district: engine.district });
+  });
+  engine.events.on('orbital:impact', () => {
+    if (engine.phase === 'playing' && engine.serpent.headCoreHp > 0) {
+      services.syncAll(save, { orbitalSurvivedDelta: 1 });
+    }
+  });
+  engine.events.on('building:destroyed', () => {
+    triggerVibrate('heavy');
+    services.syncAll(save, { buildingsDelta: 1 });
+  });
 
   // Probe CSS env(safe-area-inset-*) once per resize so full-screen notched WebViews work even if host omits JS safeArea
   const probeEnvSafe = (): { top: number; bottom: number; left: number; right: number } => {
@@ -150,8 +205,6 @@ async function bootstrap(): Promise<void> {
 
   let modal: UiModal = 'none';
   let resumeAfterModal = false;
-  let toast = '';
-  let toastTimer = 0;
   let keyboardSteering = false;
   // Multi-touch independent pointer channels: steering (left thumb) NEVER blocks UI buttons, boost, quick-dock, or core dragging (right thumb)!
   let armoryPointerId: number | null = null;
@@ -161,10 +214,10 @@ async function bootstrap(): Promise<void> {
   let adBusy = false;
   let labSuspended = false;
   let soundMutedBeforeLab = false;
-  let bootComplete = new URLSearchParams(window.location.search).get('lab') === '1';
+  let bootComplete = new URLSearchParams(window.location.search).get('lab') === '1'
+    || new URLSearchParams(window.location.search).get('director') === '1';
   const bootStartMs = performance.now();
   const keys = new Set<string>();
-  const showToast = (text: string): void => { toast = text; toastTimer = 2.8; };
   const logicalPoint = (event: PointerEvent): { x: number; y: number } => {
     const rect = canvas.getBoundingClientRect();
     return {
@@ -178,7 +231,7 @@ async function bootstrap(): Promise<void> {
     try { return (await sdk.ads.showRewarded(placement)).rewarded; } finally { adBusy = false; }
   };
 
-  const armoryAction = createArmoryActions(engine, ui, () => save, persist, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
+  const armoryAction = createArmoryActions(engine, ui, () => save, () => { persist(false); services?.syncAll(save); }, showToast, () => { ui.armoryPreviewSkin = null; modal = 'none'; }, sound);
   ui.adsAvailable = sdk.config.getBoolean('adsEnabled', true) && sdk.ads.isConfigured();
   ui.onArmorySfx = (ev) => {
     if (ev === 'pickup') sound.playCorePickup();
@@ -288,6 +341,14 @@ async function bootstrap(): Promise<void> {
     if (action === 'open_upgrades') { modal = 'upgrades'; return; }
     if (action === 'open_settings') { modal = 'settings'; return; }
     if (action === 'open_privacy') { modal = 'privacy'; return; }
+    if (action === 'open_honors') { modal = 'honors'; services.syncAll(save); void services.refreshLeaderboard(); return; }
+    if (action === 'honors_tab_board') { services.honors.tab = 'board'; void services.refreshLeaderboard(); return; }
+    if (action === 'honors_tab_ach') { services.honors.tab = 'ach'; services.syncAll(save); return; }
+    if (action === 'honors_board_score') { void services.refreshLeaderboard('bestScore'); return; }
+    if (action === 'honors_board_sector') { void services.refreshLeaderboard('bestDistrict'); return; }
+    if (action === 'open_native_board') { void services.openNativeBoard(); return; }
+    if (action === 'open_native_ach') { void services.openNativeAchievements(); return; }
+    if (action === 'cloud_sync_now') { void services.syncCloudNow(() => cloudSync.pullAndMerge({ manual: true })); return; }
     if (action === 'upgrade_tab:core') { ui.setUpgradeTab('core'); return; }
     if (action === 'upgrade_tab:tech') { ui.setUpgradeTab('tech'); return; }
     if (action === 'open_recipes') {
@@ -329,7 +390,7 @@ async function bootstrap(): Promise<void> {
       modal = 'none';
       return;
     }
-    if (action === 'boost') { engine.activateBoost(); return; }
+    if (action === 'boost') { if (engine.activateBoost()) triggerVibrate('medium'); return; }
     if (action === 'skip_tutorial') { engine.completeTutorial(); persist(false); showToast('新手引导已完成，可在设置中重看'); return; }
     if (action === 'replay_tutorial') { engine.resetTutorial(); save.tutorialCompleted = false; persist(false); modal = 'none'; showToast('下次进入战斗将重新开启新手引导'); return; }
     if (action === 'bgm_down') { save.settings.bgmVolume = Math.max(0, Math.round((save.settings.bgmVolume - 0.2) * 10) / 10); applyAudioSettings(); persist(false); return; }
@@ -360,6 +421,8 @@ async function bootstrap(): Promise<void> {
       save = imported;
       engine.hydrateFromSave(save);
       applyAudioSettings();
+      services.syncAll(save);
+      services.submitScores(save);
       void cloudSync.push();
       showToast(`存档导入成功！金币 ${save.coins} · 最高战区 ${save.bestDistrict}`);
       return;
@@ -385,8 +448,8 @@ async function bootstrap(): Promise<void> {
     }
     if (action.startsWith('select_theme:')) { const id = action.slice(13) as ThemeId; if (engine.setActiveTheme(id)) { persist(); showToast(`已切换战场：${getThemeProfile(id).name}`); } return; }
     if (action.startsWith('trial_theme:')) { const id = action.slice(12) as ThemeId; if ((!ui.adsAvailable || await rewarded(`trial_${id}`)) && engine.startThemeTrial(id)) { modal = 'none'; engine.startRun(); } return; }
-    if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; if (await rewarded(`unlock_${id}`)) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(); } return; }
-    if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const profile = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= profile.unlockCoins; engine.setActiveTheme(id); persist(); } return; }
+    if (action.startsWith('ad_unlock_theme:')) { const id = action.slice(16) as ThemeId; if (await rewarded(`unlock_${id}`)) { engine.recordThemeAd(id); if (engine.unlockedThemes.includes(id)) engine.setActiveTheme(id); persist(); services.syncAll(save); } return; }
+    if (action.startsWith('coin_unlock_theme:')) { const id = action.slice(18) as ThemeId; const profile = getThemeProfile(id); if (engine.unlockThemeWithCoins(id, save.coins)) { save.coins -= profile.unlockCoins; engine.setActiveTheme(id); persist(); services.syncAll(save); } return; }
     if (action.startsWith('buy_upgrade:')) { const key = action.slice('buy_upgrade:'.length) as UpgradeKey; const remaining = engine.purchaseMetaUpgrade(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('核心底盘升级成功！'); } return; }
     if (action.startsWith('buy_tech:')) { const key = action.slice('buy_tech:'.length) as TechKey; const remaining = engine.purchaseTacticalTech(key, save.coins); if (remaining !== save.coins) { save.coins = remaining; persist(); sound.playUpgrade(); showToast('战术科技研发成功！'); } }
   };
@@ -567,6 +630,7 @@ async function bootstrap(): Promise<void> {
       resetGameplayInput();
       if (engine.phase === 'playing') engine.phase = 'paused';
       checkpointPersist(true);
+      services?.flushPendingSteps();
     } else {
       sound.resume();
     }
@@ -574,39 +638,59 @@ async function bootstrap(): Promise<void> {
   const flushOnUnload = (): void => {
     if (labSuspended) return;
     checkpointPersist(true);
+    services?.flushPendingSteps();
   };
   window.addEventListener('pagehide', flushOnUnload);
   window.addEventListener('beforeunload', flushOnUnload);
   if (import.meta.env.DEV) {
-    void import('../../dev/DevLabOverlay').then(({ mountWaveTools }) => mountWaveTools(engine, (temporary) => {
-      resetGameplayInput();
-      modal = 'none';
-      if (temporary) {
-        sandbox = true;
-        save = temporary;
-        engine.hydrateFromSave(save);
-      }
-    }, () => { modal = 'armory'; }));
-    const labHooks = {
-      onOpen: (): void => {
-        bootComplete = true;
+    const isDirector = new URLSearchParams(window.location.search).get('director') === '1';
+    if (isDirector) {
+      (window as unknown as Record<string, unknown>).__TITAN_DIRECTOR__ = {
+        engine,
+        sound,
+        canvas,
+        prepareSandbox: (nextSave?: GameSaveV2) => {
+          resetGameplayInput();
+          modal = 'none';
+          sandbox = true;
+          if (nextSave) {
+            save = nextSave;
+            engine.hydrateFromSave(save);
+          }
+          applyAudioSettings();
+        },
+      };
+    } else {
+      void import('../../dev/DevLabOverlay').then(({ mountWaveTools }) => mountWaveTools(engine, (temporary) => {
         resetGameplayInput();
-        soundMutedBeforeLab = sound.isMuted;
-        sound.setMuted(true);
-        labSuspended = true;
-      },
-      onClose: (): void => {
-        labSuspended = false;
-        sound.setMuted(soundMutedBeforeLab);
-        last = performance.now();
-      },
-    };
-    void import('../../dev/DevVfxLab').then(({ mountDevLabFab }) => mountDevLabFab(labHooks));
-    window.addEventListener('keydown', (event) => {
-      if (event.code !== 'F9' || event.repeat) return;
-      event.preventDefault();
-      void import('../../dev/DevVfxLab').then(({ toggleDevLab }) => toggleDevLab(labHooks));
-    });
+        modal = 'none';
+        if (temporary) {
+          sandbox = true;
+          save = temporary;
+          engine.hydrateFromSave(save);
+        }
+      }, () => { modal = 'armory'; }));
+      const labHooks = {
+        onOpen: (): void => {
+          bootComplete = true;
+          resetGameplayInput();
+          soundMutedBeforeLab = sound.isMuted;
+          sound.setMuted(true);
+          labSuspended = true;
+        },
+        onClose: (): void => {
+          labSuspended = false;
+          sound.setMuted(soundMutedBeforeLab);
+          last = performance.now();
+        },
+      };
+      void import('../../dev/DevVfxLab').then(({ mountDevLabFab }) => mountDevLabFab(labHooks));
+      window.addEventListener('keydown', (event) => {
+        if (event.code !== 'F9' || event.repeat) return;
+        event.preventDefault();
+        void import('../../dev/DevVfxLab').then(({ toggleDevLab }) => toggleDevLab(labHooks));
+      });
+    }
   }
 
   let last = performance.now();

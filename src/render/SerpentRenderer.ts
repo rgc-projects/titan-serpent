@@ -107,7 +107,7 @@ export class SerpentRenderer {
 
     for (let i = renderSegs.length - 1; i >= 0; i -= 1) {
       if (!this.visible(renderSegs[i])) continue;
-      this.drawPowercoreSegment(renderSegs[i], nowSec, pendingBySeg.get(renderSegs[i].id));
+      this.drawCoreSegment(renderSegs[i], nowSec, pendingBySeg.get(renderSegs[i].id));
     }
 
     this.drawSerpentHead(engine, themeId, theme.palette, nowSec);
@@ -331,7 +331,7 @@ export class SerpentRenderer {
     }
   }
 
-  private drawPowercoreSegment(seg: SerpentSegment, nowSec: number, pendingRitual?: CoreRitualFx): void {
+  private drawCoreSegment(seg: SerpentSegment, nowSec: number, pendingRitual?: CoreRitualFx): void {
     const ctx = this.ctx;
     const pal = CORE_PALETTE[seg.color];
     const r = seg.radius;
@@ -406,7 +406,7 @@ export class SerpentRenderer {
     }
     ctx.restore();
 
-    // 1. HD 2x Supersampled Bespoke Per-Serpent Powercore Chassis Pod
+    // 1. HD 2x Supersampled Bespoke Per-Serpent Core Chassis Pod
     const podSprite = spriteRegistry.get(getPodSpriteKey(this.skin, seg.color)) ?? spriteRegistry.get(POD_SPRITE_BY_COLOR[seg.color]);
     const podSize = r * (this.skin === 'industrial' ? 2.34 : 2.46);
     ctx.save();
@@ -488,7 +488,7 @@ export class SerpentRenderer {
     // 3. Stamped Metallic Military-Industrial Tier Crest (★2 / ★3) — zero blown-out white blob!
     if (seg.tier > 1) this.drawTierStars(seg.tier, r);
 
-    // 4. Battle-damage smoke & sparks (<50% HP) + critical red pulse (<25% HP) for Colossatron rescue urgency!
+    // 4. Battle-damage smoke & sparks (<50% HP) + critical red pulse (<25% HP) for rescue urgency!
     if (hpRatio < 0.5) {
       const critical = hpRatio < 0.25;
       const puffCount = critical ? 3 : 2;

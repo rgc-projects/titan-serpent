@@ -133,6 +133,7 @@ export class SoundEngine {
   private sfxGain: GainNode | null = null;
   private orbitalGain: GainNode | null = null;
   private bgmGain: GainNode | null = null;
+  private captureDest: MediaStreamAudioDestinationNode | null = null;
   private muted = false;
   private bgmVolumeScale = 1;
   private sfxVolumeScale = 1;
@@ -476,6 +477,18 @@ export class SoundEngine {
   playSegmentReconnect(): void {
     this.playSfx('core_snap', 0.68, 0.92, 0.02, 0, 'pickup_merge');
     this.playSfx('impact_metal', 0.36, 1.15, 0.03, 0.02);
+  }
+
+  /** Dev-only: taps final mixed master bus (BGM + SFX + Orbital) into a MediaStream for lossless trailer recording. */
+  getCaptureAudioStream(): MediaStream | null {
+    if (!import.meta.env.DEV) return null;
+    this.unlock();
+    if (!this.audio || !this.masterGain || typeof this.audio.createMediaStreamDestination !== 'function') return null;
+    if (!this.captureDest) {
+      this.captureDest = this.audio.createMediaStreamDestination();
+      this.masterGain.connect(this.captureDest);
+    }
+    return this.captureDest.stream;
   }
 
   /** Lab Soundboard preview helpers for composite cues. */
@@ -1033,6 +1046,9 @@ export class SoundEngine {
       limiter.connect(master);
     } else comp.connect(master);
     master.connect(audio.destination);
+    if (import.meta.env.DEV && this.captureDest) {
+      try { master.connect(this.captureDest); } catch { /* ignore */ }
+    }
 
     this.compressor = comp;
     this.masterGain = master;

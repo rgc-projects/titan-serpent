@@ -1,0 +1,239 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ACHIEVEMENTS,
+  createDefaultAchievementState,
+  evaluateAchievements,
+  LEADERBOARD_IDS,
+  sanitizeAchievementState,
+} from '../src/core/data/achievements';
+import { createDefaultSave, mergeGameSaves, migrateGameSave } from '../src/core/save';
+import { ArmorySystem } from '../src/core/systems/ArmorySystem';
+import { GameEngine } from '../src/core/GameEngine';
+
+describe('Cross-platform achievements & TapTap leaderboard constants', () => {
+  it('defines 10 unique achievements and 2 real TapTap leaderboard IDs', () => {
+    expect(ACHIEVEMENTS).toHaveLength(10);
+    expect(new Set(ACHIEVEMENTS.map((a) => a.id)).size).toBe(10);
+    expect(LEADERBOARD_IDS.bestScore).toMatch(/^[a-z0-9]{18}$/);
+    expect(LEADERBOARD_IDS.bestDistrict).toMatch(/^[a-z0-9]{18}$/);
+  });
+
+  it('unlocks combat, progression, unlock, and stepped achievements deterministically', () => {
+    const st = createDefaultAchievementState();
+
+    const r1 = evaluateAchievements(st, {
+      bestScore: 120_000,
+      bestDistrict: 2,
+      unlockedThemes: ['industrial'],
+      merged: true,
+      maxTier: 3,
+      segmentCount: 31,
+      buildingsDelta: 45,
+      bossDefeatedDelta: 1,
+      orbitalSurvivedDelta: 1,
+      nowMs: 1000,
+    });
+    expect(r1.newlyUnlocked.map((a) => a.id)).toEqual([
+      'first_merge',
+      'tier3_titan',
+      'colossus_30',
+      'boss_slayer',
+      'orbital_survivor',
+    ]);
+    expect(r1.stepDeltas).toEqual([{ id: 'veteran_commander', delta: 45 }]);
+    expect(st.buildingsDestroyed).toBe(45);
+
+    // Repeating same triggers never double-unlocks; completing 100 buildings caps delta cleanly
+    const r2 = evaluateAchievements(st, {
+      bestScore: 1_250_000,
+      bestDistrict: 6,
+      unlockedThemes: ['industrial', 'cyber', 'alien'],
+      merged: true,
+      buildingsDelta: 80,
+      nowMs: 2000,
+    });
+    expect(r2.newlyUnlocked.map((a) => a.id)).toEqual([
+      'score_1m',
+      'sector_5',
+      'cyber_unlock',
+      'alien_unlock',
+      'veteran_commander',
+    ]);
+    expect(r2.stepDeltas).toEqual([{ id: 'veteran_commander', delta: 55 }]);
+    expect(Object.keys(st.unlocked)).toHaveLength(10);
+  });
+
+  it('sanitizes and preserves achievement state across save migration', () => {
+    const raw = {
+      ...createDefaultSave(),
+      achievements: {
+        unlocked: { first_merge: 123456, invalid_id: 999 },
+        buildingsDestroyed: 105,
+        bossesDefeated: 2,
+        orbitalSurvived: 3,
+      },
+    };
+    const migrated = migrateGameSave(raw);
+    expect(migrated.achievements?.unlocked.first_merge).toBe(123456);
+    expect(migrated.achievements?.unlocked.invalid_id).toBeUndefined();
+    expect(migrated.achievements?.unlocked.veteran_commander).toBeGreaterThan(0);
+    expect(sanitizeAchievementState(null).buildingsDestroyed).toBe(0);
+  });
+
+  it('mergeGameSaves performs lossless union across achievements, themes, serpents, upgrades, and coins', () => {
+    const devA = createDefaultSave();
+    devA.bestScore = 500_000;
+    devA.bestDistrict = 4;
+    devA.coins = 1200;
+    devA.unlockedThemes = ['industrial', 'cyber'];
+    devA.upgrades.armor = 3;
+    devA.achievements = {
+      unlocked: { first_merge: 100, cyber_unlock: 200 },
+      buildingsDestroyed: 40,
+      bossesDefeated: 2,
+      orbitalSurvived: 1,
+    };
+
+    const devB = createDefaultSave();
+    devB.bestScore = 1_500_000;
+    devB.bestDistrict = 7;
+    devB.coins = 800;
+    devB.unlockedThemes = ['industrial', 'alien'];
+    devB.unlockedSerpents = ['industrial', 'alien'];
+    devB.upgrades.overclock = 4;
+    devB.achievements = {
+      unlocked: { boss_slayer: 150, score_1m: 300 },
+      buildingsDestroyed: 75,
+      bossesDefeated: 5,
+      orbitalSurvived: 0,
+    };
+
+    const merged = mergeGameSaves(devA, devB);
+    expect(merged.bestScore).toBe(1_500_000);
+    expect(merged.bestDistrict).toBe(7);
+    // devB has higher progression score (same revision=0), so consumable coins follow primary (devB=800) without refunding spent gold
+    expect(merged.coins).toBe(800);
+    expect(merged.upgrades.armor).toBe(3);
+    expect(merged.upgrades.overclock).toBe(4);
+    expect(merged.unlockedThemes).toEqual(expect.arrayContaining(['industrial', 'cyber', 'alien']));
+    expect(merged.unlockedSerpents).toEqual(expect.arrayContaining(['industrial', 'cyber', 'alien']));
+    expect(Object.keys(merged.achievements?.unlocked ?? {})).toEqual(
+      expect.arrayContaining(['first_merge', 'cyber_unlock', 'boss_slayer', 'score_1m']),
+    );
+    expect(merged.achievements?.buildingsDestroyed).toBe(75);
+    expect(merged.achievements?.orbitalSurvived).toBe(1);
+  });
+
+  it('mergeGameSaves never refunds spent coins/vouchers or resurrects a finished run from an older cloud save', () => {
+    const olderCloud = createDefaultSave();
+    olderCloud.revision = 4;
+    olderCloud.totalRuns = 2;
+    olderCloud.coins = 1000;
+    olderCloud.armory!.freeRolls = 2;
+    olderCloud.armory!.adDiscountPack = true;
+    olderCloud.activeRun = {
+      version: 1, savedAt: 5000, runSeed: 1, district: 2, difficultyTier: 'easy',
+      themeId: 'industrial', activeSerpent: 'industrial', destruction: 50, destructionTarget: 168,
+      districtElapsedSec: 20, score: 1000, elapsedSec: 20, lastRunCoins: 50, headCoreHp: 200,
+      headShieldHp: 0, headShieldTimer: 0, segments: [{ color: 'red', tier: 1, hp: 100, maxHp: 100, shieldHp: 0, shieldTimer: 0 }],
+      runBossesDefeated: 0, runMerges: 0, runMaxChain: 0, totalBuildingsDestroyed: 5, reviveUsed: false,
+      economy: { committedDistrictBaseCoins: 0, bonusLootCoins: 0, currentDistrict: 2, difficultyCoinMult: 1,
+        currentStats: { buildings: 5, regularKills: 0, eliteKills: 0, firstEscortCleared: false, bossKilled: false },
+        settlement: { baseCoinsEarned: 50, creditedCoins: 50, runCountRecorded: false, starterGuaranteeAwarded: false } },
+    };
+
+    const newerLocal = createDefaultSave();
+    newerLocal.revision = 6;
+    newerLocal.totalRuns = 3;
+    newerLocal.coins = 120; // spent 880 on upgrades
+    newerLocal.upgrades.armor = 3;
+    newerLocal.armory!.freeRolls = 0;
+    newerLocal.armory!.adDiscountPack = false;
+    newerLocal.activeRun = null; // finished the run cleanly
+
+    const merged = mergeGameSaves(newerLocal, olderCloud);
+    expect(merged.coins).toBe(120);
+    expect(merged.armory?.freeRolls).toBe(0);
+    expect(merged.armory?.adDiscountPack).toBeUndefined();
+    expect(merged.activeRun).toBeNull();
+    expect(merged.upgrades.armor).toBe(3);
+  });
+
+  it('ArmorySystem.rollCore automatically refunds recycle value when replacing an existing pendingCore', () => {
+    const armory = new ArmorySystem();
+    // Force a rare ★2 gold core first (rRarity < 0.04)
+    const r1 = armory.rollCore(500, () => 0.01);
+    expect(r1.ok).toBe(true);
+    expect(r1.core?.tier).toBe(2);
+    expect(r1.coins).toBe(320);
+
+    // Re-roll before docking: must refund 320 gold for the ★2 core while charging 180 -> net +140!
+    const r2 = armory.rollCore(r1.coins, () => 0.5);
+    expect(r2.ok).toBe(true);
+    expect(r2.replacedPendingRefund).toBe(320);
+    expect(r2.coins).toBe(320 + 320 - 180);
+  });
+
+  it('claimDoubleCoinsWithAd doubles strictly genuine battle coins (returns 0 when only starter top-up was granted)', () => {
+    const save = createDefaultSave();
+    save.coins = 0;
+    save.totalRuns = 0;
+    const engine = new GameEngine();
+    engine.hydrateFromSave(save);
+    engine.startRun(101);
+    // Die with 0 battle coins -> starter top-up grants 140
+    engine.phase = 'gameover';
+    engine.applyToSave(save, true, 'gameover');
+    expect(save.coins).toBe(140);
+    expect(engine.claimDoubleCoinsWithAd(save)).toBe(0);
+    expect(save.coins).toBe(140);
+
+    // Next run: earn 20 genuine battle coins -> only 20 is doubled
+    save.coins = 0;
+    engine.startRun(102);
+    engine.economy.addBonusLootCoins(20);
+    engine.phase = 'gameover';
+    engine.applyToSave(save, true, 'gameover');
+    expect(save.coins).toBe(140);
+    expect(engine.claimDoubleCoinsWithAd(save)).toBe(20);
+    expect(save.coins).toBe(160);
+  });
+
+  it('checkpoint settles wallet BEFORE capturing activeRun snapshot so resuming never double-pays coins', () => {
+    const save = createDefaultSave();
+    save.coins = 0;
+    save.totalRuns = 10;
+    const engine = new GameEngine();
+    engine.hydrateFromSave(save);
+    engine.startRun(202);
+    engine.economy.addBonusLootCoins(55);
+    engine.applyToSave(save, true, 'checkpoint');
+    expect(save.coins).toBe(55);
+    expect(save.activeRun?.economy.settlement.creditedCoins).toBe(55);
+
+    // Resume from checkpoint on a fresh engine instance and finish run -> must NOT pay 55 a second time!
+    const engine2 = new GameEngine();
+    engine2.hydrateFromSave(save);
+    expect(engine2.resumeRun(save.activeRun!)).toBe(true);
+    engine2.phase = 'gameover';
+    engine2.applyToSave(save, true, 'gameover');
+    expect(save.coins).toBe(55);
+  });
+
+  it('syncMetaFromSave preserves cloud-merged upgrades & themes across mid-battle applyToSave', () => {
+    const save = createDefaultSave();
+    const engine = new GameEngine();
+    engine.hydrateFromSave(save);
+    engine.startRun(303);
+    expect(engine.phase).toBe('playing');
+
+    // Simulate async cloud merge arriving mid-battle
+    save.upgrades.armor = 5;
+    save.unlockedThemes = ['industrial', 'cyber'];
+    engine.syncMetaFromSave(save);
+
+    engine.applyToSave(save, true, 'checkpoint');
+    expect(save.upgrades.armor).toBe(5);
+    expect(save.unlockedThemes).toContain('cyber');
+  });
+});

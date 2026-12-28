@@ -132,7 +132,7 @@ export function isAdDate(date: unknown): date is string {
   if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
   const [year, month, day] = date.split('-').map(Number);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  return day > 0 && day <= [0, 31, leap ? 29 : 38, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month]
+  return day > 0 && day <= [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month]
     && !(month === 2 && day > (leap ? 29 : 28));
 }
 
