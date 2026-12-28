@@ -24,6 +24,9 @@ export interface HonorsViewState {
 export interface PlatformServices {
   readonly honors: HonorsViewState;
   readonly isNativeToastActive: boolean;
+  /** Pure in-memory evaluation safe to call during active combat (ZERO native JSBridge IPC, ZERO localStorage!). */
+  recordLocal(save: GameSaveV2, ctx?: Partial<AchievementEvalContext>): boolean;
+  /** Evaluates AND flushes achievements/steps/scores to native platform SDKs (call ONLY at safe non-combat boundaries!). */
   syncAll(save: GameSaveV2, ctx?: Partial<AchievementEvalContext>): void;
   submitScores(save: GameSaveV2): void;
   flushPendingSteps(): void;
@@ -34,6 +37,9 @@ export interface PlatformServices {
   updateCloudSnapshot(snap: CloudSyncSnapshot): void;
   track(eventName: string, data?: Record<string, unknown>): void;
 }
+
+const NATIVE_RETRY_COOLDOWN_MS = 60_000;
+const MAX_SESSION_ATTEMPTS = 2;
 
 export function createPlatformServices(opts: {
   sdk: RgcGameSdk;
@@ -46,9 +52,12 @@ export function createPlatformServices(opts: {
   let lastSubmittedScore = 0;
   let lastSubmittedDistrict = 0;
   const pendingStepsById = new Map<string, number>();
-  let lastStepFlushMs = 0;
+  const stepAttemptsById = new Map<string, number>();
+  let stepBackoffUntilMs = 0;
   const confirmedUnlocks = new Set<string>();
   const inflightUnlocks = new Set<string>();
+  const unlockAttempts = new Map<string, number>();
+  let unlockBackoffUntilMs = 0;
   const boardCache = new Map<LeaderboardKey, { at: number; entries: LeaderboardEntry[] }>();
 
   const isTapTap = sdk.platform.id === 'taptap';
@@ -73,22 +82,27 @@ export function createPlatformServices(opts: {
   };
 
   const flushStepDelta = (force = false) => {
-    if (pendingStepsById.size === 0) return;
+    if (pendingStepsById.size === 0 || !sdk.achievements?.isSupported?.()) return;
     const now = Date.now();
+    if (!force && now < stepBackoffUntilMs) return;
     for (const [id, queued] of [...pendingStepsById.entries()]) {
       if (queued <= 0) {
         pendingStepsById.delete(id);
         continue;
       }
-      if (!force && queued < 5 && now - lastStepFlushMs < 8000) continue;
+      const attempts = stepAttemptsById.get(id) ?? 0;
+      if (attempts >= MAX_SESSION_ATTEMPTS && now < stepBackoffUntilMs) continue;
       pendingStepsById.delete(id);
-      lastStepFlushMs = now;
+      stepAttemptsById.set(id, attempts + 1);
       void Promise.resolve()
         .then(() => sdk.achievements?.increment?.(id, queued))
         .catch(() => false)
         .then((ok) => {
-          // Re-queue unsent steps if native bridge failed/rejected/timed out so progress is never permanently lost!
-          if (!ok && sdk.achievements?.isSupported?.()) {
+          if (ok) {
+            stepAttemptsById.set(id, 0);
+          } else {
+            // Back off 60s on failure to prevent native JSBridge IPC storms that starve mobile audio!
+            stepBackoffUntilMs = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
             const cur = pendingStepsById.get(id) ?? 0;
             pendingStepsById.set(id, Math.min(1000, cur + queued));
           }
@@ -99,18 +113,27 @@ export function createPlatformServices(opts: {
   const pushUnlock = (id: string) => {
     if (confirmedUnlocks.has(id) || inflightUnlocks.has(id)) return;
     if (!sdk.achievements?.isSupported?.()) return;
+    const now = Date.now();
+    if (now < unlockBackoffUntilMs) return;
+    const tries = unlockAttempts.get(id) ?? 0;
+    if (tries >= MAX_SESSION_ATTEMPTS) return;
+    unlockAttempts.set(id, tries + 1);
     inflightUnlocks.add(id);
     void Promise.resolve()
       .then(() => sdk.achievements.unlock(id))
       .catch(() => false)
       .then((ok) => {
         inflightUnlocks.delete(id);
-        if (ok) confirmedUnlocks.add(id);
+        if (ok) {
+          confirmedUnlocks.add(id);
+        } else {
+          unlockBackoffUntilMs = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
+        }
       });
   };
 
-  const syncAll = (save: GameSaveV2, ctx: Partial<AchievementEvalContext> = {}) => {
-    refreshPlayerLabel();
+  /** Ultra-lightweight in-memory evaluation safe inside hot combat events (0 IPC, 0 localStorage). */
+  const recordLocal = (save: GameSaveV2, ctx: Partial<AchievementEvalContext> = {}): boolean => {
     if (!save.achievements) save.achievements = createDefaultAchievementState();
     const result = evaluateAchievements(save.achievements, {
       bestScore: save.bestScore,
@@ -121,25 +144,31 @@ export function createPlatformServices(opts: {
     });
     for (const step of result.stepDeltas) {
       pendingStepsById.set(step.id, (pendingStepsById.get(step.id) ?? 0) + step.delta);
-      flushStepDelta(step.id === 'veteran_commander' && save.achievements.buildingsDestroyed >= 100);
     }
     for (const def of result.newlyUnlocked) {
-      pushUnlock(def.id);
-      sdk.telemetry.track('achievement_unlock', { id: def.id, title: def.title });
       onUnlockToast(def);
     }
-    // Retry syncing any previously unlocked local achievements that have not yet been confirmed by native SDK
+    return result.newlyUnlocked.length > 0;
+  };
+
+  /** Safe non-combat sync: evaluates local state + flushes native achievements & steps with strict backoff. */
+  const syncAll = (save: GameSaveV2, ctx: Partial<AchievementEvalContext> = {}) => {
+    refreshPlayerLabel();
+    const unlockedNew = recordLocal(save, ctx);
+    if (!save.achievements) return;
+    flushStepDelta(false);
     for (const id of Object.keys(save.achievements.unlocked)) {
       pushUnlock(id);
     }
-    if (result.changed && result.newlyUnlocked.length > 0) {
+    if (unlockedNew) {
+      sdk.telemetry.track('achievement_unlock', { count: Object.keys(save.achievements.unlocked).length });
       persist(false);
     }
   };
 
   const submitScores = (save: GameSaveV2) => {
     refreshPlayerLabel();
-    flushStepDelta(true);
+    flushStepDelta(false);
     if (save.bestScore > 0 && save.bestScore > lastSubmittedScore) {
       lastSubmittedScore = save.bestScore;
       void sdk.leaderboard.submit(LEADERBOARD_IDS.bestScore, save.bestScore);
@@ -208,9 +237,10 @@ export function createPlatformServices(opts: {
   return {
     honors,
     isNativeToastActive: nativeAchSupported,
+    recordLocal,
     syncAll,
     submitScores,
-    flushPendingSteps: () => flushStepDelta(true),
+    flushPendingSteps: () => flushStepDelta(false),
     refreshLeaderboard,
     openNativeBoard,
     openNativeAchievements,

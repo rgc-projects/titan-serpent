@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { RgcGameSdk } from '@rgc/game-kit/sdk';
 import {
   ACHIEVEMENTS,
   createDefaultAchievementState,
@@ -9,6 +10,7 @@ import {
 import { createDefaultSave, mergeGameSaves, migrateGameSave } from '../src/core/save';
 import { ArmorySystem } from '../src/core/systems/ArmorySystem';
 import { GameEngine } from '../src/core/GameEngine';
+import { createPlatformServices } from '../src/shells/platformServices';
 
 describe('Cross-platform achievements & TapTap leaderboard constants', () => {
   it('defines 10 unique achievements and 2 real TapTap leaderboard IDs', () => {
@@ -235,5 +237,66 @@ describe('Cross-platform achievements & TapTap leaderboard constants', () => {
     engine.applyToSave(save, true, 'checkpoint');
     expect(save.upgrades.armor).toBe(5);
     expect(save.unlockedThemes).toContain('cyber');
+  });
+
+  it('platformServices.recordLocal executes ZERO native JSBridge IPC during combat and syncAll backs off on failure', async () => {
+    const unlock = vi.fn().mockResolvedValue(false);
+    const increment = vi.fn().mockResolvedValue(false);
+    const submit = vi.fn().mockResolvedValue(true);
+    const track = vi.fn();
+    const persist = vi.fn();
+    const onUnlockToast = vi.fn();
+    const fakeSdk = {
+      platform: { id: 'taptap', displayName: 'TapTap' },
+      player: { current: { id: 'u1', nickname: '玩家', provider: 'taptap', isAuthorized: true } },
+      leaderboard: { mode: 'native', submit, getEntries: vi.fn().mockResolvedValue([]), openNativeUI: vi.fn().mockResolvedValue(true) },
+      achievements: { isSupported: () => true, unlock, increment, openNativeUI: vi.fn().mockResolvedValue(true) },
+      telemetry: { track },
+    } as unknown as RgcGameSdk;
+
+    const services = createPlatformServices({
+      sdk: fakeSdk,
+      persist,
+      onUnlockToast,
+      onNotice: vi.fn(),
+      getCloudSnapshot: () => ({
+        supported: true,
+        providerId: 'taptap-cloud',
+        status: 'idle',
+        lastSyncedAtMs: 0,
+        lastError: '',
+        hasDirtyChanges: false,
+        nextAutoSyncAtMs: 0,
+        initialPullCompleted: false,
+      }),
+    });
+
+    const save = createDefaultSave();
+    // Simulate rapid combat events (50 buildings destroyed + 1st merge) -> MUST make 0 native IPC calls!
+    for (let i = 0; i < 50; i += 1) {
+      services.recordLocal(save, { buildingsDelta: 1, merged: i === 0 });
+    }
+    expect(save.achievements?.buildingsDestroyed).toBe(50);
+    expect(save.achievements?.unlocked.first_merge).toBeGreaterThan(0);
+    expect(onUnlockToast).toHaveBeenCalledTimes(1);
+    expect(unlock).not.toHaveBeenCalled();
+    expect(increment).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(persist).not.toHaveBeenCalled();
+
+    // Non-combat boundary flush sends batched delta (50) and 1 unlock once
+    services.syncAll(save);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(increment).toHaveBeenCalledTimes(1);
+    expect(increment).toHaveBeenCalledWith('veteran_commander', 50);
+    expect(unlock).toHaveBeenCalledTimes(1);
+    expect(unlock).toHaveBeenCalledWith('first_merge');
+
+    // Immediate repeated syncAll after failure MUST be suppressed by 60s backoff circuit breaker!
+    services.syncAll(save);
+    services.syncAll(save);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(increment).toHaveBeenCalledTimes(1);
+    expect(unlock).toHaveBeenCalledTimes(1);
   });
 });

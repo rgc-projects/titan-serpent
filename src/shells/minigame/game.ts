@@ -95,11 +95,11 @@ async function bootstrapMiniGame(): Promise<void> {
       if (engine.phase === 'title' || engine.phase === 'gameover') {
         engine.hydrateFromSave(save);
         applyAudioSettings();
+        services?.syncAll(save);
+        services?.submitScores(save);
       } else {
         engine.syncMetaFromSave(save);
       }
-      services?.syncAll(save);
-      services?.submitScores(save);
     },
     isFreshEmpty: (value) => value.totalRuns === 0 && value.bestScore === 0 && value.coins === 0
       && getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory) === 0
@@ -108,7 +108,9 @@ async function bootstrapMiniGame(): Promise<void> {
       + getTotalInvestedMetaValue(value.upgrades, value.tech, value.armory)
       + Object.keys(value.achievements?.unlocked ?? {}).length * 600,
   });
-  void cloudSync.pullAndMerge();
+  setTimeout(() => {
+    void cloudSync.pullAndMerge();
+  }, 2200);
 
   let modal: UiModal = 'none';
   let resumeAfterModal = false;
@@ -132,13 +134,24 @@ async function bootstrapMiniGame(): Promise<void> {
   const checkpointPersist = (force = false): void => {
     if (engine.phase !== 'playing' && engine.phase !== 'paused') return;
     const nowMs = Date.now();
-    if (!force && nowMs - lastAutoSaveAt < 2000) return;
+    if (!force && nowMs - lastAutoSaveAt < 6000) return;
     lastAutoSaveAt = nowMs;
     persist(true, 'checkpoint');
   };
+  let lastHeavyVibrateAt = 0;
   const triggerVibrate = (level: 'light' | 'medium' | 'heavy'): void => {
-    if (save.settings.vibration) sdk.platform.vibrate(level);
+    if (!save.settings.vibration) return;
+    if (level === 'heavy') {
+      const nowMs = Date.now();
+      if (nowMs - lastHeavyVibrateAt < 260) return;
+      lastHeavyVibrateAt = nowMs;
+    }
+    sdk.platform.vibrate(level);
   };
+  sdk.ads.setHooks({
+    onBeforeShow: () => sound.suspend(),
+    onAfterClose: () => sound.resume(),
+  });
   services = createPlatformServices({
     sdk,
     persist,
@@ -151,47 +164,50 @@ async function bootstrapMiniGame(): Promise<void> {
   });
   ui.honorsState = services.honors;
   cloudSync.subscribe((snap) => services?.updateCloudSnapshot(snap));
-  services.syncAll(save);
-  services.submitScores(save);
+  setTimeout(() => {
+    if (engine.phase === 'playing') return;
+    services?.syncAll(save);
+    services?.submitScores(save);
+  }, 3000);
   const maxSegTier = (): number => engine.serpent.segments.reduce((m, seg) => Math.max(m, seg.tier), 1);
   engine.events.on('run:started', () => {
     checkpointPersist(true);
-    services.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
+    services?.track('run_start', { theme: engine.themeId, serpent: engine.activeSerpent, difficulty: engine.difficultyTier });
   });
   engine.events.on('run:gameover', () => {
     persist(true, 'gameover');
-    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
-    services.submitScores(save);
-    services.track('run_gameover', { district: engine.district, score: engine.score });
+    services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services?.submitScores(save);
+    services?.track('run_gameover', { district: engine.district, score: engine.score });
   });
   engine.events.on('district:cleared', () => {
     checkpointPersist(true);
-    services.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
-    services.submitScores(save);
-    services.track('district_clear', { district: engine.district, score: engine.score });
+    services?.syncAll(save, { segmentCount: engine.serpent.segments.length, maxTier: maxSegTier() });
+    services?.submitScores(save);
+    services?.track('district_clear', { district: engine.district, score: engine.score });
     void cloudSync.push();
   });
   engine.events.on('core:merged', () => {
     triggerVibrate('medium');
     checkpointPersist(false);
-    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
+    services?.recordLocal(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
   });
   engine.events.on('core:mixed', () => {
     checkpointPersist(false);
-    services.syncAll(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
+    services?.recordLocal(save, { merged: true, maxTier: maxSegTier(), segmentCount: engine.serpent.segments.length });
   });
   engine.events.on('boss:dying', () => {
-    services.syncAll(save, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
-    services.track('boss_defeat', { district: engine.district });
+    services?.recordLocal(save, { bossDefeatedDelta: 1, segmentCount: engine.serpent.segments.length });
+    services?.track('boss_defeat', { district: engine.district });
   });
   engine.events.on('orbital:impact', () => {
     if (engine.phase === 'playing' && engine.serpent.headCoreHp > 0) {
-      services.syncAll(save, { orbitalSurvivedDelta: 1 });
+      services?.recordLocal(save, { orbitalSurvivedDelta: 1 });
     }
   });
   engine.events.on('building:destroyed', () => {
     triggerVibrate('heavy');
-    services.syncAll(save, { buildingsDelta: 1 });
+    services?.recordLocal(save, { buildingsDelta: 1 });
   });
 
   const resetTouchInput = (): void => {
@@ -390,6 +406,8 @@ async function bootstrapMiniGame(): Promise<void> {
       engine.showTitle();
       ui.titlePrepMode = false;
       modal = 'none';
+      services?.syncAll(save);
+      services?.submitScores(save);
     }
     else if (action === 'revive_ad') { const res = await sdk.ads.showRewarded('revive'); if (res.rewarded && engine.reviveWithAd()) checkpointPersist(true); }
     else if (action === 'double_coins_ad') {
