@@ -207,7 +207,7 @@ export function createDefaultSave(): GameSaveV2 {
     unlockedThemes: ['industrial'],
     themeAdProgress: { industrial: 0, cyber: 0, alien: 0 },
     controlMode: 'auto_cruise',
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: false, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
     tutorialCompleted: false,
     bounties: normalizeBounties(),
     achievements: createDefaultAchievementState(),
@@ -471,7 +471,7 @@ function upgradeV1ToV2(raw: Record<string, unknown>): Record<string, unknown> {
     coins: Math.min(Number.MAX_SAFE_INTEGER, old.coins + refund),
     upgrades: { ...old.upgrades, overclock: 0 },
     tech: { starter: false, forge: false, repair: false, hunter: false },
-    settings: { bgmVolume: 1, sfxVolume: 1, vibration: true, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
+    settings: { bgmVolume: 1, sfxVolume: 1, vibration: false, quickDockPolicy: 'expand', cameraZoomPreset: 'standard', autoZoom: false },
     tutorialCompleted: old.totalRuns > 0,
     revision: 0,
   };
@@ -524,7 +524,7 @@ export const migrateGameSave = createMigrationPipeline<GameSaveV2>({
       settings: {
         bgmVolume: finiteRatio(rawSettings.bgmVolume, defaults.settings.bgmVolume),
         sfxVolume: finiteRatio(rawSettings.sfxVolume, defaults.settings.sfxVolume),
-        vibration: rawSettings.vibration !== false,
+        vibration: rawSettings.vibration === true,
         ...(rawSettings.cameraZoomPreset === undefined && rawSettings.autoZoom === undefined ? {} : {
           cameraZoomPreset: rawSettings.cameraZoomPreset === 'wide' || rawSettings.cameraZoomPreset === 'panoramic'
             ? rawSettings.cameraZoomPreset : 'standard',
