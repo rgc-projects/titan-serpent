@@ -4,6 +4,7 @@ import { showUpgradeHint } from '../core/data/metaTech';
 import type { GameEngine } from '../core/GameEngine';
 import type { GameSaveV2 } from '../core/save';
 import type { CanvasUiRenderer, UiActionId, UiModal } from '../render/CanvasUiRenderer';
+import { formatRewardedAdFailure } from './armoryActions';
 
 export function createBattleActions(
   engine: GameEngine, ui: Pick<CanvasUiRenderer, 'adsAvailable'>, getSave: () => GameSaveV2,
@@ -41,7 +42,12 @@ export function createBattleActions(
       await pullCloud?.();
       const current = dailyBounties(getSave());
       if (current.date !== b.date || remainingBountyCoins(current) <= 0) return toast('悬赏状态已更新');
-      if ((await sdk.ads.showRewarded('daily_bounty')).rewarded !== true) return toast('完整观看广告后可一键领取全部悬赏');
+      const adRes = await sdk.ads.showRewarded('daily_bounty');
+      if (adRes.rewarded !== true) {
+        const msg = formatRewardedAdFailure(adRes.reason, '完整观看广告后可一键领取全部悬赏');
+        if (msg) toast(msg);
+        return;
+      }
       const amount = claimAllBountiesWithAd(getSave(), b.date);
       if (!amount) return toast('悬赏状态已更新');
       persist();
@@ -60,7 +66,11 @@ export function createBattleActions(
     pending = true;
     try {
       const result = await sdk.ads.showRewarded(placement);
-      if (!result.rewarded) return toast('完整观看广告后可领取奖励');
+      if (!result.rewarded) {
+        const msg = formatRewardedAdFailure(result.reason, '完整观看广告后可领取奖励');
+        if (msg) toast(msg);
+        return;
+      }
     } catch {
       return toast('广告暂不可用，请稍后再试');
     } finally {

@@ -1,3 +1,4 @@
+import { formatAdFailureMessage, type AdFailureReason } from '@rgc/game-kit/sdk';
 import { bestShieldGap } from '../core/systems/ShieldFormation';
 import { sdk } from 'virtual:rgc-sdk';
 import {
@@ -21,6 +22,14 @@ export interface ArmorySoundHooks {
   playRollCore(isRare?: boolean): void;
   playCoinRefund(): void;
   playUpgrade(): void;
+}
+
+export function formatRewardedAdFailure(
+  reason: AdFailureReason | undefined,
+  incompleteHint = '完整观看后可领取奖励',
+): string | null {
+  if (!reason || reason === 'incomplete') return incompleteHint;
+  return formatAdFailureMessage(reason);
 }
 
 function formatSynthesisToast(skin: ThemeId, steps: readonly MergeStep[]): string {
@@ -216,7 +225,11 @@ export function createArmoryActions(
       pending = true;
       try {
         const result = await sdk.ads.showRewarded(`unlock_skin_${target}`);
-        if (!result.rewarded) return toast('完整观看广告后即可累计皮肤解锁进度');
+        if (!result.rewarded) {
+          const msg = formatRewardedAdFailure(result.reason, '完整观看广告后即可累计皮肤解锁进度');
+          if (msg) toast(msg);
+          return;
+        }
         if (engine.phase !== 'title') return;
         const res = engine.recordSerpentAd(target);
         if (res.unlocked) {
@@ -268,7 +281,12 @@ export function createArmoryActions(
         if (cooldown) return toast(`还需等待 ${cooldown} 秒`);
         pending = true;
         try {
-          if (!(await sdk.ads.showRewarded('armory_ad_roll')).rewarded) return toast('完整观看广告后可免费抽核');
+          const adRes = await sdk.ads.showRewarded('armory_ad_roll');
+          if (!adRes.rewarded) {
+            const msg = formatRewardedAdFailure(adRes.reason, '完整观看广告后可免费抽核');
+            if (msg) toast(msg);
+            return;
+          }
         } catch {
           return toast('广告暂不可用，请稍后再试');
         } finally {
@@ -422,7 +440,12 @@ export function createArmoryActions(
       } else if (save.activeRun) return prompt('confirm_vanguard_new_run');
       pending = true;
       try {
-        if (!(await sdk.ads.showRewarded('armory_vanguard')).rewarded) return toast('完整观看后可领取奖励');
+        const adRes = await sdk.ads.showRewarded('armory_vanguard');
+        if (!adRes.rewarded) {
+          const msg = formatRewardedAdFailure(adRes.reason, '完整观看后可领取奖励');
+          if (msg) toast(msg);
+          return;
+        }
         const latest = getSave();
         if (!hasVanguardReady(latest)) {
           const id = `vg-${Date.now()}-${Math.random().toString(36).slice(2)}`;

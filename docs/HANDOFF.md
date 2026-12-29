@@ -1,8 +1,8 @@
 # 《泰坦巨蟒：星核狂潮》（`titan-serpent`）开发与发版交接手册
 
 - **更新时间**：2026-12-29
-- **当前代码基线版本**：`v1.0.0`（对应 `package.json`，依赖 `@rgc/game-kit@v0.1.6`）
-- **最新业务代码提交**：`180dc6e`（`rgc-projects/titan-serpent@main`）；底座提交：`8e3c5b1`（`rgc-projects/rgc-game-kit@v0.1.6`）
+- **当前代码基线版本**：`v1.0.0`（对应 `package.json`，依赖 `@rgc/game-kit@v0.1.7`）
+- **最新业务代码提交**：`main`（`rgc-projects/titan-serpent@main`）；底座提交：`2460671`（`rgc-projects/rgc-game-kit@v0.1.7`）
 - **工程规则入口**：[AGENTS.md](../AGENTS.md)
 
 ---
@@ -42,6 +42,10 @@
    - 取消军械库冗余 2 次免费抽，保留右侧广告免费抽核 + 左侧 180 金币抽核；
    - 每日悬赏改为「完成后免费单领 + 底部看 1 次广告一键全领当日全部剩余悬赏」；
    - 移除地图试玩广告、暂停菜单战术空投广告与扩编双轨广告弹窗。
+7. **默认关闭震动与激励视频防漏奖加固（`180dc6e` → `@rgc/game-kit@v0.1.7`）**：
+   - 移动端震动默认关闭（`settings.vibration = false`），支持设置内手动开启；
+   - 底座升级 `@rgc/game-kit@v0.1.7`：单绑单例 `onClose`/`onError`、播放中忽略后台预加载 `onError`、`onPause` 自动取消恢复看门狗、放宽 `loadShowTimeoutMs`（15s）与 `resumeGraceTimeoutMs`（8s）；
+   - Web / TapTap H5 壳接入无模糊 `createAdLoadingOverlay()` 防连点遮罩，并将全游 5 处广告失败提示按 `AdFailureReason` 精准分流（仅 `incomplete` 提示「完整观看」）。
 
 ---
 

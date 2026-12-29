@@ -1,4 +1,5 @@
 import '../../polyfills';
+import { createAdLoadingOverlay } from '@rgc/game-kit/sdk';
 import { sdk } from 'virtual:rgc-sdk';
 import { getTotalInvestedMetaValue } from '../../core/data/metaTech';
 import { getThemeProfile } from '../../core/data/themes';
@@ -164,8 +165,13 @@ async function bootstrap(): Promise<void> {
   }, 2200);
 
   const sound = new SoundEngine(engine);
+  const adLoadingOverlay = createAdLoadingOverlay({
+    title: '正在加载激励视频…',
+    subtitle: '加载期间请稍候，勿重复点击',
+  });
   // Guarantee Web Audio cleanly suspends during rewarded ads and resumes immediately on close!
   sdk.ads.setHooks({
+    onLoadingChange: (visible) => adLoadingOverlay.setVisible(visible),
     onBeforeShow: () => sound.suspend('ad'),
     onAfterClose: () => sound.resume('ad'),
   });

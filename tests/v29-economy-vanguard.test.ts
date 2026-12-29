@@ -12,7 +12,7 @@ import {
 import { CanvasUiRenderer, type UiModal } from '../src/render/CanvasUiRenderer';
 import { createArmoryActions, createRunLauncher } from '../src/shells/armoryActions';
 
-const rewarded = vi.hoisted(() => vi.fn<(placement: string) => Promise<{ rewarded: boolean }>>());
+const rewarded = vi.hoisted(() => vi.fn<(placement: string) => Promise<{ rewarded: boolean; reason?: string }>>());
 vi.mock('virtual:rgc-sdk', () => ({ sdk: { ads: { showRewarded: rewarded } } }));
 beforeEach(() => { rewarded.mockReset().mockResolvedValue({ rewarded: true }); });
 
@@ -409,4 +409,26 @@ it.each([[748, 1619], [1200, 920]])('preserves the disabled revive row and fixed
   draw();
   expect(labels).toContain('✓ 先锋增援已就绪');
   expect(ui.hitRects.some(r => r.id === 'armory:vanguard')).toBe(true);
+});
+
+it('maps non-incomplete rewarded ad failures accurately without blaming the player', async () => {
+  const { act, toast } = setup(true);
+  rewarded.mockResolvedValueOnce({ rewarded: false, reason: 'incomplete' });
+  await act('armory:vanguard');
+  expect(toast).toHaveBeenLastCalledWith('完整观看后可领取奖励');
+
+  rewarded.mockResolvedValueOnce({ rewarded: false, reason: 'timeout' });
+  await act('armory:vanguard');
+  expect(toast).toHaveBeenLastCalledWith('广告响应超时，请稍后再试');
+
+  rewarded.mockResolvedValueOnce({ rewarded: false, reason: 'error' });
+  await act('armory:vanguard');
+  expect(toast).toHaveBeenLastCalledWith('广告暂未就绪，请稍后再试');
+
+  toast.mockClear();
+  rewarded.mockResolvedValueOnce({ rewarded: false, reason: 'cooldown' });
+  await act('armory:vanguard');
+  rewarded.mockResolvedValueOnce({ rewarded: false, reason: 'busy' });
+  await act('armory:vanguard');
+  expect(toast).not.toHaveBeenCalled();
 });
