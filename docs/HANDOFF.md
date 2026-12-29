@@ -46,6 +46,8 @@
    - 移动端震动默认关闭（`settings.vibration = false`），支持设置内手动开启；
    - 底座升级 `@rgc/game-kit@v0.1.7`：单绑单例 `onClose`/`onError`、播放中忽略后台预加载 `onError`、`onPause` 自动取消恢复看门狗、放宽 `loadShowTimeoutMs`（15s）与 `resumeGraceTimeoutMs`（8s）；
    - Web / TapTap H5 壳接入无模糊 `createAdLoadingOverlay()` 防连点遮罩，并将全游 5 处广告失败提示按 `AdFailureReason` 精准分流（仅 `incomplete` 提示「完整观看」）。
+8. **军械库卖出确认弹窗优化（`585569e`）**：
+   - 拖拽节段至底部红色回收区松手、或直接点击右下角「卖出第 N 节」，统一居中弹出高清星核预览的「确认卖出星核？」二次确认弹窗（取消 / 确认卖出双大按钮，锁定底层拖拽与点击）；移除右下角按钮原地变字设计，并在弹窗前直接拦截最低 3 节 / 最后 1 枚进攻核保护；294/294 单测与 `390×844` 竖屏实拍 0 报错通过。
 
 ---
 
