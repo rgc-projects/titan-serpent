@@ -18,7 +18,7 @@
     "check": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {
-    "@rgc/game-kit": "github:rgc-projects/rgc-game-kit#v0.1.7"
+    "@rgc/game-kit": "github:rgc-projects/rgc-game-kit#v0.1.8"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

@@ -1,8 +1,8 @@
 # 《泰坦巨蟒：星核狂潮》（`titan-serpent`）开发与发版交接手册
 
 - **更新时间**：2026-12-29
-- **当前代码基线版本**：`v1.0.0`（对应 `package.json`，依赖 `@rgc/game-kit@v0.1.7`）
-- **最新业务代码提交**：`main`（`rgc-projects/titan-serpent@main`）；底座提交：`2460671`（`rgc-projects/rgc-game-kit@v0.1.7`）
+- **当前代码基线版本**：`v1.0.0`（对应 `package.json`，依赖 `@rgc/game-kit@v0.1.8`）
+- **最新业务代码提交**：`main`（`rgc-projects/titan-serpent@main`）；底座提交：`b6e27b5`（`rgc-projects/rgc-game-kit@v0.1.8`）
 - **工程规则入口**：[AGENTS.md](../AGENTS.md)
 
 ---
@@ -13,8 +13,8 @@
 | :--- | :--- | :--- |
 | **GitHub 源码（`main`）** | ✅ 已提交并推送 | 业务基线 `180dc6e`（含 V3.2 广告精简 + 默认关闭震动），`293/293` 单测全绿 |
 | **工作室官网 R2 托管** | ✅ 推送 `main` 自动同步 | `.github/workflows/publish-r2.yml` 自动发布至 `games/titan-serpent/`；官网 `rgc-studio-portal` 已注册 `/games/titan-serpent/`（无广告渠道自动回退金币解锁泰坦） |
-| **TapTap H5 商店版（线上）** | ✅ **已上线**（`V-20261228`） | 厂商 `518531`（逐梦星空工作室）· 应用 `1223582` · 主包 `1040369`（Android/iOS/Windows 三端正式上线） |
-| **TapTap H5 更新版（在审）** | 🟡 **审核中**（`V-20261229`） | 审核单 `1628076` · 主包 `1040496`（`3552.45 KiB`，默认关闭手机震动，过审后立即上线） |
+| **TapTap H5 商店版（线上）** | ✅ **已上线**（`V-20261229`） | 厂商 `518531`（逐梦星空工作室）· 应用 `1223582` · 主包 `1040496`（Android/iOS/Windows 三端正式上线，默认关闭震动） |
+| **TapTap H5 更新版（在审）** | 🟡 **审核中**（`V-20261229-1`） | 审核单 `1635336` · 主包 `1049980`（`3553.84 KiB`，含 `@rgc/game-kit@v0.1.7` 激励视频防漏奖加固 + 加载遮罩，过审后立即上线）；源码 `main` 已同步升至 `@rgc/game-kit@v0.1.8` |
 | **微信小游戏** | 🔧 构建通过 / 暂未立项提审 | `4065.54 KiB / 4096 KiB`（余量 `~30.5 KiB`）；`rgc.config.ts` 中 `appId` 与广告位仍为占位符，待 TapTap 跑通后再启动 |
 | **Capacitor Android** | 🔧 构建通过 / 未出正式包 | `3.97 MB / 12 MB`（`com.rgc.titan-serpent`） |
 

@@ -1,6 +1,6 @@
 # AGENTS.md — 《泰坦巨蟒：星核狂潮》（`titan-serpent`）项目工程规范
 
-> 当前代码基线版本：`v1.0.0`（`@rgc/game-kit@v0.1.7`）。项目采用「1 核（`src/core` + `src/render`）+ 双壳（`src/shells/web` + `src/shells/minigame`）」全 Canvas 架构。完整发版状态、TapTap 后台草稿与待办见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+> 当前代码基线版本：`v1.0.0`（`@rgc/game-kit@v0.1.8`）。项目采用「1 核（`src/core` + `src/render`）+ 双壳（`src/shells/web` + `src/shells/minigame`）」全 Canvas 架构。完整发版状态、TapTap 后台草稿与待办见 [docs/HANDOFF.md](docs/HANDOFF.md)。
 
 ## 1. 目录与分层铁律
 - **`src/core/`**：纯 TypeScript 玩法、数值、配置与存档迁移逻辑，**绝对禁止引用 DOM / Canvas / Audio**，确保 Vitest 无头运行。
