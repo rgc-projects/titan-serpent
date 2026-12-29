@@ -295,8 +295,8 @@ async function bootstrap(): Promise<void> {
   const handleAction = async (action: UiActionId): Promise<void> => {
     if (transitions.busy || armoryAction.isPending()) return;
     ui.endStage();
-    if (!action.startsWith('armory:sell:')) ui.sale = null;
-    if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
+    if (!action.startsWith('armory:sell:') && !action.startsWith('armory:confirm_sell:')) ui.sale = null;
+    if (!action.startsWith('armory:insert_pending:') && !action.startsWith('armory:move:') && !action.startsWith('armory:confirm_sell:') && action !== 'armory:roll' && action !== 'armory:ad_roll') {
       sound.playClick();
     }
     const battleResult = battleAction(action, modal);

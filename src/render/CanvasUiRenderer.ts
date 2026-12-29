@@ -52,7 +52,7 @@ export type UiActionId =
   | 'armory:reset' | 'armory:toggle_presets' | `armory:scroll:${number}` | `armory:page:${number}`
   | `armory:serpent:${ThemeId}` | `armory:serpent_step:${number}` | `armory:sector_step:${number}`
   | `armory:skin:${ThemeId}` | `armory:ad_unlock_skin:${ThemeId}` | `armory:coin_unlock_skin:${ThemeId}`
-  | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}`
+  | 'armory:ad_roll' | 'armory:roll' | 'armory:pending' | `armory:insert_pending:${number}` | `armory:move:${number}:${number}` | `armory:sell:${number}` | `armory:confirm_sell:${number}` | 'armory:cancel_sell'
   | `armory:save:${number}` | `armory:load:${number}`
   | 'open_armory' | 'quick_dock' | 'cycle_dock'
   | 'armory:expand' | 'armory:fill' | `armory:fill:${CoreColor}` | 'armory:confirm_vanguard' | 'armory:exit_preview' | 'armory:vanguard' | 'armory:purple' | 'armory:upgrade' | 'armory:reinforce'
@@ -129,7 +129,7 @@ export class CanvasUiRenderer {
   private wasBoostCooling = false;
   private boostTriggerAt = -10;
   private boostReadyAt = -10;
-  sale: { slot: { color: CoreColor; tier: CoreTier }; until: number } | null = null;
+  sale: { idx: number; slot: { color: CoreColor; tier: CoreTier }; refund: number; triggersMerge: boolean } | null = null;
   armorySlot = 0;
   armoryPage = 0;
   armoryPresetsOpen = false;
@@ -273,8 +273,14 @@ export class CanvasUiRenderer {
     }
     if (modal !== 'none' || engine.phase === 'paused' || engine.phase === 'gameover') this.hitRects = [];
     if (transition?.kind !== 'ready' && modal === 'none' && (engine.phase === 'paused' || engine.phase === 'gameover')) this.drawStatusModal(engine, save, w, h);
-    if (modal !== 'armory' || (this.sale && (Date.now() >= this.sale.until || this.sale.slot !== engine.armory.state.slots[this.armorySlot]))) this.sale = null;
-    if (modal === 'armory') this.drawArmory(engine, save, w, h);
+    if (modal !== 'armory' || (this.sale && engine.armory.state.slots[this.sale.idx] !== this.sale.slot)) this.sale = null;
+    if (modal === 'armory') {
+      this.drawArmory(engine, save, w, h);
+      if (this.sale) {
+        this.hitRects = [];
+        this.drawArmorySellConfirmModal(engine, w, h);
+      }
+    }
     if (modal === 'confirm_vanguard_new_run') {
       this.hitRects = [];
       this.drawOffer(engine, save, w, h);
@@ -404,9 +410,9 @@ export class CanvasUiRenderer {
 
   /** Begins a 1:1 live-combat drag of the floating pending core, an existing segment, or space-pan. */
   beginArmoryDrag(engine: GameEngine, x: number, y: number): boolean {
+    if (this.sale) return false;
     this.armoryEngineRef = engine;
     const hit = this.hitTest(x, y);
-    if (!hit?.startsWith('armory:sell:')) this.sale = null;
     if (this.armoryPreviewSkin && !engine.isSerpentUnlocked(this.armoryPreviewSkin)) return false;
     const a = engine.armory.state;
     if (hit === 'armory:pending' && a.pendingCore) {
@@ -742,6 +748,79 @@ export class CanvasUiRenderer {
     const by = y + 94 * s, t = engine.elapsedSec;
     this.drawConsoleKey('armory:confirm_vanguard', '确认看广告领取', '', 'purple', left, by, half, 58 * s, s, t, true);
     this.drawConsoleKey('close_modal', '取消', '', 'steel', left + bw - half, by, half, 58 * s, s, t, true);
+    ctx.restore();
+  }
+
+  private drawArmorySellConfirmModal(engine: GameEngine, w: number, h: number): void {
+    const pending = this.sale;
+    if (!pending) return;
+    this.drawBackdrop(w, h);
+    const ctx = this.ctx;
+    const s = this.titleScale(w, h);
+    const mw = Math.min(w - 32 * s, 376 * s);
+    const mh = 248 * s;
+    const x = (w - mw) / 2;
+    const y = (h - mh) / 2;
+    const pad = 16 * s;
+    const innerW = mw - pad * 2;
+    const half = (innerW - 12 * s) / 2;
+    const skin = this.armoryPreviewSkin ?? engine.activeSerpent;
+    const weaponName = getSerpentWeaponName(skin, pending.slot.color);
+    const pal = CORE_PALETTE[pending.slot.color];
+
+    ctx.save();
+    this.drawMattePill(x, y, mw, mh, 18 * s, '#101d34', '#f87171');
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fecaca';
+    ctx.font = `900 ${19 * s}px system-ui, sans-serif`;
+    ctx.fillText('确认卖出星核？', w / 2, y + 36 * s);
+
+    // Core detail card
+    const cardX = x + pad;
+    const cardY = y + 54 * s;
+    const cardH = 88 * s;
+    this.drawMattePill(cardX, cardY, innerW, cardH, 12 * s, 'rgba(19, 34, 58, 0.94)', pal.main);
+
+    // Core icon preview on left (uses exact active-serpent HD pod + turret renderer)
+    const iconCx = cardX + 42 * s;
+    const iconCy = cardY + cardH * 0.5;
+    const iconR = 24 * s;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(iconCx, iconCy, iconR + 3 * s, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(8, 16, 30, 0.85)';
+    ctx.fill();
+    ctx.lineWidth = 2.5 * s;
+    ctx.strokeStyle = pending.slot.tier >= 2 ? '#facc15' : pal.main;
+    ctx.stroke();
+    this.drawCoreUnit(iconCx, iconCy, iconR * 2.05, pending.slot.color, 1, skin);
+    ctx.restore();
+
+    const textX = cardX + 82 * s;
+    const textW = innerW - 94 * s;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `900 ${15 * s}px system-ui, sans-serif`;
+    ctx.fillText(`第 ${pending.idx + 1} 节 · ${weaponName} ★${pending.slot.tier}`, textX, cardY + 32 * s, textW);
+
+    ctx.fillStyle = '#fde047';
+    ctx.font = `900 ${14 * s}px system-ui, sans-serif`;
+    ctx.fillText(`回收返还 +${pending.refund} 金币`, textX, cardY + 56 * s, textW);
+
+    ctx.fillStyle = pending.triggersMerge ? '#67e8f9' : '#94a3b8';
+    ctx.font = `700 ${11.5 * s}px system-ui, sans-serif`;
+    ctx.fillText(
+      pending.triggersMerge ? '✦ 卖出后将触发相邻星核连锁合成' : '卖出后将从编队中移除，不可撤销',
+      textX,
+      cardY + 76 * s,
+      textW,
+    );
+
+    const by = y + mh - 74 * s;
+    const t = engine.elapsedSec;
+    this.drawConsoleKey('armory:cancel_sell', '取消', '保留该节', 'steel', cardX, by, half, 58 * s, s, t);
+    this.drawConsoleKey(`armory:confirm_sell:${pending.idx}`, '确认卖出', `+${pending.refund} 金币`, 'red', cardX + innerW - half, by, half, 58 * s, s, t, true);
     ctx.restore();
   }
 

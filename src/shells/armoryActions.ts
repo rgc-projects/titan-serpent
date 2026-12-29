@@ -121,7 +121,7 @@ export function createArmoryActions(
 
   const handle = async (action: UiActionId) => {
     if (pending) return;
-    if (!action.startsWith('armory:sell:')) ui.sale = null;
+    if (!action.startsWith('armory:sell:') && !action.startsWith('armory:confirm_sell:')) ui.sale = null;
     if (action === 'quick_dock') {
       if (!engine.quickDockActive && !engine.startQuickDockAll()) toast('暂无可装配位置');
       return;
@@ -390,15 +390,33 @@ export function createArmoryActions(
       return toast(`✓ 已调换 第${from + 1}节 ⇄ 第${to + 1}节`);
     }
 
-    // ==================== 4. SELL / RECYCLE SEGMENT FOR COIN REFUND ====================
+    // ==================== 4. SELL / RECYCLE SEGMENT WITH CONFIRMATION MODAL ====================
+    if (kind === 'cancel_sell') {
+      ui.sale = null;
+      return;
+    }
+
     if (kind === 'sell') {
       const idx = Number(value);
       const slot = a.slots[idx];
       if (!slot) return;
-      const now = Date.now();
-      if (a.slots.length > ARMORY_MIN_SLOTS && (ui.sale?.slot !== slot || ui.armorySlot !== idx || now >= ui.sale.until)) {
-        ui.armorySlot = idx;
-        ui.sale = { slot, until: now + 3000 };
+      const preview = armory.previewSellSegment(idx);
+      if (!preview.ok) {
+        ui.sale = null;
+        if (preview.reason === 'min_length') return toast(`最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身，无法继续卖出`);
+        if (preview.reason === 'last_offense') return toast('至少需保留 1 枚进攻核心，无法卖出最后一枚');
+        return toast('无法卖出该节段');
+      }
+      ui.armorySlot = idx;
+      ui.sale = { idx, slot, refund: preview.refund, triggersMerge: preview.steps.length > 0 };
+      return;
+    }
+
+    if (kind === 'confirm_sell') {
+      const idx = Number(value);
+      const slot = a.slots[idx];
+      if (!slot || !ui.sale || ui.sale.idx !== idx || ui.sale.slot !== slot) {
+        ui.sale = null;
         return;
       }
       ui.sale = null;

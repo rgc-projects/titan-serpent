@@ -1139,7 +1139,7 @@ export class ArmoryHangarRenderer {
       ctx.fillStyle = hot ? '#ffffff' : '#fecaca';
       ctx.font = `900 ${Math.round(15 * s)}px system-ui, sans-serif`;
       ctx.fillText(
-        canSell ? (hot ? `松手后点亮卖出确认 · 返还 +${refund} 金币` : `拖至此处准备卖出（返还 +${refund} 金币）`) : `最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身`,
+        canSell ? (hot ? `松手弹出卖出确认 · 返还 +${refund} 金币` : `拖至此处卖出（返还 +${refund} 金币）`) : `最少需保留 ${ARMORY_MIN_SLOTS} 节蛇身`,
         pedX + pedW / 2,
         pedY + pedH * 0.48,
         pedW - 24 * s,
@@ -1343,13 +1343,12 @@ export class ArmoryHangarRenderer {
       ctx.fillText(`蛇头天基 P${resistance}·${protection}  |  第${host.armorySlot + 1}节 · ${selInfo.name} ★${selected.tier}${selInfo.mutated ? ' [本命]' : ''} · 回收价 ${refund}`, ix, pedY + pedH * 0.40, iw);
       ctx.fillStyle = '#94a3b8';
       ctx.font = `700 ${Math.round(10.8 * s)}px system-ui, sans-serif`;
-      ctx.fillText(`独立盾核 7% · ${(a.shieldPity ?? 0) >= 10 ? '下抽必出盾核' : '保底进度 ' + (a.shieldPity ?? 0) + '/10'} · 同星三合一，不混色 · 下拖后确认`, ix, pedY + pedH * 0.73, iw);
+      ctx.fillText(`独立盾核 7% · ${(a.shieldPity ?? 0) >= 10 ? '下抽必出盾核' : '保底进度 ' + (a.shieldPity ?? 0) + '/10'} · 同星三合一，不混色 · 下拖可卖出`, ix, pedY + pedH * 0.73, iw);
       ctx.restore();
     }
 
     const full = a.unlockedSlots >= ARMORY_NEW_MAX_SLOTS;
     const refund = getCoreSellValue(selected.color, selected.tier);
-    const armed = host.sale?.slot === selected && Date.now() < host.sale.until;
     host.drawConsoleKey('armory:roll', '抽取星核', `◉ ${CORE_ROLL_COST} 金币`,
       'gold', deckX, holoCardY, mainW, holoCardH, s, nowSec, true);
     let keyX = deckX + mainW + gap;
@@ -1363,8 +1362,8 @@ export class ArmoryHangarRenderer {
     host.drawConsoleKey(full ? null : 'armory:expand', full ? '扩编已满' : `扩编 +${ARMORY_EXPAND_STEP} 节`,
       full ? `上限 ${a.unlockedSlots} 节` : `◉ ${armory.nextExpandPackCost} 金币`,
       'steel', keyX, holoCardY, keyW, holoCardH, s, nowSec);
-    host.drawConsoleKey(`armory:sell:${host.armorySlot}`, armed ? `确认卖出 ★${selected.tier}?` : `卖出第 ${host.armorySlot + 1} 节`,
-      armed ? `再点回收 +${refund}` : `+${refund} 金币`, armed ? 'armed' : 'red',
+    host.drawConsoleKey(`armory:sell:${host.armorySlot}`, `卖出第 ${host.armorySlot + 1} 节`,
+      `+${refund} 金币`, 'red',
       keyX + keyW + gap, holoCardY, keyW, holoCardH, s, nowSec);
 
     // ==================== 8. FORGE RITUAL VFX (BLADE / SPARKS / POPPING ★ CREST / COINS) ====================

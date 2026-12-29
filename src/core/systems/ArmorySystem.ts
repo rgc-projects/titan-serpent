@@ -282,6 +282,26 @@ export class ArmorySystem {
     return this.commitWithSynthesis(proposal, insertAt);
   }
 
+  /** Read-only preview of selling a segment (checks min_length / last_offense & simulates resulting merges). */
+  previewSellSegment(index: number): CoreSellResult {
+    const slots = this.state.slots;
+    if (index < 0 || index >= slots.length) {
+      return { ok: false, refund: 0, steps: [], focusIndex: 0, reason: 'invalid' };
+    }
+    if (slots.length <= ARMORY_MIN_SLOTS) {
+      return { ok: false, refund: 0, steps: [], focusIndex: index, reason: 'min_length' };
+    }
+    const target = slots[index];
+    const remaining = slots.filter((_, i) => i !== index).map(s => ({ ...s }));
+    const sim = simulateMerges(remaining, true);
+    if (!sim.segments.some(s => !isSupport(s.color))) {
+      return { ok: false, refund: 0, steps: [], focusIndex: index, reason: 'last_offense' };
+    }
+    const refund = getCoreSellValue(target.color, target.tier);
+    const focusIndex = Math.max(0, Math.min(index, sim.segments.length - 1));
+    return { ok: true, refund, sold: target, steps: sim.steps, focusIndex };
+  }
+
   /** Sells/recycles a segment for a fair coin refund (enforcing min 3 segments & >= 1 offense core). */
   sellSegment(index: number): CoreSellResult {
     const slots = this.state.slots;

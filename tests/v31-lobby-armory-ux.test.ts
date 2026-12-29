@@ -74,29 +74,54 @@ describe('V3.1 Lobby & Armory UX overhaul', () => {
     expect(save.coins).toBe(2600);
   });
 
-  it('requires two-tap arm-then-confirm to sell a segment and resets after 3s or slot change', async () => {
+  it('opens a dedicated centered sell confirmation modal from either sell button or drag-sell without mutating the sell button', async () => {
     const engine = new GameEngine();
     const save = createDefaultSave();
     engine.hydrateFromSave(save);
-    const ui = { armorySlot: 1, conflicts: [] as number[], adsAvailable: true, sale: null as CanvasUiRenderer['sale'] };
-    const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), vi.fn(), vi.fn());
+    engine.setViewport(748, 1620, 390, 844);
+    const labels: string[] = [];
+    const ui = new CanvasUiRenderer(makeCtx(748, 1620, labels));
+    ui.adsAvailable = true;
+    const toast = vi.fn();
+    const act = createArmoryActions(engine, ui, () => save, () => engine.applyToSave(save), toast, vi.fn());
     const countBefore = engine.armory.state.slots.length;
 
-    // 1st tap only arms confirmation — MUST NOT destroy the segment!
+    // Triggering sell opens centered modal — MUST NOT destroy the segment yet
     await act('armory:sell:1');
     expect(engine.armory.state.slots.length).toBe(countBefore);
     expect(ui.sale).not.toBeNull();
+    expect(ui.sale?.idx).toBe(1);
 
-    // Selecting another slot clears armed state
-    await act('armory:slot:2');
+    // Rendering armory with sale active displays confirm modal and blocks underlying buttons/drag
+    labels.length = 0;
+    ui.render(engine, save, 'armory');
+    const modalIds = ui.hitRects.map((r) => r.id);
+    expect(modalIds).toContain('armory:confirm_sell:1');
+    expect(modalIds).toContain('armory:cancel_sell');
+    expect(modalIds).not.toContain('armory:roll');
+    expect(labels).toContain('确认卖出星核？');
+    expect(ui.beginArmoryDrag(engine, 374, 800)).toBe(false);
+
+    // Cancelling closes the modal safely without selling
+    await act('armory:cancel_sell');
     expect(ui.sale).toBeNull();
-
-    // Arm slot 2 and confirm within 3s -> sells cleanly
-    await act('armory:sell:2');
     expect(engine.armory.state.slots.length).toBe(countBefore);
+
+    // Opening sell modal on slot 2 and confirming sells cleanly
     await act('armory:sell:2');
+    expect(ui.sale?.idx).toBe(2);
+    await act('armory:confirm_sell:2');
+    expect(ui.sale).toBeNull();
     expect(engine.armory.state.slots.length).toBe(countBefore - 1);
     expect(save.coins).toBeGreaterThan(0);
+
+    // Selling at minimum length toasts immediately and does NOT open confirmation modal
+    while (engine.armory.state.slots.length > 3) {
+      engine.armory.sellSegment(engine.armory.state.slots.length - 1);
+    }
+    await act('armory:sell:0');
+    expect(ui.sale).toBeNull();
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('最少需保留 3 节蛇身'));
   });
 
   it('hides armory editing buttons when previewing a locked serpent and displays single clean unlock CTA', () => {
